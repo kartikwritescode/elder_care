@@ -52,3 +52,5 @@ android/app/src/main/res/values/secrets.xml
 android/app/google-services.json
 
 lib/firebase_options.dart
+
+project_report
