@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:get/get.dart';
 import '../../modules/chat/controllers/chat_controller.dart';
+import 'cache_service.dart';
 
 /// Top-level background message handler for FCM.
 /// Must be outside any class.
@@ -18,6 +19,8 @@ class NotificationService {
   static final FirebaseMessaging _fcm = FirebaseMessaging.instance;
   static final FlutterLocalNotificationsPlugin _localNotifications = FlutterLocalNotificationsPlugin();
   static final _supabase = Supabase.instance.client;
+  static StreamSubscription<String>? _tokenRefreshSub;
+  static bool _isSyncingToken = false;
 
   static Future<void> init() async {
     // 1. Request Permission
@@ -70,9 +73,22 @@ class NotificationService {
       _handleNotificationClick(initialMessage.data);
     }
 
-    // 6. Sync Token
+    // 6. Sync Token with a single centralized refresh listener
     await syncFcmToken();
-    _fcm.onTokenRefresh.listen(_saveTokenToDatabase);
+    _ensureTokenRefreshListener();
+  }
+
+  static void _ensureTokenRefreshListener() {
+    if (_tokenRefreshSub != null) return;
+    _tokenRefreshSub = _fcm.onTokenRefresh.listen((newToken) {
+      unawaited(_saveTokenToDatabase(newToken));
+    });
+  }
+
+  /// Cancels the centralized FCM token refresh listener (called on logout).
+  static Future<void> cancelTokenRefreshListener() async {
+    await _tokenRefreshSub?.cancel();
+    _tokenRefreshSub = null;
   }
 
   static Future<void> _showLocalNotification(RemoteMessage message) async {
@@ -166,26 +182,56 @@ class NotificationService {
   }
 
   static Future<void> syncFcmToken() async {
+    if (kIsWeb || _isSyncingToken) return;
+    final userId = _supabase.auth.currentUser?.id;
+    if (userId == null) return;
+
+    _isSyncingToken = true;
     try {
+      _ensureTokenRefreshListener();
       final token = await _fcm.getToken();
-      if (token != null) {
-        debugPrint("📱 FCM TOKEN: $token");
+      if (token != null && token.isNotEmpty) {
         await _saveTokenToDatabase(token);
       }
     } catch (e) {
       debugPrint("❌ Error syncing FCM token: $e");
+    } finally {
+      _isSyncingToken = false;
     }
+  }
+
+  /// Pure helper for checking whether an FCM token write is required.
+  static bool shouldUpdateFcmToken({
+    required String? incomingToken,
+    required String? cachedToken,
+  }) {
+    if (incomingToken == null || incomingToken.isEmpty) return false;
+    return incomingToken != cachedToken;
   }
 
   static Future<void> _saveTokenToDatabase(String token) async {
     final userId = _supabase.auth.currentUser?.id;
-    if (userId == null) return;
+    if (userId == null || token.isEmpty) return;
+
+    final cacheKey = CacheService.userKey(userId, 'fcm_token');
+    String? cachedToken;
+    try {
+      cachedToken = CacheService.instance.get<String>(cacheKey)?.data;
+    } catch (_) {}
+
+    if (!shouldUpdateFcmToken(incomingToken: token, cachedToken: cachedToken)) {
+      debugPrint("ℹ️ FCM token unchanged for $userId; skipping DB write");
+      return;
+    }
 
     try {
       await _supabase.from('users').update({
         'fcm_token': token,
         'updated_at': DateTime.now().toIso8601String(),
       }).eq('id', userId);
+      try {
+        await CacheService.instance.set(cacheKey, token);
+      } catch (_) {}
       debugPrint("✅ FCM token synced for user: $userId");
     } catch (e) {
       debugPrint("❌ Failed to save FCM token to DB: $e");

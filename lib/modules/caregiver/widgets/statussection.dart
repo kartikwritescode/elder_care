@@ -2,7 +2,6 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
-import '../../care_receiver/controllers/activity_controller.dart';
 import '../controllers/caregiver_dashboard_controller.dart';
 
 class StatusSection extends StatefulWidget {
@@ -12,25 +11,50 @@ class StatusSection extends StatefulWidget {
   State<StatusSection> createState() => _StatusSectionState();
 }
 
-class _StatusSectionState extends State<StatusSection> {
+class _StatusSectionState extends State<StatusSection>
+    with WidgetsBindingObserver {
   CaregiverDashboardController get controller => Get.find<CaregiverDashboardController>();
-  ActivityController? get activity => Get.isRegistered<ActivityController>() ? Get.find<ActivityController>() : null;
   final now = DateTime.now().obs;
   Timer? _ticker;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _startTicker();
+  }
 
-    // update "Xm ago" every minute (same as Receiver)
-    _ticker = Timer.periodic(const Duration(minutes: 1), (_) {
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
       now.value = DateTime.now();
+      _startTicker();
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      _stopTicker();
+    }
+  }
+
+  void _startTicker() {
+    if (_ticker != null && _ticker!.isActive) return;
+    // update "Xm ago" every minute while visible
+    _ticker = Timer.periodic(const Duration(minutes: 1), (_) {
+      if (mounted) {
+        now.value = DateTime.now();
+      }
     });
+  }
+
+  void _stopTicker() {
+    _ticker?.cancel();
+    _ticker = null;
   }
 
   @override
   void dispose() {
-    _ticker?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    _stopTicker();
     super.dispose();
   }
 

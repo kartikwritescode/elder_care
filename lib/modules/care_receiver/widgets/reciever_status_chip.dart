@@ -12,9 +12,12 @@ class ReceiverStatusChips extends StatefulWidget {
   State<ReceiverStatusChips> createState() => _ReceiverStatusChipsState();
 }
 
-class _ReceiverStatusChipsState extends State<ReceiverStatusChips> {
+class _ReceiverStatusChipsState extends State<ReceiverStatusChips>
+    with WidgetsBindingObserver {
   final ReceiverDashboardController controller = Get.find();
-  final ActivityController activity = Get.find();
+  ActivityController get activity => Get.isRegistered<ActivityController>()
+      ? Get.find<ActivityController>()
+      : Get.put(ActivityController(), permanent: true);
   final isSyncing = false.obs;
   final now = DateTime.now().obs;
 
@@ -23,16 +26,41 @@ class _ReceiverStatusChipsState extends State<ReceiverStatusChips> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _startTicker();
+  }
 
-    ///  Update time every minute so "Xm ago" updates
-    _ticker = Timer.periodic(const Duration(minutes: 1), (_) {
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
       now.value = DateTime.now();
+      _startTicker();
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      _stopTicker();
+    }
+  }
+
+  void _startTicker() {
+    if (_ticker != null && _ticker!.isActive) return;
+    /// Update time every minute so "Xm ago" updates while visible
+    _ticker = Timer.periodic(const Duration(minutes: 1), (_) {
+      if (mounted) {
+        now.value = DateTime.now();
+      }
     });
+  }
+
+  void _stopTicker() {
+    _ticker?.cancel();
+    _ticker = null;
   }
 
   @override
   void dispose() {
-    _ticker?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    _stopTicker();
     super.dispose();
   }
 

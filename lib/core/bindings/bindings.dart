@@ -2,7 +2,6 @@ import 'package:elder_care/core/repositories/event_repository.dart';
 import 'package:elder_care/core/repositories/task_repository.dart';
 import 'package:elder_care/core/repositories/user_repository.dart';
 import 'package:elder_care/core/services/cache_service.dart';
-import 'package:elder_care/modules/care_receiver/controllers/activity_controller.dart';
 import 'package:elder_care/modules/caregiver/controllers/care_link_controller.dart';
 import 'package:flutter/foundation.dart';
 import 'package:get/get.dart';
@@ -27,7 +26,6 @@ class InitialBinding extends Bindings {
     Get.put(NavController(), permanent: true);
     Get.put(CareLinkController(), permanent: true);
     Get.put(TaskController(), permanent: true);
-    Get.put(ActivityController(), permanent: true);
     Get.put(EventsController(), permanent: true);
 
     Get.lazyPut(() => DashboardController(), fenix: true);

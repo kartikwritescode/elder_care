@@ -71,13 +71,14 @@ class _MainScaffoldState extends State<MainScaffold> {
     }
     if (user?.role == 'caregiver') {
       if (Get.isRegistered<ReceiverDashboardController>()) {
-        Get.delete<ReceiverDashboardController>();
+        Get.delete<ReceiverDashboardController>(force: true);
       }
       if (Get.isRegistered<ReceiverLocationController>()) {
-        Get.delete<ReceiverLocationController>();
+        Get.delete<ReceiverLocationController>(force: true);
       }
       if (Get.isRegistered<ActivityController>()) {
-        Get.delete<ActivityController>();
+        Get.find<ActivityController>().resetState();
+        Get.delete<ActivityController>(force: true);
       }
     }
 

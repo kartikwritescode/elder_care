@@ -23,16 +23,41 @@ class ActivityController extends GetxController {
   DateTime? get lastSyncedAt => _lastSyncedAt;
   Timer? _watcher;
 
+  bool get isWatcherRunning => _watcher != null && _watcher!.isActive;
+
   @override
   void onInit() {
     super.onInit();
-    _startWatcher();
+    resumeWatcher();
   }
 
   @override
   void onClose() {
-    _watcher?.cancel();
+    pauseWatcher();
     super.onClose();
+  }
+
+  /// Stops the periodic status-recompute timer (e.g. when app is backgrounded).
+  void pauseWatcher() {
+    _watcher?.cancel();
+    _watcher = null;
+  }
+
+  /// Starts the periodic watcher if not already running and recomputes immediately.
+  void resumeWatcher() {
+    if (isClosed) return;
+    _recompute();
+    if (_watcher != null && _watcher!.isActive) return;
+    _watcher = Timer.periodic(watcherInterval, (_) => _recompute());
+  }
+
+  /// Clears in-memory state when a user signs out.
+  void resetState() {
+    pauseWatcher();
+    _lastActivityAt = null;
+    _lastSyncedAt = null;
+    isOnline.value = false;
+    lastSeenText.value = '';
   }
 
   /// Inform the controller that a server sync was performed externally (e.g. combined with location update)
@@ -89,10 +114,6 @@ class ActivityController extends GetxController {
   }
 
   // INTERNAL
-  void _startWatcher() {
-    _watcher = Timer.periodic(watcherInterval, (_) => _recompute());
-  }
-
   void _recompute() {
     if (_lastActivityAt == null) {
       isOnline.value = false;

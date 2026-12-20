@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:get/get.dart';
+import '../../dashboard/controllers/nav_controller.dart';
 
 class ContextStripItem {
   final IconData icon;
@@ -29,34 +31,90 @@ class ContextStrip extends StatefulWidget {
   State<ContextStrip> createState() => _ContextStripState();
 }
 
-class _ContextStripState extends State<ContextStrip> {
+class _ContextStripState extends State<ContextStrip>
+    with WidgetsBindingObserver {
   final PageController _pageController = PageController();
   int _currentIndex = 0;
   Timer? _timer;
+  Worker? _tabWorker;
+  bool _isAppResumed = true;
+  bool _isTabVisible = true;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
 
-    if (widget.items.length > 1) {
-      _timer = Timer.periodic(const Duration(seconds: 7), (_) {
-        if (!_pageController.hasClients) return;
+    final state = WidgetsBinding.instance.lifecycleState;
+    if (state != null) {
+      _isAppResumed = state == AppLifecycleState.resumed;
+    }
 
-        _currentIndex =
-            (_currentIndex + 1) % widget.items.length;
-
-        _pageController.animateToPage(
-          _currentIndex,
-          duration: const Duration(milliseconds: 600),
-          curve: Curves.easeInOut,
-        );
+    if (Get.isRegistered<NavController>()) {
+      final nav = Get.find<NavController>();
+      _isTabVisible = nav.selectedIndex.value == 0;
+      _tabWorker = ever<int>(nav.selectedIndex, (index) {
+        _isTabVisible = index == 0;
+        _updateTimerState();
       });
+    }
+
+    _updateTimerState();
+  }
+
+  @override
+  void didUpdateWidget(covariant ContextStrip oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.items.length != widget.items.length) {
+      if (_currentIndex >= widget.items.length) {
+        _currentIndex = 0;
+      }
+      _updateTimerState();
     }
   }
 
   @override
-  void dispose() {
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _isAppResumed = state == AppLifecycleState.resumed;
+    _updateTimerState();
+  }
+
+  void _updateTimerState() {
+    final shouldRun =
+        mounted && widget.items.length > 1 && _isAppResumed && _isTabVisible;
+    if (shouldRun) {
+      _startTimer();
+    } else {
+      _stopTimer();
+    }
+  }
+
+  void _startTimer() {
+    if (_timer != null && _timer!.isActive) return;
+    _timer = Timer.periodic(const Duration(seconds: 7), (_) {
+      if (!mounted || !_pageController.hasClients || widget.items.length <= 1) {
+        return;
+      }
+
+      _currentIndex = (_currentIndex + 1) % widget.items.length;
+      _pageController.animateToPage(
+        _currentIndex,
+        duration: const Duration(milliseconds: 600),
+        curve: Curves.easeInOut,
+      );
+    });
+  }
+
+  void _stopTimer() {
     _timer?.cancel();
+    _timer = null;
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _tabWorker?.dispose();
+    _stopTimer();
     _pageController.dispose();
     super.dispose();
   }

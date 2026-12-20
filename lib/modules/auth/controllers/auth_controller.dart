@@ -7,6 +7,13 @@ import '../../../core/models/user_model.dart';
 import '../../../core/repositories/user_repository.dart';
 import '../../../core/services/app_image_cache_manager.dart';
 import '../../../core/services/cache_service.dart';
+import '../../../core/services/location_realtime_manager.dart';
+import '../../../core/services/native_geofence_service.dart';
+import '../../../core/services/notification_service.dart';
+import '../../care_receiver/controllers/activity_controller.dart';
+import '../../care_receiver/controllers/reciever_location_controller.dart';
+import '../../caregiver/controllers/location_controller.dart';
+import '../../chat/controllers/chat_controller.dart';
 
 import '../../care_receiver/controllers/carereceiver_dashboard_controller.dart';
 import '../../caregiver/controllers/caregiver_dashboard_controller.dart';
@@ -39,6 +46,7 @@ class AuthController extends GetxController {
   final confirmPasswordController = TextEditingController();
 
   StreamSubscription<AuthState>? _authSubscription;
+  bool _isCleaningUpLogout = false;
 
   @override
   void onInit() {
@@ -93,11 +101,7 @@ class AuthController extends GetxController {
       // Handle sign out
       if (authEvent == AuthChangeEvent.signedOut) {
         print("User signed out via listener");
-        user.value = null;
-        if (Get.isRegistered<NavController>()) {
-          Get.find<NavController>().reset();
-        }
-        // Navigate to login screen if needed
+        await performLogoutCleanup();
         Get.offAll(() => LoginScreen());
       }
     });
@@ -254,52 +258,91 @@ class AuthController extends GetxController {
   
   // 🚪 LOGOUT (FIXED & PROPER)
   
-  Future<void> logOut() async {
+  /// Centralized, idempotent cleanup invoked by both manual logout and
+  /// [AuthChangeEvent.signedOut] to prevent leaked timers, channels, or stale data.
+  Future<void> performLogoutCleanup({String? userId}) async {
+    if (_isCleaningUpLogout) return;
+    _isCleaningUpLogout = true;
+
     try {
-      isLoading.value = true;
+      final currentUid = userId ?? user.value?.id;
+      final linkedReceiverId = Get.isRegistered<CaregiverDashboardController>()
+          ? Get.find<CaregiverDashboardController>().receiverId.value
+          : '';
 
-      // 1. Supabase Logout
-      await supabase.auth.signOut();
+      // 1. Stop native Android geofencing & clear stored credentials.
+      await NativeGeofenceService.clearOnLogout();
 
-      // Reset bottom navigation back to homescreen
+      // 2. Close shared Realtime tracking channels & cancel FCM refresh listener.
+      LocationRealtimeManager.instance.clearAll();
+      await NotificationService.cancelTokenRefreshListener();
+
+      // 3. Reset navigation back to home tab.
       if (Get.isRegistered<NavController>()) {
         Get.find<NavController>().reset();
       }
 
-      // 2. DELETE ALL USER-SPECIFIC CONTROLLERS
-      // Delete Dashboard + CareLink
+      // 4. Cleanly close & delete user-scoped controllers (including tagged LocationController).
+      if (linkedReceiverId.isNotEmpty &&
+          Get.isRegistered<LocationController>(tag: linkedReceiverId)) {
+        Get.delete<LocationController>(tag: linkedReceiverId, force: true);
+      }
+
+      if (Get.isRegistered<ChatController>()) {
+        Get.find<ChatController>().unsubscribeRealtime();
+        Get.delete<ChatController>(force: true);
+      }
+
+      if (Get.isRegistered<ReceiverLocationController>()) {
+        Get.delete<ReceiverLocationController>(force: true);
+      }
+
+      if (Get.isRegistered<ActivityController>()) {
+        Get.find<ActivityController>().resetState();
+        Get.delete<ActivityController>(force: true);
+      }
+
       if (Get.isRegistered<DashboardController>()) {
         Get.delete<DashboardController>(force: true);
       }
       if (Get.isRegistered<CareLinkController>()) {
         Get.delete<CareLinkController>(force: true);
       }
-
-      // If using caregiver dashboard
       if (Get.isRegistered<CaregiverDashboardController>()) {
         Get.delete<CaregiverDashboardController>(force: true);
       }
-
-      // If using care receiver dashboard
       if (Get.isRegistered<ReceiverDashboardController>()) {
         Get.delete<ReceiverDashboardController>(force: true);
       }
-
       if (Get.isRegistered<ProfileController>()) {
         Get.delete<ProfileController>(force: true);
       }
 
-      // 3. Clear user cache and disk image cache to prevent data leakage
-      final currentUid = user.value?.id;
-      if (currentUid != null) {
+      // 5. Clear user cache and disk image cache to prevent cross-account leakage.
+      if (currentUid != null && currentUid.isNotEmpty) {
         await CacheService.instance.clearUserCache(currentUid);
       }
       await AppImageCacheManager.emptyCache();
 
-      // 4. Clear AuthController user data
+      // 6. Clear current user state.
       user.value = null;
+    } finally {
+      _isCleaningUpLogout = false;
+    }
+  }
 
-      // 5. Navigate to Login
+  Future<void> logOut() async {
+    try {
+      isLoading.value = true;
+      final currentUid = user.value?.id;
+
+      // Clean up native geofencing, channels, timers, and user controllers.
+      await performLogoutCleanup(userId: currentUid);
+
+      // Supabase Logout
+      await supabase.auth.signOut();
+
+      // Navigate to Login
       Get.offAll(() => LoginScreen());
     } catch (e) {
       Get.snackbar(

@@ -2,21 +2,52 @@ import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
 import '../modules/care_receiver/controllers/activity_controller.dart';
 import '../modules/care_receiver/controllers/carereceiver_dashboard_controller.dart';
+import '../modules/caregiver/controllers/caregiver_dashboard_controller.dart';
+import '../modules/caregiver/controllers/location_controller.dart';
+import '../modules/dashboard/controllers/nav_controller.dart';
+import 'services/location_realtime_manager.dart';
 
 class AppLifecycleHandler extends WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed ||
-        state == AppLifecycleState.paused) {
-      if (Get.isRegistered<ActivityController>()) {
-        Get.find<ActivityController>().markActive();
+    if (state == AppLifecycleState.resumed) {
+      LocationRealtimeManager.instance.reconnectAll();
+      if (Get.isRegistered<CaregiverDashboardController>()) {
+        final cg = Get.find<CaregiverDashboardController>();
+        cg.fetchLatestLocation();
+        final rid = cg.receiverId.value;
+        final isLocationTab = Get.isRegistered<NavController>() &&
+            Get.find<NavController>().selectedIndex.value == 2;
+        if (isLocationTab &&
+            rid.isNotEmpty &&
+            Get.isRegistered<LocationController>(tag: rid)) {
+          Get.find<LocationController>(tag: rid).resumePolling();
+        }
       }
-    }
-    if (state == AppLifecycleState.paused ||
+      if (Get.isRegistered<ReceiverDashboardController>()) {
+        Get.find<ReceiverDashboardController>().onAppResumed();
+      }
+      if (Get.isRegistered<ActivityController>()) {
+        final act = Get.find<ActivityController>();
+        act.resumeWatcher();
+        act.markActive();
+      }
+    } else if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached ||
         state == AppLifecycleState.hidden) {
+      if (Get.isRegistered<CaregiverDashboardController>()) {
+        final rid = Get.find<CaregiverDashboardController>().receiverId.value;
+        if (rid.isNotEmpty && Get.isRegistered<LocationController>(tag: rid)) {
+          Get.find<LocationController>(tag: rid).pausePolling();
+        }
+      }
+      if (Get.isRegistered<ActivityController>()) {
+        final act = Get.find<ActivityController>();
+        act.markActive();
+        act.pauseWatcher();
+      }
       if (Get.isRegistered<ReceiverDashboardController>()) {
-        Get.find<ReceiverDashboardController>().flushLocationToDatabase();
+        Get.find<ReceiverDashboardController>().onAppBackgrounded();
       }
     }
   }
