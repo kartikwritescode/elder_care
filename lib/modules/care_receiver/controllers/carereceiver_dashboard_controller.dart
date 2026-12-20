@@ -61,6 +61,9 @@ class ReceiverDashboardController extends GetxController {
   
   Timer? _locationTimer;
   bool _locationStarted = false;
+  bool _isStartingLocation = false;
+  bool _isSendingLocation = false;
+  bool _promptedLocationSettings = false;
   bool _hasExitedSafeZone = false;
   final isSharingLocation = false.obs;
   final locationStatusMessage = "Initializing...".obs;
@@ -88,11 +91,29 @@ class ReceiverDashboardController extends GetxController {
   StreamSubscription<String>? _tokenRefreshSub;
   Timer? _stepsFlushTimer;
   bool _stepsStarted = false;
+  bool _isStartingSteps = false;
+  bool _healthDialogShown = false;
   bool _isSendingSOS = false;
+  bool _isRefreshing = false;
+
+  static const Duration _networkTimeout = Duration(seconds: 10);
+  static const Duration _locationTimeout = Duration(seconds: 10);
   
   // UI STATE
   
   final isLoading = false.obs;
+
+  Future<void> _runGuarded(
+    String label,
+    Future<void> Function() task, {
+    Duration timeout = _networkTimeout,
+  }) async {
+    try {
+      await task().timeout(timeout);
+    } catch (e) {
+      debugPrint("⚠️ [$label] failed or timed out: $e");
+    }
+  }
 
   
   // INIT
@@ -108,14 +129,18 @@ class ReceiverDashboardController extends GetxController {
   }
 
   Future<void> _notifyCaregiverAppOpened() async {
-    final caregiverId = await _getCaregiverId();
-    if (caregiverId != null) {
-      await FcmService.sendNotification(
-        receiverId: caregiverId,
-        title: "Receiver Online",
-        body: "The care receiver has just opened the app.",
-        type: "app_opened"
-      );
+    try {
+      final caregiverId = await _getCaregiverId().timeout(_networkTimeout);
+      if (caregiverId != null) {
+        await FcmService.sendNotification(
+          receiverId: caregiverId,
+          title: "Receiver Online",
+          body: "The care receiver has just opened the app.",
+          type: "app_opened",
+        );
+      }
+    } catch (e) {
+      debugPrint("⚠️ Failed to notify caregiver on app open: $e");
     }
   }
 
@@ -137,6 +162,7 @@ class ReceiverDashboardController extends GetxController {
   Future<void> loadDashboard() async {
     if (isLoading.value) return;
 
+    var hasUser = false;
     try {
       isLoading.value = true;
       debugPrint("🔄 Loading receiver dashboard");
@@ -146,29 +172,42 @@ class ReceiverDashboardController extends GetxController {
         debugPrint("❌ No authenticated user");
         return;
       }
+      hasUser = true;
 
       final userRepo = Get.isRegistered<UserRepository>()
           ? Get.find<UserRepository>()
           : UserRepository();
 
-      final profile = await userRepo.getUser(user.id);
-      userName.value = profile?.fullName ?? '';
-
       await Future.wait([
-        checkTodayMood(),
-        syncDeviceStatus(),
-        refreshDeviceConnectionStatus(),
-        Get.find<EventsController>().loadEventsForReceiver(user.id),
+        _runGuarded('userProfile', () async {
+          final profile = await userRepo.getUser(user.id);
+          userName.value = profile?.fullName ?? '';
+        }),
+        _runGuarded('checkTodayMood', checkTodayMood),
+        _runGuarded('syncDeviceStatus', syncDeviceStatus),
+        _runGuarded('refreshDeviceConnectionStatus', refreshDeviceConnectionStatus),
+        _runGuarded(
+          'loadEvents',
+          () => Get.find<EventsController>().loadEventsForReceiver(user.id),
+        ),
+        _runGuarded(
+          'loadTasks',
+          () => taskController.loadTasksForReceiver(user.id),
+        ),
       ]);
-
-      await startAutomaticLocationSharing();
-      await startStepTracking();
 
       debugPrint("✅ Dashboard load complete");
     } catch (e) {
       debugPrint("❌ ReceiverDashboard load error: $e");
     } finally {
       isLoading.value = false;
+    }
+
+    // Start hardware/permission services after releasing the loading spinner
+    // so slow GPS fixes, OS prompts, or Health Connect never block the UI.
+    if (hasUser && !isClosed) {
+      unawaited(startAutomaticLocationSharing());
+      unawaited(startStepTracking());
     }
   }
   
@@ -235,55 +274,67 @@ class ReceiverDashboardController extends GetxController {
   // LOCATION SHARING (LOGGED)
   
   Future<void> startAutomaticLocationSharing() async {
-    if (_locationStarted) return;
-    _locationStarted = true;
+    if (_locationStarted || _isStartingLocation || isClosed) return;
+    _isStartingLocation = true;
 
-    debugPrint("📍 Starting location sharing");
+    try {
+      debugPrint("📍 Starting location sharing");
 
-    final user = supabase.auth.currentUser;
-    if (user == null) return;
+      final user = supabase.auth.currentUser;
+      if (user == null) return;
 
-    bool serviceEnabled = await Geolocator.isLocationServiceEnabled();
+      bool serviceEnabled = await Geolocator.isLocationServiceEnabled();
 
-    if (!serviceEnabled) {
-      locationStatusMessage.value = "Enable GPS";
-      await Geolocator.openLocationSettings();
-
-      serviceEnabled = await Geolocator.isLocationServiceEnabled();
       if (!serviceEnabled) {
-        debugPrint("❌ Location still disabled");
+        locationStatusMessage.value = "Enable GPS";
+        if (!_promptedLocationSettings) {
+          _promptedLocationSettings = true;
+          await Geolocator.openLocationSettings();
+          serviceEnabled = await Geolocator.isLocationServiceEnabled();
+        }
+        if (!serviceEnabled) {
+          debugPrint("❌ Location still disabled");
+          return;
+        }
+      }
+
+      LocationPermission permission = await Geolocator.checkPermission();
+      if (permission == LocationPermission.denied) {
+        permission = await Geolocator.requestPermission();
+      }
+
+      if (permission == LocationPermission.denied ||
+          permission == LocationPermission.deniedForever) {
+        locationStatusMessage.value = "Permission denied";
+        debugPrint("❌ Location permission denied");
         return;
       }
+
+      if (isClosed) return;
+
+      debugPrint("✅ Location permission granted: $permission");
+      _locationStarted = true;
+      isSharingLocation.value = true;
+      locationStatusMessage.value = "Sharing location";
+
+      _initTrackingChannel(user.id);
+
+      if (Get.isRegistered<ReceiverLocationController>()) {
+        Get.find<ReceiverLocationController>().cancelTrackingIfDashboardActive();
+      }
+
+      _locationTimer?.cancel();
+      _locationTimer = Timer.periodic(
+        const Duration(minutes: 2),
+        (_) => _sendLocationOnce(),
+      );
+
+      unawaited(_sendLocationOnce());
+    } catch (e) {
+      debugPrint("❌ Location sharing setup error: $e");
+    } finally {
+      _isStartingLocation = false;
     }
-
-    LocationPermission permission = await Geolocator.checkPermission();
-    if (permission == LocationPermission.denied) {
-      permission = await Geolocator.requestPermission();
-    }
-
-    if (permission == LocationPermission.denied ||
-        permission == LocationPermission.deniedForever) {
-      locationStatusMessage.value = "Permission denied";
-      debugPrint("❌ Location permission denied");
-      return;
-    }
-
-    debugPrint("✅ Location permission granted: $permission");
-    isSharingLocation.value = true;
-    locationStatusMessage.value = "Sharing location";
-
-    _initTrackingChannel(user.id);
-
-    if (Get.isRegistered<ReceiverLocationController>()) {
-      Get.find<ReceiverLocationController>().cancelTrackingIfDashboardActive();
-    }
-
-    await _sendLocationOnce();
-
-    _locationTimer = Timer.periodic(
-      const Duration(minutes: 2),
-          (_) => _sendLocationOnce(),
-    );
   }
 
   void _initTrackingChannel(String userId) {
@@ -343,54 +394,81 @@ class ReceiverDashboardController extends GetxController {
   }
 
   Future<void> _sendLocationOnce() async {
-    final user = supabase.auth.currentUser;
-    if (user == null) return;
+    if (_isSendingLocation || isClosed) return;
+    _isSendingLocation = true;
 
-    final position = await Geolocator.getCurrentPosition(
-      locationSettings: const LocationSettings(
-        accuracy: LocationAccuracy.medium,
-      ),
-    );
-
-    _lastLatitude = position.latitude;
-    _lastLongitude = position.longitude;
-
-    debugPrint(
-        "📍 Broadcasting live location → lat: ${position.latitude}, lng: ${position.longitude}");
-
-    final nowIso = DateTime.now().toUtc().toIso8601String();
-
-    // 1. WebSocket Broadcast to Caregiver (0% DB CPU)
     try {
-      _initTrackingChannel(user.id);
-      await _trackingChannel?.sendBroadcastMessage(
-        event: 'location_update',
-        payload: {
-          'latitude': position.latitude,
-          'longitude': position.longitude,
-          'updated_at': nowIso,
-        },
-      );
-      debugPrint("📡 Broadcasted live location via WebSocket");
+      final user = supabase.auth.currentUser;
+      if (user == null) return;
+
+      Position? position;
+      try {
+        position = await Geolocator.getCurrentPosition(
+          locationSettings: const LocationSettings(
+            accuracy: LocationAccuracy.medium,
+            timeLimit: _locationTimeout,
+          ),
+        );
+      } catch (e) {
+        debugPrint("⚠️ getCurrentPosition timed out/failed ($e); trying last known position");
+        try {
+          position = await Geolocator.getLastKnownPosition();
+        } catch (lastErr) {
+          debugPrint("⚠️ getLastKnownPosition failed: $lastErr");
+        }
+      }
+
+      if (position == null) {
+        locationStatusMessage.value = "Waiting for GPS...";
+        debugPrint("⚠️ No location fix available for this tick");
+        return;
+      }
+
+      locationStatusMessage.value = "Sharing location";
+      _lastLatitude = position.latitude;
+      _lastLongitude = position.longitude;
+
+      debugPrint(
+          "📍 Broadcasting live location → lat: ${position.latitude}, lng: ${position.longitude}");
+
+      final nowIso = DateTime.now().toUtc().toIso8601String();
+
+      // 1. WebSocket Broadcast to Caregiver (0% DB CPU)
+      try {
+        _initTrackingChannel(user.id);
+        await _trackingChannel?.sendBroadcastMessage(
+          event: 'location_update',
+          payload: {
+            'latitude': position.latitude,
+            'longitude': position.longitude,
+            'updated_at': nowIso,
+          },
+        );
+        debugPrint("📡 Broadcasted live location via WebSocket");
+      } catch (e) {
+        debugPrint("⚠️ Realtime broadcast error: $e");
+      }
+
+      // 2. Mark local activity without network write
+      if (Get.isRegistered<ActivityController>()) {
+        Get.find<ActivityController>().markActive(syncToServer: false);
+      }
+
+      // 3. Historical backup write to Postgres every 15-30 minutes
+      if (_lastDbLocationSync == null ||
+          DateTime.now().difference(_lastDbLocationSync!) >= _dbLocationSyncInterval) {
+        await _syncLocationToPostgres(user.id, position.latitude, position.longitude);
+      }
+
+      // Check Geofence on each update
+      _checkSafeZone(position.latitude, position.longitude);
+
+      debugPrint("📍 Location tick completed");
     } catch (e) {
-      debugPrint("⚠️ Realtime broadcast error: $e");
+      debugPrint("⚠️ Location tick error: $e");
+    } finally {
+      _isSendingLocation = false;
     }
-
-    // 2. Mark local activity without network write
-    if (Get.isRegistered<ActivityController>()) {
-      Get.find<ActivityController>().markActive(syncToServer: false);
-    }
-
-    // 3. Historical backup write to Postgres every 15-30 minutes
-    if (_lastDbLocationSync == null ||
-        DateTime.now().difference(_lastDbLocationSync!) >= _dbLocationSyncInterval) {
-      await _syncLocationToPostgres(user.id, position.latitude, position.longitude);
-    }
-
-    // Check Geofence on each update
-    _checkSafeZone(position.latitude, position.longitude);
-
-    debugPrint("📍 Location tick completed");
   }
 
   Future<void> _checkSafeZone(double lat, double lng) async {
@@ -477,11 +555,14 @@ class ReceiverDashboardController extends GetxController {
   final Health _health = Health();
 
   Future<void> startStepTracking() async {
-    if (_stepsStarted) return;
-    _stepsStarted = true;
+    if (_stepsStarted || _isStartingSteps || isClosed) return;
+    _isStartingSteps = true;
 
     final user = supabase.auth.currentUser;
-    if (user == null) return;
+    if (user == null) {
+      _isStartingSteps = false;
+      return;
+    }
 
     try {
       // Request permission for reading step data
@@ -494,24 +575,32 @@ class ReceiverDashboardController extends GetxController {
         return;
       }
 
+      if (isClosed) return;
+
+      _stepsStarted = true;
       debugPrint("✅ Health permission granted");
 
       // fetch steps immediately
       await _fetchTodaySteps();
 
       // refresh every 5 minutes
+      _stepsFlushTimer?.cancel();
       _stepsFlushTimer = Timer.periodic(
         const Duration(minutes: 5),
-            (_) => _fetchTodaySteps(),
+        (_) => _fetchTodaySteps(),
       );
 
       debugPrint("🚶 Health step tracking started");
     } catch (e) {
       debugPrint("❌ Health step tracking error: $e");
 
-      if (e.toString().contains("Health Connect is not available")) {
+      if (!_healthDialogShown &&
+          e.toString().contains("Health Connect is not available")) {
+        _healthDialogShown = true;
         showHealthConnectDialog();
       }
+    } finally {
+      _isStartingSteps = false;
     }
   }
 
@@ -541,7 +630,9 @@ class ReceiverDashboardController extends GetxController {
         onConflict: 'user_id,date',
       );
 
-      Get.find<ActivityController>().markActive(syncToServer: false);
+      if (Get.isRegistered<ActivityController>()) {
+        Get.find<ActivityController>().markActive(syncToServer: false);
+      }
 
       debugPrint("🚶 Steps synced: $steps");
     } catch (e) {
@@ -705,90 +796,106 @@ class ReceiverDashboardController extends GetxController {
   }
 
   Future<void> refreshDashboard() async {
-    if (isLoading.value) return;
+    if (isLoading.value || _isRefreshing) return;
 
     try {
-      isLoading.value = true;
+      _isRefreshing = true;
       _cachedGeofence = null;
       _geofenceCachedAt = null;
 
       final user = supabase.auth.currentUser;
       if (user == null) return;
 
-      await syncDeviceStatus();
-      await refreshDeviceConnectionStatus();
-      await checkTodayMood();
+      await Future.wait([
+        _runGuarded('syncDeviceStatus', syncDeviceStatus),
+        _runGuarded('refreshDeviceConnectionStatus', refreshDeviceConnectionStatus),
+        _runGuarded('checkTodayMood', checkTodayMood),
+        _runGuarded(
+          'loadTasks',
+          () => taskController.loadTasksForReceiver(user.id),
+        ),
+        _runGuarded(
+          'loadEvents',
+          () => Get.find<EventsController>().loadEventsForReceiver(user.id),
+        ),
+      ]);
 
-      await Get.find<TaskController>()
-          .loadTasksForReceiver(user.id);
-
-      await Get.find<EventsController>()
-          .loadEventsForReceiver(user.id);
-
+      if (!isClosed) {
+        unawaited(startAutomaticLocationSharing());
+        unawaited(startStepTracking());
+      }
     } finally {
-      isLoading.value = false;
+      _isRefreshing = false;
     }
   }
 
   Future<void> syncFcmToken() async {
-    final user = supabase.auth.currentUser;
-
-    if (user == null) {
-      debugPrint("❌ Cannot sync FCM token: user not logged in");
-      return;
-    }
-
-    final userId = user.id;
-    debugPrint("👤 Syncing FCM for user: $userId");
-
-    final fcm = FirebaseMessaging.instance;
-    final token = await fcm.getToken();
-
-    debugPrint("🔥 FCM TOKEN: $token");
-
-    final cacheKey = CacheService.userKey(userId, 'fcm_token');
-    String? cachedToken;
     try {
-      cachedToken = CacheService.instance.get<String>(cacheKey)?.data;
-    } catch (_) {}
+      final user = supabase.auth.currentUser;
 
-    if (token != null && token.isNotEmpty && token != cachedToken) {
-      await supabase
-          .from('users')
-          .update({'fcm_token': token})
-          .eq('id', userId);
+      if (user == null) {
+        debugPrint("❌ Cannot sync FCM token: user not logged in");
+        return;
+      }
 
+      final userId = user.id;
+      debugPrint("👤 Syncing FCM for user: $userId");
+
+      final fcm = FirebaseMessaging.instance;
+      final token = await fcm.getToken();
+
+      debugPrint("🔥 FCM TOKEN: $token");
+
+      final cacheKey = CacheService.userKey(userId, 'fcm_token');
+      String? cachedToken;
       try {
-        await CacheService.instance.set(cacheKey, token);
+        cachedToken = CacheService.instance.get<String>(cacheKey)?.data;
       } catch (_) {}
 
-      debugPrint("✅ FCM token saved to Supabase and cache updated");
-    } else {
-      debugPrint("ℹ️ FCM token unchanged or empty; skipping update");
-    }
-
-    _tokenRefreshSub?.cancel();
-    _tokenRefreshSub = FirebaseMessaging.instance.onTokenRefresh.listen((newToken) async {
-      debugPrint("🔄 FCM token refreshed: $newToken");
-
-      String? currentCached;
-      try {
-        currentCached = CacheService.instance.get<String>(cacheKey)?.data;
-      } catch (_) {}
-
-      if (newToken.isNotEmpty && newToken != currentCached) {
+      if (token != null && token.isNotEmpty && token != cachedToken) {
         await supabase
             .from('users')
-            .update({'fcm_token': newToken})
+            .update({'fcm_token': token})
             .eq('id', userId);
 
         try {
-          await CacheService.instance.set(cacheKey, newToken);
+          await CacheService.instance.set(cacheKey, token);
         } catch (_) {}
 
-        debugPrint("✅ Updated refreshed token in Supabase and cache");
+        debugPrint("✅ FCM token saved to Supabase and cache updated");
+      } else {
+        debugPrint("ℹ️ FCM token unchanged or empty; skipping update");
       }
-    });
+
+      _tokenRefreshSub?.cancel();
+      _tokenRefreshSub = FirebaseMessaging.instance.onTokenRefresh.listen((newToken) async {
+        try {
+          debugPrint("🔄 FCM token refreshed: $newToken");
+
+          String? currentCached;
+          try {
+            currentCached = CacheService.instance.get<String>(cacheKey)?.data;
+          } catch (_) {}
+
+          if (newToken.isNotEmpty && newToken != currentCached) {
+            await supabase
+                .from('users')
+                .update({'fcm_token': newToken})
+                .eq('id', userId);
+
+            try {
+              await CacheService.instance.set(cacheKey, newToken);
+            } catch (_) {}
+
+            debugPrint("✅ Updated refreshed token in Supabase and cache");
+          }
+        } catch (e) {
+          debugPrint("⚠️ FCM token refresh update failed: $e");
+        }
+      });
+    } catch (e) {
+      debugPrint("⚠️ FCM token sync failed: $e");
+    }
   }
 
   Future<String?> _getCaregiverId() async {

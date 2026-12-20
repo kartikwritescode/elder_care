@@ -145,7 +145,9 @@ class _ReceiverDashboardScreenState extends State<ReceiverDashboardScreen> {
                   SizedBox(height: h * 0.03),
 
                   /// TASKS
-                  TaskSection( receiverIdOverride: controller.supabase.auth.currentUser!.id,),
+                  TaskSection(
+                    receiverIdOverride: controller.supabase.auth.currentUser?.id,
+                  ),
 
                   // SizedBox(height: h * 0.045),
 

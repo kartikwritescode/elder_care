@@ -1,5 +1,11 @@
 -- Migration: 20261110000000_optimize_alarm_cron_and_security.sql
--- Description: Composite partial indexes for alarm-cron / trigger-alarms, FK indexes, RLS on care_connections, and table analytics.
+-- Description: Ensure alarm_instances schema compatibility, composite partial indexes, FK indexes, RLS on care_connections, and table analytics.
+
+-- 0. Ensure required columns exist on alarm_instances
+ALTER TABLE IF EXISTS public.alarm_instances 
+  ADD COLUMN IF NOT EXISTS title TEXT,
+  ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT now(),
+  ADD COLUMN IF NOT EXISTS escalated_at TIMESTAMPTZ;
 
 -- 1. Partial index for due alarms (status = 'scheduled')
 -- Eliminates sequential scan on cron trigger query:

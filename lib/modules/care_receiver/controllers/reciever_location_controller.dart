@@ -16,6 +16,12 @@ class ReceiverLocationController extends GetxController {
   }
 
   Future<void> _initLocationFlow() async {
+    if (_isDashboardHandlingLocation()) {
+      _locationTimer?.cancel();
+      _locationTimer = null;
+      return;
+    }
+
     final ok = await _locationService.requestPermissions();
     permissionGranted.value = ok;
 
