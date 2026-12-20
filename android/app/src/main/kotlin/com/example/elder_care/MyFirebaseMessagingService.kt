@@ -69,6 +69,31 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
                     Log.d("FCM_DEBUG", "Cancelling local alarm: $alarmId")
                     AlarmScheduler.cancel(this, alarmId)
                 }
+                "sync_geofence" -> {
+                    val geofenceId = data["geofence_id"] ?: return
+                    val receiverId = data["receiver_id"] ?: GeofencePrefs.getAuthUserId(this) ?: return
+                    val lat = data["latitude"]?.toDoubleOrNull() ?: return
+                    val lng = data["longitude"]?.toDoubleOrNull() ?: return
+                    val radius = data["radius"]?.toFloatOrNull() ?: return
+                    val updatedAtMs = data["updated_at_ms"]?.toLongOrNull() ?: System.currentTimeMillis()
+                    val caregiverId = data["caregiver_id"]
+
+                    Log.d("FCM_DEBUG", "Syncing native geofence: $geofenceId radius=${radius}m")
+                    GeofenceManager.registerOrUpdate(
+                        context = this,
+                        geofenceId = geofenceId,
+                        receiverId = receiverId,
+                        latitude = lat,
+                        longitude = lng,
+                        radiusMeters = radius,
+                        updatedAtMs = updatedAtMs,
+                        caregiverId = caregiverId
+                    )
+                }
+                "remove_geofence" -> {
+                    Log.d("FCM_DEBUG", "Removing native geofence from remote caregiver update")
+                    GeofenceManager.remove(this)
+                }
                 "sos" -> {
                     showFullScreenAlarm("SOS", "EMERGENCY ALERT", true)
                 }

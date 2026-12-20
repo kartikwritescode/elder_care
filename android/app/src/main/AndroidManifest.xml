@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="com.example.elder_care">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!-- Location Permissions -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
@@ -35,9 +34,6 @@
     <!-- Audio & Vibration -->
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.VIBRATE" />
-
-    <!-- Battery Optimization Bypass -->
-    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />
 
@@ -123,6 +119,12 @@
         <!-- Alarm Receiver: Local triggers -->
         <receiver
             android:name=".AlarmReceiver"
+            android:exported="false" />
+
+        <!-- Native Geofence Receiver: Event-driven Safe Zone transitions -->
+        <receiver
+            android:name=".GeofenceBroadcastReceiver"
+            android:enabled="true"
             android:exported="false" />
 
         <!-- Boot Receiver: System-wide events -->

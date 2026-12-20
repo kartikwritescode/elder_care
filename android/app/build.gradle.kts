@@ -25,7 +25,7 @@ android {
     defaultConfig {
         applicationId = "com.example.elder_care"
         minSdk = 26
-        targetSdk = 33
+        targetSdk = 35
         versionCode = flutter.versionCode
         versionName = flutter.versionName
     }
@@ -42,6 +42,9 @@ dependencies {
     // for push notifications
     implementation(platform("com.google.firebase:firebase-bom:34.8.0"))
     implementation("com.google.firebase:firebase-messaging")
+
+    // Native Android GeofencingClient (event-driven background Safe Zone detection)
+    implementation("com.google.android.gms:play-services-location:21.3.0")
 
     // Existing
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")

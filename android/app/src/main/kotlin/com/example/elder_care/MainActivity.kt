@@ -4,8 +4,9 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.app.NotificationCompat
@@ -90,17 +91,128 @@ class MainActivity : FlutterActivity() {
                 }
             }
         }
+
+        val gfChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            GEOFENCE_CHANNEL
+        )
+        geofenceChannel = gfChannel
+
+        gfChannel.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "configureAuthContext" -> {
+                    val supabaseUrl = call.argument<String>("supabaseUrl")
+                    val supabaseAnonKey = call.argument<String>("supabaseAnonKey")
+                    val userId = call.argument<String>("userId")
+                    val accessToken = call.argument<String>("accessToken")
+                    val refreshToken = call.argument<String>("refreshToken")
+                    val tokenExpiresAtMs = call.argument<Number>("tokenExpiresAtMs")?.toLong() ?: 0L
+                    val caregiverId = call.argument<String>("caregiverId")
+
+                    if (supabaseUrl.isNullOrBlank() ||
+                        supabaseAnonKey.isNullOrBlank() ||
+                        userId.isNullOrBlank() ||
+                        accessToken.isNullOrBlank()
+                    ) {
+                        result.error("INVALID_ARGUMENTS", "Missing auth context parameters", null)
+                        return@setMethodCallHandler
+                    }
+
+                    GeofencePrefs.saveAuthContext(
+                        context = this,
+                        supabaseUrl = supabaseUrl,
+                        supabaseAnonKey = supabaseAnonKey,
+                        userId = userId,
+                        accessToken = accessToken,
+                        refreshToken = refreshToken,
+                        tokenExpiresAtMs = tokenExpiresAtMs,
+                        caregiverId = caregiverId
+                    )
+                    result.success(null)
+                }
+                "registerGeofence" -> {
+                    val geofenceId = call.argument<String>("geofenceId")
+                    val receiverId = call.argument<String>("receiverId")
+                    val latitude = call.argument<Number>("latitude")?.toDouble()
+                    val longitude = call.argument<Number>("longitude")?.toDouble()
+                    val radius = call.argument<Number>("radius")?.toFloat()
+                    val updatedAtMs = call.argument<Number>("updatedAtMs")?.toLong()
+                        ?: System.currentTimeMillis()
+                    val caregiverId = call.argument<String>("caregiverId")
+
+                    if (geofenceId.isNullOrBlank() ||
+                        receiverId.isNullOrBlank() ||
+                        latitude == null ||
+                        longitude == null ||
+                        radius == null
+                    ) {
+                        result.error("INVALID_ARGUMENTS", "Missing geofence parameters", null)
+                        return@setMethodCallHandler
+                    }
+
+                    GeofenceManager.registerOrUpdate(
+                        context = this,
+                        geofenceId = geofenceId,
+                        receiverId = receiverId,
+                        latitude = latitude,
+                        longitude = longitude,
+                        radiusMeters = radius,
+                        updatedAtMs = updatedAtMs,
+                        caregiverId = caregiverId
+                    ) { status, message ->
+                        runOnUiThread {
+                            result.success(mapOf("status" to status, "message" to message))
+                        }
+                    }
+                }
+                "removeGeofence" -> {
+                    GeofenceManager.remove(this) { ok ->
+                        runOnUiThread {
+                            result.success(ok)
+                        }
+                    }
+                }
+                "restoreGeofence" -> {
+                    GeofenceManager.restoreFromStorage(this) { status, message ->
+                        runOnUiThread {
+                            result.success(mapOf("status" to status, "message" to message))
+                        }
+                    }
+                }
+                "clearOnLogout" -> {
+                    GeofenceManager.clearOnLogout(this) { ok ->
+                        runOnUiThread {
+                            result.success(ok)
+                        }
+                    }
+                }
+                "getStatus" -> {
+                    result.success(GeofenceManager.getStatus(this))
+                }
+                "consumePendingEvents" -> {
+                    result.success(GeofencePrefs.consumePendingEvents(this))
+                }
+                else -> {
+                    result.notImplemented()
+                }
+            }
+        }
+    }
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        geofenceChannel = null
+        super.cleanUpFlutterEngine(flutterEngine)
     }
 
     private fun checkBatteryOptimizations() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            val intent = Intent()
-            val packageName = packageName
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             if (!pm.isIgnoringBatteryOptimizations(packageName)) {
-                intent.action = Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
-                intent.data = Uri.parse("package:$packageName")
-                startActivity(intent)
+                try {
+                    // Open standard battery optimization settings list without requiring
+                    // the Play-Store-restricted REQUEST_IGNORE_BATTERY_OPTIMIZATIONS permission.
+                    startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                } catch (_: Exception) {}
             }
         }
     }
@@ -139,6 +251,19 @@ class MainActivity : FlutterActivity() {
 
     companion object {
         private const val CHANNEL = "eldercare/alarm"
+        private const val GEOFENCE_CHANNEL = "eldercare/geofence"
+        private val mainHandler = Handler(Looper.getMainLooper())
+        @Volatile
+        private var geofenceChannel: MethodChannel? = null
         var isAppInForeground = false
+
+        fun dispatchGeofenceTransitionToFlutter(payload: Map<String, Any?>) {
+            val channel = geofenceChannel ?: return
+            mainHandler.post {
+                try {
+                    channel.invokeMethod("onGeofenceTransition", payload)
+                } catch (_: Exception) {}
+            }
+        }
     }
 }

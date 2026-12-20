@@ -114,8 +114,12 @@ class AlarmActivity : Activity() {
     }
 
     private fun stopAlarm() {
+        val alarmId = intent.getStringExtra("alarm_id")
         val stopServiceIntent = Intent(this, AlarmService::class.java).apply {
             action = AlarmService.ACTION_STOP_ALARM
+            if (!alarmId.isNullOrEmpty()) {
+                putExtra("alarm_id", alarmId)
+            }
         }
         startService(stopServiceIntent)
         finish()

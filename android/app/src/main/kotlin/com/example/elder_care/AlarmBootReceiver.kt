@@ -34,8 +34,9 @@ class AlarmBootReceiver : BroadcastReceiver() {
         )
 
         if (validActions.contains(action)) {
-            Log.i("AlarmBootReceiver", "♻️ Triggering alarm rescheduling for reliability.")
+            Log.i("AlarmBootReceiver", "♻️ Triggering alarm rescheduling and geofence restoration for reliability.")
             AlarmScheduler.rescheduleAll(context)
+            GeofenceManager.restoreFromStorage(context)
         }
     }
 }

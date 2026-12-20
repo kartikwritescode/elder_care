@@ -31,6 +31,44 @@ class FcmService {
     );
   }
 
+  /// Sends a silent data-only command to synchronize a native geofence on the receiver device.
+  static Future<void> sendGeofenceSync({
+    required String receiverId,
+    required String geofenceId,
+    required double latitude,
+    required double longitude,
+    required int radius,
+    int? updatedAtMs,
+    String? caregiverId,
+  }) async {
+    await _invoke(
+      receiverId: receiverId,
+      data: {
+        'type': 'sync_geofence',
+        'geofence_id': geofenceId,
+        'receiver_id': receiverId,
+        'latitude': latitude.toString(),
+        'longitude': longitude.toString(),
+        'radius': radius.toString(),
+        'updated_at_ms': (updatedAtMs ?? DateTime.now().millisecondsSinceEpoch).toString(),
+        if (caregiverId != null && caregiverId.isNotEmpty) 'caregiver_id': caregiverId,
+      },
+    );
+  }
+
+  /// Sends a silent data-only command to remove the native geofence on the receiver device.
+  static Future<void> sendGeofenceRemove({
+    required String receiverId,
+  }) async {
+    await _invoke(
+      receiverId: receiverId,
+      data: {
+        'type': 'remove_geofence',
+        'receiver_id': receiverId,
+      },
+    );
+  }
+
   /// Sends a standard notification
   static Future<void> sendNotification({
     required String receiverId,

@@ -34,14 +34,17 @@ object AlarmScheduler {
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             if (!alarmManager.canScheduleExactAlarms()) {
-                Log.w(TAG, "Cannot schedule exact alarms. Requesting permission.")
-                val intent = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
-                    data = Uri.parse("package:${context.packageName}")
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                Log.w(TAG, "Cannot schedule exact alarms; fallback will be used if needed.")
+                if (context is android.app.Activity) {
+                    try {
+                        val intent = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
+                            data = Uri.parse("package:${context.packageName}")
+                        }
+                        context.startActivity(intent)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Unable to open exact alarm settings", e)
+                    }
                 }
-                context.startActivity(intent)
-                // We proceed anyway, but it might not be exact if permission is denied.
-                // However, for a medication app, we should ideally wait or prompt better.
             }
         }
 
@@ -69,14 +72,23 @@ object AlarmScheduler {
             alarmManager.setAlarmClock(info, pendingIntent)
             Log.d(TAG, "Alarm scheduled using setAlarmClock for $alarmId at $triggerTime ($title)")
         } catch (e: SecurityException) {
-            Log.e(TAG, "SecurityException scheduling alarm", e)
-            // Fallback to less exact methods if setAlarmClock fails due to permissions (unlikely if declared)
-            AlarmManagerCompat.setExactAndAllowWhileIdle(
-                alarmManager,
-                AlarmManager.RTC_WAKEUP,
-                triggerTime,
-                pendingIntent
-            )
+            Log.e(TAG, "SecurityException scheduling exact alarm; falling back to inexact allow-while-idle", e)
+            try {
+                AlarmManagerCompat.setExactAndAllowWhileIdle(
+                    alarmManager,
+                    AlarmManager.RTC_WAKEUP,
+                    triggerTime,
+                    pendingIntent
+                )
+            } catch (exactErr: SecurityException) {
+                Log.w(TAG, "Exact alarm fallback denied; using setAndAllowWhileIdle", exactErr)
+                AlarmManagerCompat.setAndAllowWhileIdle(
+                    alarmManager,
+                    AlarmManager.RTC_WAKEUP,
+                    triggerTime,
+                    pendingIntent
+                )
+            }
         }
     }
 
