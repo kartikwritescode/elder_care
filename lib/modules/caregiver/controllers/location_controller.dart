@@ -1,13 +1,36 @@
 import 'dart:async';
-import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:google_maps_flutter/google_maps_flutter.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:url_launcher/url_launcher.dart';
+import '../../../core/services/fcm_service.dart';
+import '../../../core/services/location_realtime_manager.dart';
 import '../../../core/services/location_service.dart';
 import '../../dashboard/controllers/nav_controller.dart';
+import '../widgets/map_markers.dart';
+
+enum SafeZoneStatus {
+  none,
+  inside,
+  outside,
+  returned,
+}
+
+enum ReceiverLocationCheckResult {
+  valid,
+  unavailable,
+  invalid,
+  outdated,
+}
 
 class LocationController extends GetxController {
+  static const int minSafeRadius = 100;
+  static const int maxSafeRadius = 5000;
+  static const int defaultSafeRadius = 300;
+  static const Duration receiverLocationStaleThreshold = Duration(minutes: 60);
+
   final String linkedUserId;
   final SupabaseClient? _supabase;
   SupabaseClient get supabase => _supabase ?? Supabase.instance.client;
@@ -30,22 +53,164 @@ class LocationController extends GetxController {
 
   // Geofence properties
   final Rx<LatLng?> safeCenter = Rx<LatLng?>(null);
-  final RxInt safeRadius = 300.obs; // meters
+  final RxInt safeRadius = defaultSafeRadius.obs; // meters
   final RxBool geofenceActive = false.obs;
   final RxBool geofenceTriggered = false.obs;
 
+  // Refined Safe Zone UX state
+  final Rx<LatLng?> pendingCenter = Rx<LatLng?>(null);
+  final RxInt pendingRadius = defaultSafeRadius.obs;
+  final RxBool isSavingGeofence = false.obs;
+  final RxBool isRemovingGeofence = false.obs;
+  final RxBool isLaunchingDirections = false.obs;
+  final Rx<SafeZoneStatus> safeZoneStatus = SafeZoneStatus.none.obs;
+  final RxnDouble distanceFromCenterMeters = RxnDouble();
+  final RxBool pendingUsesReceiverLocation = false.obs;
+  final RxBool customMarkersReady = false.obs;
+
+  bool _wasOutsideSafeZone = false;
+
   Timer? _timer;
-  RealtimeChannel? _trackingChannel;
+  VoidCallback? _unsubscribeLocation;
   Timer? _pollTimer;
   Worker? _navWorker;
+  DateTime? _lastCameraMoveAt;
+  LatLng? _lastCameraTarget;
+
+  /// Validates that [coord] is finite, within geographic bounds, and not (0, 0).
+  static bool isValidCoordinate(LatLng? coord) {
+    if (coord == null) return false;
+    final lat = coord.latitude;
+    final lng = coord.longitude;
+    if (!lat.isFinite || !lng.isFinite) return false;
+    if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return false;
+    if (lat == 0.0 && lng == 0.0) return false;
+    return true;
+  }
+
+  /// Pure helper for computing geofence status from real state transitions.
+  static ({
+    SafeZoneStatus status,
+    bool triggered,
+    bool wasOutside,
+    double? distanceMeters,
+  }) evaluateGeofenceState({
+    required bool isActive,
+    required LatLng? center,
+    required int radiusMeters,
+    required LatLng? receiver,
+    required bool previouslyOutside,
+    required SafeZoneStatus currentStatus,
+  }) {
+    if (!isActive || center == null) {
+      return (
+        status: SafeZoneStatus.none,
+        triggered: false,
+        wasOutside: false,
+        distanceMeters: null,
+      );
+    }
+
+    if (!isValidCoordinate(receiver)) {
+      return (
+        status: SafeZoneStatus.inside,
+        triggered: false,
+        wasOutside: previouslyOutside,
+        distanceMeters: null,
+      );
+    }
+
+    final dist = Geolocator.distanceBetween(
+      center.latitude,
+      center.longitude,
+      receiver!.latitude,
+      receiver.longitude,
+    );
+
+    if (dist > radiusMeters) {
+      return (
+        status: SafeZoneStatus.outside,
+        triggered: true,
+        wasOutside: true,
+        distanceMeters: dist,
+      );
+    }
+
+    if (previouslyOutside) {
+      return (
+        status: SafeZoneStatus.returned,
+        triggered: false,
+        wasOutside: false,
+        distanceMeters: dist,
+      );
+    }
+
+    return (
+      status: currentStatus == SafeZoneStatus.returned
+          ? SafeZoneStatus.returned
+          : SafeZoneStatus.inside,
+      triggered: false,
+      wasOutside: false,
+      distanceMeters: dist,
+    );
+  }
+
+  /// Builds the Google Maps directions URI for a valid destination.
+  static Uri buildDirectionsUri(LatLng destination) {
+    final lat = destination.latitude.toStringAsFixed(6);
+    final lng = destination.longitude.toStringAsFixed(6);
+    return Uri.parse(
+      'https://www.google.com/maps/dir/?api=1&destination=$lat,$lng&travelmode=driving',
+    );
+  }
+
+  /// Formats coordinates cleanly for UI display (e.g., `28.6139° N, 77.2090° E`).
+  static String formatCoordinates(LatLng coord) {
+    final latDir = coord.latitude >= 0 ? 'N' : 'S';
+    final lngDir = coord.longitude >= 0 ? 'E' : 'W';
+    final lat = coord.latitude.abs().toStringAsFixed(4);
+    final lng = coord.longitude.abs().toStringAsFixed(4);
+    return '$lat° $latDir, $lng° $lngDir';
+  }
+
+  /// Formats distance in meters or kilometers for at-a-glance readability.
+  static String formatDistance(double meters) {
+    if (meters < 1000) {
+      return '${meters.round()} m';
+    }
+    return '${(meters / 1000).toStringAsFixed(meters < 10000 ? 1 : 0)} km';
+  }
+
+  bool get hasValidReceiverLocation => isValidCoordinate(receiverLocation.value);
+
+  bool get isReceiverLocationOutdated {
+    final updated = lastUpdatedAt.value;
+    if (updated == null) return false;
+    return DateTime.now().difference(updated) > receiverLocationStaleThreshold;
+  }
+
+  ReceiverLocationCheckResult checkReceiverLocationForSafeZone() {
+    final loc = receiverLocation.value;
+    if (loc == null) return ReceiverLocationCheckResult.unavailable;
+    if (!isValidCoordinate(loc)) return ReceiverLocationCheckResult.invalid;
+    if (isReceiverLocationOutdated) return ReceiverLocationCheckResult.outdated;
+    return ReceiverLocationCheckResult.valid;
+  }
 
   @override
   void onInit() {
     super.onInit();
-    _startTimeAgoTimer();
+    _initCustomMarkers();
     fetchAll();
     _subscribeToBroadcast();
     _setupNavListener();
+  }
+
+  Future<void> _initCustomMarkers() async {
+    await ElderCareMapMarkers.ensureInitialized();
+    if (!isClosed) {
+      customMarkersReady.value = true;
+    }
   }
 
   void _setupNavListener() {
@@ -71,73 +236,87 @@ class LocationController extends GetxController {
   }
 
   void pausePolling() {
-    debugPrint("⏸️ [LocationController] Pausing 120s polling timer");
+    debugPrint("⏸️ [LocationController] Pausing 120s polling timer and timeAgo ticker");
     _pollTimer?.cancel();
     _pollTimer = null;
+    _timer?.cancel();
+    _timer = null;
   }
 
   void resumePolling() {
-    debugPrint("▶️ [LocationController] Resuming 120s polling timer");
+    if (isClosed) return;
+    debugPrint("▶️ [LocationController] Resuming 120s polling timer and timeAgo ticker");
     _pollTimer?.cancel();
     fetchLocation();
     _pollTimer = Timer.periodic(
       const Duration(seconds: 120),
       (_) => fetchLocation(),
     );
+    _startTimeAgoTimer();
+    _updateTimeAgo();
+  }
+
+  bool get _isLocationTabVisible {
+    if (!Get.isRegistered<NavController>()) return true;
+    return Get.find<NavController>().selectedIndex.value == 2;
+  }
+
+  void _animateCameraTo(LatLng target, {double? zoom, bool force = false}) {
+    if (gmapController == null) return;
+    if (!force && !_isLocationTabVisible) return;
+    if (!force && pendingCenter.value != null) return;
+
+    final now = DateTime.now();
+    if (!force && _lastCameraMoveAt != null && now.difference(_lastCameraMoveAt!).inSeconds < 2) {
+      return;
+    }
+    if (!force && _lastCameraTarget != null) {
+      final moved = Geolocator.distanceBetween(
+        _lastCameraTarget!.latitude,
+        _lastCameraTarget!.longitude,
+        target.latitude,
+        target.longitude,
+      );
+      if (moved < 10.0) return;
+    }
+
+    _lastCameraMoveAt = now;
+    _lastCameraTarget = target;
+    try {
+      gmapController!.animateCamera(
+        zoom != null
+            ? CameraUpdate.newLatLngZoom(target, zoom)
+            : CameraUpdate.newLatLng(target),
+      );
+    } catch (_) {}
+  }
+
+  void onMapDisposed() {
+    gmapController = null;
   }
 
   void _subscribeToBroadcast() {
     if (linkedUserId.isEmpty) return;
     _cleanupTrackingChannel();
 
-    try {
-      final channelName = 'tracking:$linkedUserId';
-      _trackingChannel = supabase.channel(channelName);
-      _trackingChannel!
-          .onBroadcast(
-            event: 'location_update',
-            callback: (payload) {
-              final lat = (payload['latitude'] as num?)?.toDouble() ??
-                  (payload['lat'] as num?)?.toDouble();
-              final lng = (payload['longitude'] as num?)?.toDouble() ??
-                  (payload['lng'] as num?)?.toDouble();
-
-              if (lat != null && lng != null) {
-                receiverLocation.value = LatLng(lat, lng);
-
-                final updated = payload['updated_at']?.toString();
-                if (updated != null) {
-                  lastUpdatedAt.value =
-                      DateTime.tryParse(updated)?.toLocal() ?? DateTime.now();
-                } else {
-                  lastUpdatedAt.value = DateTime.now();
-                }
-                _updateTimeAgo();
-
-                if (gmapController != null && receiverLocation.value != null) {
-                  gmapController!.animateCamera(
-                    CameraUpdate.newLatLng(receiverLocation.value!),
-                  );
-                }
-
-                _checkGeofence();
-              }
-            },
-          )
-          .subscribe();
-    } catch (e) {
-      debugPrint("⚠️ LocationController broadcast subscribe error: $e");
-    }
+    _unsubscribeLocation = LocationRealtimeManager.instance.subscribe(
+      linkedUserId,
+      (update) {
+        if (isClosed) return;
+        final candidate = LatLng(update.latitude, update.longitude);
+        if (!isValidCoordinate(candidate)) return;
+        receiverLocation.value = candidate;
+        lastUpdatedAt.value = update.updatedAt;
+        _updateTimeAgo();
+        _animateCameraTo(candidate);
+        _checkGeofence();
+      },
+    );
   }
 
   void _cleanupTrackingChannel() {
-    if (_trackingChannel != null) {
-      try {
-        _trackingChannel!.unsubscribe();
-        supabase.removeChannel(_trackingChannel!);
-      } catch (_) {}
-      _trackingChannel = null;
-    }
+    _unsubscribeLocation?.call();
+    _unsubscribeLocation = null;
   }
 
   @override
@@ -150,7 +329,12 @@ class LocationController extends GetxController {
   }
 
   void _startTimeAgoTimer() {
+    if (_timer != null && _timer!.isActive) return;
     _timer = Timer.periodic(const Duration(minutes: 1), (timer) {
+      if (isClosed) {
+        timer.cancel();
+        return;
+      }
       _updateTimeAgo();
     });
   }
@@ -164,22 +348,73 @@ class LocationController extends GetxController {
     if (diff.inMinutes < 1) {
       timeAgo.value = 'Updated just now';
     } else if (diff.inMinutes < 60) {
-      timeAgo.value = 'Updated ${diff.inMinutes} minute(s) ago';
+      final mins = diff.inMinutes;
+      timeAgo.value = 'Updated $mins ${mins == 1 ? 'min' : 'mins'} ago';
     } else if (diff.inHours < 24) {
-      timeAgo.value = 'Updated ${diff.inHours} hour(s) ago';
+      final hrs = diff.inHours;
+      timeAgo.value = 'Updated $hrs ${hrs == 1 ? 'hr' : 'hrs'} ago';
     } else {
-      timeAgo.value = 'Updated ${diff.inDays} day(s) ago';
+      final days = diff.inDays;
+      timeAgo.value = 'Updated $days ${days == 1 ? 'day' : 'days'} ago';
     }
+  }
+
+  /// Displays a non-intrusive status banner above the bottom controls.
+  void showStatusMessage(
+    String title,
+    String message, {
+    bool isError = false,
+    bool isWarning = false,
+    bool isSuccess = false,
+  }) {
+    if (isClosed || Get.context == null) return;
+    final Color bgColor;
+    final Color fgColor;
+    final IconData icon;
+
+    if (isError) {
+      bgColor = const Color(0xFFFEF2F2);
+      fgColor = const Color(0xFFB91C1C);
+      icon = Icons.error_outline_rounded;
+    } else if (isWarning) {
+      bgColor = const Color(0xFFFFF7ED);
+      fgColor = const Color(0xFFB45309);
+      icon = Icons.warning_amber_rounded;
+    } else if (isSuccess) {
+      bgColor = const Color(0xFFEDF7F4);
+      fgColor = const Color(0xFF216E5D);
+      icon = Icons.check_circle_outline_rounded;
+    } else {
+      bgColor = Colors.white;
+      fgColor = const Color(0xFF2A2E43);
+      icon = Icons.info_outline_rounded;
+    }
+
+    Get.snackbar(
+      title,
+      message,
+      snackPosition: SnackPosition.TOP,
+      margin: const EdgeInsets.fromLTRB(16, 98, 16, 0),
+      borderRadius: 16,
+      backgroundColor: bgColor,
+      colorText: fgColor,
+      icon: Icon(icon, color: fgColor, size: 22),
+      duration: const Duration(seconds: 3),
+      boxShadows: [
+        BoxShadow(
+          color: Colors.black.withValues(alpha: 0.08),
+          blurRadius: 14,
+          offset: const Offset(0, 6),
+        ),
+      ],
+    );
   }
 
   /// Call when map is created
   void onMapCreated(GoogleMapController controller) {
     gmapController = controller;
-    // apply custom style if needed
-    // controller.setMapStyle(_mapStyle);
-    // if we already have receiverLocation, move camera
     if (receiverLocation.value != null) {
-      controller.animateCamera(CameraUpdate.newLatLngZoom(receiverLocation.value!, 15.0));
+      _animateCameraTo(receiverLocation.value!, zoom: 15.0, force: true);
     }
   }
 
@@ -192,112 +427,341 @@ class LocationController extends GetxController {
 
   Future<void> fetchLocation({bool isRefresh = false}) async {
     try {
-      print("📡 Fetching location for linkedUserId: $linkedUserId");
+      debugPrint("📡 Fetching location for linkedUserId: $linkedUserId");
       final data = await _locationService.getLocationOfLinkedUser(linkedUserId);
+      if (isClosed) return;
+
       if (data != null && data['latitude'] != null && data['longitude'] != null) {
         final lat = (data['latitude'] as num).toDouble();
         final lng = (data['longitude'] as num).toDouble();
-        receiverLocation.value = LatLng(lat, lng);
+        final candidate = LatLng(lat, lng);
+        if (!isValidCoordinate(candidate)) {
+          if (isRefresh) {
+            showStatusMessage(
+              'Location Unavailable',
+              'Received invalid coordinates from the receiver device.',
+              isWarning: true,
+            );
+          }
+          return;
+        }
+        receiverLocation.value = candidate;
         if (data['updated_at'] != null) {
           final raw = data['updated_at'] as String;
-
           debugPrint("🕒 RAW updated_at from DB: $raw");
-
-          final parsed = DateTime.parse(raw);
-          final localTime = parsed.toLocal();
-
-          debugPrint("🕒 Parsed local time: $localTime");
-
-          lastUpdatedAt.value = localTime;
-          _updateTimeAgo();
+          final parsed = DateTime.tryParse(raw);
+          if (parsed != null) {
+            final localTime = parsed.toLocal();
+            debugPrint("🕒 Parsed local time: $localTime");
+            lastUpdatedAt.value = localTime;
+            _updateTimeAgo();
+          }
         }
 
-
-
-        // center map on update only if user hasn't panned the map (we keep it simple and center)
-        if (gmapController != null) {
-          gmapController!.animateCamera(CameraUpdate.newLatLng(receiverLocation.value!));
-        }
+        // Center map only when this tab is visible and movement is meaningful.
+        _animateCameraTo(candidate);
 
         _checkGeofence();
       } else {
         if (isRefresh) {
-          Get.snackbar('Location Not Found', 'Receiver may not be sharing location', snackPosition: SnackPosition.BOTTOM);
+          showStatusMessage(
+            'Location Not Found',
+            'The receiver may not be sharing their location right now.',
+            isWarning: true,
+          );
         }
       }
     } catch (e) {
-      print('[LocationController] fetchLocation error: $e');
-      Future.delayed(Duration.zero, () {
-        Get.snackbar('Error', 'Unable to fetch location', snackPosition: SnackPosition.BOTTOM);
-      });
-
+      debugPrint('[LocationController] fetchLocation error: $e');
+      if (isRefresh) {
+        showStatusMessage(
+          'Unable to Refresh',
+          'Could not fetch the receiver\'s latest location.',
+          isError: true,
+        );
+      }
     }
   }
 
   Future<void> fetchGeofence() async {
     try {
       final g = await _locationService.fetchGeofence(linkedUserId);
-      if (g != null) {
-        safeCenter.value = LatLng((g['latitude'] as num).toDouble(), (g['longitude'] as num).toDouble());
-        safeRadius.value = (g['radius'] as num).toInt();
+      if (isClosed) return;
+
+      if (g != null && g['latitude'] != null && g['longitude'] != null) {
+        final center = LatLng(
+          (g['latitude'] as num).toDouble(),
+          (g['longitude'] as num).toDouble(),
+        );
+        if (!isValidCoordinate(center)) {
+          safeCenter.value = null;
+          geofenceActive.value = false;
+          _checkGeofence();
+          return;
+        }
+        safeCenter.value = center;
+        safeRadius.value =
+            ((g['radius'] as num?)?.toInt() ?? defaultSafeRadius)
+                .clamp(minSafeRadius, maxSafeRadius);
         geofenceActive.value = true;
       } else {
         safeCenter.value = null;
         geofenceActive.value = false;
       }
-    } catch (e) {
-      print('[LocationController] fetchGeofence error: $e');
-    }
-  }
-
-  Future<void> saveGeofence(LatLng center, int radius) async {
-    final ok = await _locationService.saveGeofence(linkedUserId, center.latitude, center.longitude, radius);
-    if (ok) {
-      safeCenter.value = center;
-      safeRadius.value = radius;
-      geofenceActive.value = true;
-      Get.snackbar('Saved', 'Safe zone saved successfully', snackPosition: SnackPosition.BOTTOM);
       _checkGeofence();
-    } else {
-      Get.snackbar('Error', 'Could not save safe zone', snackPosition: SnackPosition.BOTTOM);
+    } catch (e) {
+      debugPrint('[LocationController] fetchGeofence error: $e');
     }
   }
 
-  Future<void> removeGeofence() async {
-    final ok = await _locationService.removeGeofence(linkedUserId);
-    if (ok) {
-      safeCenter.value = null;
-      safeRadius.value = 300;
-      geofenceActive.value = false;
-      geofenceTriggered.value = false;
-      Get.snackbar('Removed', 'Safe zone removed', snackPosition: SnackPosition.BOTTOM);
-    } else {
-      Get.snackbar('Error', 'Could not remove safe zone', snackPosition: SnackPosition.BOTTOM);
+  void selectPendingCenter(
+    LatLng center, {
+    bool fromReceiverLocation = false,
+  }) {
+    if (!isValidCoordinate(center)) return;
+    pendingCenter.value = center;
+    pendingRadius.value = geofenceActive.value
+        ? safeRadius.value.clamp(minSafeRadius, maxSafeRadius)
+        : defaultSafeRadius;
+    pendingUsesReceiverLocation.value = fromReceiverLocation;
+  }
+
+  void setPendingRadius(int radius) {
+    pendingRadius.value = radius.clamp(minSafeRadius, maxSafeRadius);
+  }
+
+  void clearPendingCenter() {
+    pendingCenter.value = null;
+    pendingUsesReceiverLocation.value = false;
+  }
+
+  Future<bool> saveGeofence(LatLng center, int radius) async {
+    if (isSavingGeofence.value) return false;
+    if (!isValidCoordinate(center)) {
+      showStatusMessage(
+        'Invalid Location',
+        'Please choose a valid area on the map.',
+        isWarning: true,
+      );
+      return false;
+    }
+
+    final clampedRadius = radius.clamp(minSafeRadius, maxSafeRadius);
+    final wasActive = geofenceActive.value;
+    isSavingGeofence.value = true;
+
+    try {
+      final ok = await _locationService.saveGeofence(
+        linkedUserId,
+        center.latitude,
+        center.longitude,
+        clampedRadius,
+      );
+      if (isClosed) return false;
+
+      if (ok) {
+        safeCenter.value = center;
+        safeRadius.value = clampedRadius;
+        geofenceActive.value = true;
+        pendingCenter.value = null;
+        pendingUsesReceiverLocation.value = false;
+        _wasOutsideSafeZone = false;
+        safeZoneStatus.value = SafeZoneStatus.inside;
+        _checkGeofence();
+        unawaited(_notifyReceiverGeofenceSync(center, clampedRadius));
+        showStatusMessage(
+          wasActive ? 'Safe Zone Updated' : 'Safe Zone Active',
+          wasActive
+              ? 'The Safe Zone area has been updated.'
+              : 'You\'ll be notified if the receiver leaves this area.',
+          isSuccess: true,
+        );
+        return true;
+      } else {
+        showStatusMessage(
+          'Could Not Save',
+          'Please check your connection and try again.',
+          isError: true,
+        );
+        return false;
+      }
+    } catch (e) {
+      debugPrint('[LocationController] saveGeofence error: $e');
+      showStatusMessage(
+        'Could Not Save',
+        'An unexpected error occurred while saving the Safe Zone.',
+        isError: true,
+      );
+      return false;
+    } finally {
+      if (!isClosed) {
+        isSavingGeofence.value = false;
+      }
+    }
+  }
+
+  Future<bool> removeGeofence() async {
+    if (isRemovingGeofence.value) return false;
+    isRemovingGeofence.value = true;
+
+    try {
+      final ok = await _locationService.removeGeofence(linkedUserId);
+      if (isClosed) return false;
+
+      if (ok) {
+        safeCenter.value = null;
+        safeRadius.value = defaultSafeRadius;
+        geofenceActive.value = false;
+        geofenceTriggered.value = false;
+        pendingCenter.value = null;
+        pendingUsesReceiverLocation.value = false;
+        _wasOutsideSafeZone = false;
+        safeZoneStatus.value = SafeZoneStatus.none;
+        distanceFromCenterMeters.value = null;
+        unawaited(_notifyReceiverGeofenceRemove());
+        showStatusMessage(
+          'Safe Zone Removed',
+          'Tap on the map anytime to set a new Safe Zone.',
+          isSuccess: true,
+        );
+        return true;
+      } else {
+        showStatusMessage(
+          'Could Not Remove',
+          'Please check your connection and try again.',
+          isError: true,
+        );
+        return false;
+      }
+    } catch (e) {
+      debugPrint('[LocationController] removeGeofence error: $e');
+      showStatusMessage(
+        'Could Not Remove',
+        'An unexpected error occurred while removing the Safe Zone.',
+        isError: true,
+      );
+      return false;
+    } finally {
+      if (!isClosed) {
+        isRemovingGeofence.value = false;
+      }
     }
   }
 
   void _checkGeofence() {
-    if (!geofenceActive.value || safeCenter.value == null || receiverLocation.value == null) {
-      geofenceTriggered.value = false;
+    final result = evaluateGeofenceState(
+      isActive: geofenceActive.value,
+      center: safeCenter.value,
+      radiusMeters: safeRadius.value,
+      receiver: receiverLocation.value,
+      previouslyOutside: _wasOutsideSafeZone,
+      currentStatus: safeZoneStatus.value,
+    );
+
+    _wasOutsideSafeZone = result.wasOutside;
+    geofenceTriggered.value = result.triggered;
+    safeZoneStatus.value = result.status;
+    distanceFromCenterMeters.value = result.distanceMeters;
+  }
+
+  /// Opens Google Maps directions externally with the receiver's coordinates.
+  Future<void> openDirectionsToReceiver() async {
+    if (isLaunchingDirections.value) return;
+
+    final loc = receiverLocation.value;
+    if (loc == null) {
+      showStatusMessage(
+        'Location Unavailable',
+        'Waiting for the receiver\'s location before opening directions.',
+        isWarning: true,
+      );
       return;
     }
-    final dist = Geolocator.distanceBetween(
-      safeCenter.value!.latitude,
-      safeCenter.value!.longitude,
-      receiverLocation.value!.latitude,
-      receiverLocation.value!.longitude,
-    ); // in meters
-    if (dist > safeRadius.value) {
-      geofenceTriggered.value = true;
-    } else {
-      geofenceTriggered.value = false;
+
+    if (!isValidCoordinate(loc)) {
+      showStatusMessage(
+        'Invalid Location',
+        'The receiver\'s current coordinates are unavailable or invalid.',
+        isWarning: true,
+      );
+      return;
+    }
+
+    isLaunchingDirections.value = true;
+    final uri = buildDirectionsUri(loc);
+
+    try {
+      bool launched = false;
+      try {
+        launched = await launchUrl(
+          uri,
+          mode: LaunchMode.externalApplication,
+        );
+      } catch (e) {
+        debugPrint('[LocationController] externalApplication launch failed: $e');
+        launched = false;
+      }
+
+      if (!launched) {
+        launched = await launchUrl(
+          uri,
+          mode: LaunchMode.platformDefault,
+        );
+      }
+
+      if (!launched && !isClosed) {
+        showStatusMessage(
+          'Could Not Open Maps',
+          'Unable to launch Google Maps or a browser on this device.',
+          isError: true,
+        );
+      }
+    } catch (e) {
+      debugPrint('[LocationController] openDirectionsToReceiver error: $e');
+      if (!isClosed) {
+        showStatusMessage(
+          'Directions Failed',
+          'Could not open Google Maps directions right now.',
+          isError: true,
+        );
+      }
+    } finally {
+      if (!isClosed) {
+        isLaunchingDirections.value = false;
+      }
+    }
+  }
+
+  Future<void> _notifyReceiverGeofenceSync(LatLng center, int radius) async {
+    try {
+      final saved = await _locationService.fetchGeofence(linkedUserId);
+      final geofenceId = saved?['id']?.toString() ?? 'gf_$linkedUserId';
+      final caregiverId = supabase.auth.currentUser?.id;
+      await FcmService.sendGeofenceSync(
+        receiverId: linkedUserId,
+        geofenceId: geofenceId,
+        latitude: center.latitude,
+        longitude: center.longitude,
+        radius: radius,
+        caregiverId: caregiverId,
+      );
+    } catch (e) {
+      debugPrint('[LocationController] Failed to push geofence sync FCM: $e');
+    }
+  }
+
+  Future<void> _notifyReceiverGeofenceRemove() async {
+    try {
+      await FcmService.sendGeofenceRemove(receiverId: linkedUserId);
+    } catch (e) {
+      debugPrint('[LocationController] Failed to push geofence remove FCM: $e');
     }
   }
 
   /// Utility: set safe center to current receiver location (for easy set)
   void setSafeCenterToReceiver() {
-    if (receiverLocation.value != null) {
-      safeCenter.value = receiverLocation.value;
+    if (hasValidReceiverLocation) {
+      selectPendingCenter(receiverLocation.value!, fromReceiverLocation: true);
     }
   }
 }
