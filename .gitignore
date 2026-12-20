@@ -54,3 +54,22 @@ android/app/google-services.json
 lib/firebase_options.dart
 
 project_report
+
+# Audit & optimization reports
+BATTERY_USAGE_AUDIT.md
+BATTERY_OPTIMIZATION_REPORT.md
+
+# Unversioned project report documents, scripts, and generated diagrams
+ElderCare_Project_Report.docx
+ElderCare_Project_Report.pdf
+diagram_*.png
+mmec_logo.png
+generate_diagrams.py
+generate_full_document.py
+report_builder_blocks.py
+report_builder_core.py
+report_helpers.py
+
+# Generated Gradle reports & JVM crash dumps
+android/build/
+hs_err_pid*.log
