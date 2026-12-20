@@ -1,17 +1,20 @@
 import 'dart:async';
 
 import 'package:battery_plus/battery_plus.dart';
-import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:health/health.dart';
-import 'package:pedometer/pedometer.dart';
 import 'package:geolocator/geolocator.dart';
+import 'package:permission_handler/permission_handler.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import '../../../app/utils/constants.dart';
 import '../../../core/repositories/user_repository.dart';
+import '../../../core/services/adaptive_location_policy.dart';
 import '../../../core/services/cache_service.dart';
 import '../../../core/services/fcm_service.dart';
+import '../../../core/services/native_geofence_service.dart';
+import '../../../core/services/notification_service.dart';
 import '../../events/controllers/events_controller.dart';
 import '../../events/widgets/healthconnect_dialog.dart';
 import '../../tasks/controllers/task_controller.dart';
@@ -65,12 +68,24 @@ class ReceiverDashboardController extends GetxController {
   bool _isSendingLocation = false;
   bool _promptedLocationSettings = false;
   bool _hasExitedSafeZone = false;
+  bool _nativeGeofenceRegisteredWithBg = false;
+  bool _promptedBackgroundPermission = false;
+  String? _cachedCaregiverId;
+  StreamSubscription<AuthState>? _authStateSub;
   final isSharingLocation = false.obs;
   final locationStatusMessage = "Initializing...".obs;
 
+  bool _isAppInForeground = true;
+  TrackingMode _trackingMode = TrackingMode.moving;
+  int _stationaryStreak = 0;
+  final AdaptiveTrackingConfig trackingConfig = AdaptiveLocationPolicy.defaultConfig;
   RealtimeChannel? _trackingChannel;
-  static const Duration _dbLocationSyncInterval = Duration(minutes: 15);
   DateTime? _lastDbLocationSync;
+  DateTime? _nextDbRetryAllowedAt;
+  double? _lastDbLatitude;
+  double? _lastDbLongitude;
+  bool _isSyncingLocationToDb = false;
+  bool _locationDirty = false;
   double? _lastLatitude;
   double? _lastLongitude;
 
@@ -87,9 +102,11 @@ class ReceiverDashboardController extends GetxController {
   
   // STEPS
   
-  StreamSubscription<StepCount>? _stepSub;
-  StreamSubscription<String>? _tokenRefreshSub;
   Timer? _stepsFlushTimer;
+  static const Duration _stepSyncInterval = Duration(minutes: 20);
+  int? _lastSyncedSteps;
+  String? _lastSyncedStepDate;
+  bool _isSyncingSteps = false;
   bool _stepsStarted = false;
   bool _isStartingSteps = false;
   bool _healthDialogShown = false;
@@ -122,10 +139,292 @@ class ReceiverDashboardController extends GetxController {
   void onInit() {
     super.onInit();
     debugPrint("🚀 ReceiverDashboardController initialized");
+    _setupNativeGeofenceListeners();
     loadDashboard();
 
     syncFcmToken();
     _notifyCaregiverAppOpened();
+  }
+
+  void _setupNativeGeofenceListeners() {
+    if (!NativeGeofenceService.isSupported) return;
+
+    NativeGeofenceService.setTransitionListener((event) {
+      final transition = event['transition']?.toString();
+      final isOutside = event['isOutside'] == true;
+      final previousOutside = _hasExitedSafeZone;
+      _hasExitedSafeZone = isOutside;
+      if (isOutside && !previousOutside) {
+        _setTrackingMode(TrackingMode.breach);
+      } else if (!isOutside && previousOutside) {
+        _stationaryStreak = 0;
+        _setTrackingMode(TrackingMode.moving);
+      }
+      debugPrint("📍 Native geofence event received in Flutter: $transition (outside=$isOutside)");
+    });
+
+    _authStateSub?.cancel();
+    _authStateSub = supabase.auth.onAuthStateChange.listen((data) {
+      final session = data.session;
+      if (session == null) {
+        _nativeGeofenceRegisteredWithBg = false;
+        _cachedCaregiverId = null;
+        return;
+      }
+      unawaited(_syncNativeAuthContext(caregiverId: _cachedCaregiverId));
+    });
+  }
+
+  Future<void> onAppResumed() async {
+    if (isClosed) return;
+    _isAppInForeground = true;
+    await _syncNativeAuthContext();
+    await _flushPendingGeofenceEvents();
+    await _syncNativeGeofenceFromCacheOrServer();
+    if (_locationStarted) {
+      _scheduleNextLocationTick();
+      unawaited(_sendLocationOnce());
+    }
+    if (_stepsStarted) {
+      _startStepSyncTimer();
+      unawaited(_fetchTodaySteps());
+    }
+  }
+
+  Future<void> onAppBackgrounded() async {
+    _isAppInForeground = false;
+    // Pause UI-isolate timer when native Android geofencing owns background monitoring.
+    if (_nativeGeofenceRegisteredWithBg) {
+      _locationTimer?.cancel();
+      _locationTimer = null;
+      debugPrint("⏸️ Paused adaptive GPS timer in background (native geofencing active)");
+    }
+    // Pause periodic Health Connect timer in background; syncs immediately on resume.
+    _stepsFlushTimer?.cancel();
+    _stepsFlushTimer = null;
+    await flushLocationToDatabase();
+  }
+
+  void _setTrackingMode(TrackingMode nextMode) {
+    if (_trackingMode == nextMode) return;
+    debugPrint("🧭 Tracking mode changed: ${_trackingMode.name} → ${nextMode.name}");
+    _trackingMode = nextMode;
+    if (_isAppInForeground && _locationStarted) {
+      _scheduleNextLocationTick();
+    }
+  }
+
+  void _scheduleNextLocationTick() {
+    _locationTimer?.cancel();
+    _locationTimer = null;
+    if (isClosed || !_locationStarted) return;
+    if (!_isAppInForeground && _nativeGeofenceRegisteredWithBg) return;
+
+    final interval = AdaptiveLocationPolicy.intervalForMode(
+      _trackingMode,
+      config: trackingConfig,
+    );
+    _locationTimer = Timer(interval, () {
+      _locationTimer = null;
+      if (isClosed || !_locationStarted) return;
+      if (!_isAppInForeground && _nativeGeofenceRegisteredWithBg) return;
+      unawaited(_sendLocationOnce());
+    });
+  }
+
+  Future<void> _syncNativeAuthContext({String? caregiverId}) async {
+    if (!NativeGeofenceService.isSupported) return;
+    final session = supabase.auth.currentSession;
+    final user = supabase.auth.currentUser;
+    if (session == null || user == null) return;
+
+    String? resolvedCaregiverId = caregiverId ?? _cachedCaregiverId;
+    if (resolvedCaregiverId == null || resolvedCaregiverId.isEmpty) {
+      try {
+        resolvedCaregiverId = await _getCaregiverId().timeout(_networkTimeout);
+        _cachedCaregiverId = resolvedCaregiverId;
+      } catch (_) {}
+    }
+
+    final expiresAtMs = session.expiresAt != null
+        ? session.expiresAt! * 1000
+        : DateTime.now().add(const Duration(hours: 1)).millisecondsSinceEpoch;
+
+    await NativeGeofenceService.configureAuthContext(
+      supabaseUrl: constants.supabaseUrl,
+      supabaseAnonKey: constants.supabaseKey,
+      userId: user.id,
+      accessToken: session.accessToken,
+      refreshToken: session.refreshToken,
+      tokenExpiresAtMs: expiresAtMs,
+      caregiverId: resolvedCaregiverId,
+    );
+  }
+
+  Future<void> _flushPendingGeofenceEvents() async {
+    if (!NativeGeofenceService.isSupported) return;
+    final pending = await NativeGeofenceService.consumePendingEvents();
+    if (pending.isEmpty) return;
+
+    debugPrint("🔄 Flushing ${pending.length} queued native geofence event(s)");
+    final user = supabase.auth.currentUser;
+    if (user == null) return;
+
+    final caregiverId = _cachedCaregiverId ?? await _getCaregiverId();
+    _cachedCaregiverId = caregiverId;
+
+    for (final event in pending) {
+      final lat = (event['latitude'] as num?)?.toDouble();
+      final lng = (event['longitude'] as num?)?.toDouble();
+      final ts = event['timestamp']?.toString() ?? DateTime.now().toUtc().toIso8601String();
+      final transition = event['transition']?.toString() ?? '';
+      final isOutside = event['is_outside'] == true;
+      final shouldAlert = event['should_alert'] == true;
+      final geofenceId = event['geofence_id']?.toString() ?? '';
+
+      if (lat != null && lng != null && !(lat == 0.0 && lng == 0.0)) {
+        try {
+          await supabase.from('user_locations').upsert(
+            {
+              'user_id': user.id,
+              'latitude': lat,
+              'longitude': lng,
+              'last_activity_at': ts,
+              'updated_at': ts,
+            },
+            onConflict: 'user_id',
+          );
+        } catch (e) {
+          debugPrint("⚠️ Failed flushing queued geofence location: $e");
+        }
+      }
+
+      if (shouldAlert && caregiverId != null && caregiverId.isNotEmpty) {
+        final title = transition == 'EXIT' ? 'Safe Zone Alert!' : 'Safe Zone Update';
+        final body = transition == 'EXIT'
+            ? 'The receiver has left the safe zone.'
+            : 'The receiver has returned to the safe zone.';
+        await FcmService.sendNotification(
+          receiverId: caregiverId,
+          title: title,
+          body: body,
+          type: 'location_alert',
+          extraData: {
+            'transition': transition,
+            'is_outside': isOutside.toString(),
+            if (geofenceId.isNotEmpty) 'geofence_id': geofenceId,
+          },
+        );
+      }
+    }
+  }
+
+  Future<void> _syncNativeGeofenceFromCacheOrServer() async {
+    if (!NativeGeofenceService.isSupported) return;
+    final user = supabase.auth.currentUser;
+    if (user == null) return;
+
+    try {
+      final res = await supabase
+          .from('geofences')
+          .select()
+          .eq('receiver_id', user.id)
+          .order('updated_at', ascending: false)
+          .limit(1)
+          .maybeSingle();
+
+      final cacheKey = CacheService.userKey(user.id, 'geofence');
+      if (res == null) {
+        _cachedGeofence = {'empty': true};
+        _geofenceCachedAt = DateTime.now();
+        _nativeGeofenceRegisteredWithBg = false;
+        try {
+          await CacheService.instance.set(cacheKey, {'empty': true});
+        } catch (_) {}
+        await NativeGeofenceService.removeGeofence();
+        return;
+      }
+
+      _cachedGeofence = res;
+      _geofenceCachedAt = DateTime.now();
+      try {
+        await CacheService.instance.set(cacheKey, res);
+      } catch (_) {}
+
+      await _registerNativeGeofence(user.id, res);
+    } catch (e) {
+      debugPrint("⚠️ Native geofence sync failed; attempting restore: $e");
+      await NativeGeofenceService.restoreGeofence();
+    }
+  }
+
+  Future<void> _registerNativeGeofence(
+    String userId,
+    Map<String, dynamic> geofence,
+  ) async {
+    if (!NativeGeofenceService.isSupported) return;
+    final lat = (geofence['latitude'] as num?)?.toDouble();
+    final lng = (geofence['longitude'] as num?)?.toDouble();
+    final radius = (geofence['radius'] as num?)?.toInt();
+    final geofenceId = geofence['id']?.toString() ?? 'gf_$userId';
+    if (lat == null || lng == null || radius == null) return;
+
+    final updatedRaw = geofence['updated_at']?.toString();
+    final updatedMs = updatedRaw != null
+        ? DateTime.tryParse(updatedRaw)?.millisecondsSinceEpoch
+        : null;
+
+    final result = await NativeGeofenceService.registerGeofence(
+      geofenceId: geofenceId,
+      receiverId: userId,
+      latitude: lat,
+      longitude: lng,
+      radius: radius,
+      updatedAtMs: updatedMs,
+      caregiverId: _cachedCaregiverId,
+    );
+
+    _nativeGeofenceRegisteredWithBg = result.isSuccess;
+    debugPrint("🛡️ Native geofence register result: ${result.status} (${result.message ?? 'ok'})");
+
+    if (result.needsBackgroundPermission && !_promptedBackgroundPermission && !isClosed) {
+      _promptedBackgroundPermission = true;
+      _maybePromptBackgroundLocationRationale();
+    }
+  }
+
+  void _maybePromptBackgroundLocationRationale() {
+    if (Get.isDialogOpen == true || Get.context == null) return;
+    Get.dialog(
+      AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: const Text('Background Safe Zone Access'),
+        content: const Text(
+          'To keep Safe Zone alerts working even when ElderCare is closed or the screen is locked, please allow location access "All the time" in Settings.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Get.back(),
+            child: const Text('Not Now'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFF7AB7A7),
+              foregroundColor: Colors.white,
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+            ),
+            onPressed: () async {
+              Get.back();
+              await Permission.locationAlways.request();
+              if (!isClosed) {
+                await _syncNativeGeofenceFromCacheOrServer();
+              }
+            },
+            child: const Text('Allow'),
+          ),
+        ],
+      ),
+    );
   }
 
   Future<void> _notifyCaregiverAppOpened() async {
@@ -147,12 +446,14 @@ class ReceiverDashboardController extends GetxController {
   @override
   void onClose() {
     debugPrint("🧹 ReceiverDashboardController disposed");
+    NativeGeofenceService.setTransitionListener(null);
+    _authStateSub?.cancel();
     flushLocationToDatabase();
     _cleanupTrackingChannel();
-    _stepSub?.cancel();
-    _tokenRefreshSub?.cancel();
     _stepsFlushTimer?.cancel();
+    _stepsFlushTimer = null;
     _locationTimer?.cancel();
+    _locationTimer = null;
     super.onClose();
   }
 
@@ -323,12 +624,12 @@ class ReceiverDashboardController extends GetxController {
         Get.find<ReceiverLocationController>().cancelTrackingIfDashboardActive();
       }
 
-      _locationTimer?.cancel();
-      _locationTimer = Timer.periodic(
-        const Duration(minutes: 2),
-        (_) => _sendLocationOnce(),
-      );
+      _scheduleNextLocationTick();
 
+      unawaited(_syncNativeAuthContext().then((_) async {
+        await _flushPendingGeofenceEvents();
+        await _syncNativeGeofenceFromCacheOrServer();
+      }));
       unawaited(_sendLocationOnce());
     } catch (e) {
       debugPrint("❌ Location sharing setup error: $e");
@@ -358,11 +659,35 @@ class ReceiverDashboardController extends GetxController {
     }
   }
 
-  Future<void> _syncLocationToPostgres(String userId, double lat, double lng) async {
-    try {
-      final nowIso = DateTime.now().toUtc().toIso8601String();
-      _lastDbLocationSync = DateTime.now();
+  Future<void> _syncLocationToPostgres(
+    String userId,
+    double lat,
+    double lng, {
+    bool isLifecycleFlush = false,
+  }) async {
+    if (_isSyncingLocationToDb) return;
+    final now = DateTime.now();
 
+    final shouldWrite = AdaptiveLocationPolicy.shouldWriteLocationToDb(
+      lat: lat,
+      lng: lng,
+      lastDbLat: _lastDbLatitude,
+      lastDbLng: _lastDbLongitude,
+      lastDbSyncAt: _lastDbLocationSync,
+      nextRetryAllowedAt: _nextDbRetryAllowedAt,
+      now: now,
+      isDirty: _locationDirty,
+      isLifecycleFlush: isLifecycleFlush,
+      config: trackingConfig,
+    );
+
+    if (!shouldWrite) {
+      return;
+    }
+
+    _isSyncingLocationToDb = true;
+    try {
+      final nowIso = now.toUtc().toIso8601String();
       await supabase.from('user_locations').upsert(
         {
           'user_id': userId,
@@ -374,14 +699,25 @@ class ReceiverDashboardController extends GetxController {
         onConflict: 'user_id',
       );
 
+      _lastDbLocationSync = now;
+      _lastDbLatitude = lat;
+      _lastDbLongitude = lng;
+      _locationDirty = false;
+      _nextDbRetryAllowedAt = null;
+
       if (Get.isRegistered<ActivityController>()) {
         final actCtrl = Get.find<ActivityController>();
-        actCtrl.recordServerSync(DateTime.now());
+        actCtrl.recordServerSync(now);
         actCtrl.markActive(syncToServer: false);
       }
-      debugPrint("💾 Historical backup location written to Postgres");
+      debugPrint("💾 Location synced to Postgres (flush=$isLifecycleFlush)");
     } catch (e) {
-      debugPrint("⚠️ Historical location backup failed: $e");
+      // Retain dirty flag and apply retry backoff to avoid hammering Supabase when offline.
+      _locationDirty = true;
+      _nextDbRetryAllowedAt = now.add(trackingConfig.dbFailureRetryCooldown);
+      debugPrint("⚠️ Location DB sync failed (will retry after backoff): $e");
+    } finally {
+      _isSyncingLocationToDb = false;
     }
   }
 
@@ -389,7 +725,12 @@ class ReceiverDashboardController extends GetxController {
     final user = supabase.auth.currentUser;
     if (user == null) return;
     if (_lastLatitude != null && _lastLongitude != null) {
-      await _syncLocationToPostgres(user.id, _lastLatitude!, _lastLongitude!);
+      await _syncLocationToPostgres(
+        user.id,
+        _lastLatitude!,
+        _lastLongitude!,
+        isLifecycleFlush: true,
+      );
     }
   }
 
@@ -401,16 +742,17 @@ class ReceiverDashboardController extends GetxController {
       final user = supabase.auth.currentUser;
       if (user == null) return;
 
+      final accuracy = AdaptiveLocationPolicy.accuracyForMode(_trackingMode);
       Position? position;
       try {
         position = await Geolocator.getCurrentPosition(
-          locationSettings: const LocationSettings(
-            accuracy: LocationAccuracy.medium,
+          locationSettings: LocationSettings(
+            accuracy: accuracy,
             timeLimit: _locationTimeout,
           ),
         );
       } catch (e) {
-        debugPrint("⚠️ getCurrentPosition timed out/failed ($e); trying last known position");
+        debugPrint("⚠️ getCurrentPosition (${accuracy.name}) timed out/failed ($e); trying last known position");
         try {
           position = await Geolocator.getLastKnownPosition();
         } catch (lastErr) {
@@ -418,18 +760,36 @@ class ReceiverDashboardController extends GetxController {
         }
       }
 
-      if (position == null) {
+      if (position == null ||
+          !AdaptiveLocationPolicy.isValidLatLng(position.latitude, position.longitude)) {
         locationStatusMessage.value = "Waiting for GPS...";
-        debugPrint("⚠️ No location fix available for this tick");
+        debugPrint("⚠️ No valid location fix available for this tick");
         return;
       }
+
+      // Evaluate movement-aware adaptive mode before scheduling the next tick.
+      final evaluation = AdaptiveLocationPolicy.evaluateTrackingMode(
+        isOutsideSafeZone: _hasExitedSafeZone,
+        previousLat: _lastLatitude,
+        previousLng: _lastLongitude,
+        currentLat: position.latitude,
+        currentLng: position.longitude,
+        currentStationaryStreak: _stationaryStreak,
+        config: trackingConfig,
+      );
+      _stationaryStreak = evaluation.stationaryStreak;
+      _trackingMode = evaluation.mode;
 
       locationStatusMessage.value = "Sharing location";
       _lastLatitude = position.latitude;
       _lastLongitude = position.longitude;
+      _locationDirty = true;
 
       debugPrint(
-          "📍 Broadcasting live location → lat: ${position.latitude}, lng: ${position.longitude}");
+        "📍 Broadcasting live location (${_trackingMode.name}, "
+        "moved=${evaluation.displacementMeters?.round() ?? 0}m) → "
+        "lat: ${position.latitude}, lng: ${position.longitude}",
+      );
 
       final nowIso = DateTime.now().toUtc().toIso8601String();
 
@@ -454,20 +814,18 @@ class ReceiverDashboardController extends GetxController {
         Get.find<ActivityController>().markActive(syncToServer: false);
       }
 
-      // 3. Historical backup write to Postgres every 15-30 minutes
-      if (_lastDbLocationSync == null ||
-          DateTime.now().difference(_lastDbLocationSync!) >= _dbLocationSyncInterval) {
-        await _syncLocationToPostgres(user.id, position.latitude, position.longitude);
-      }
+      // 3. Throttled, dirty-checked, distance-filtered Postgres backup write
+      await _syncLocationToPostgres(user.id, position.latitude, position.longitude);
 
-      // Check Geofence on each update
-      _checkSafeZone(position.latitude, position.longitude);
+      // 4. Foreground geofence evaluation (native handles background alerts)
+      await _checkSafeZone(position.latitude, position.longitude);
 
-      debugPrint("📍 Location tick completed");
+      debugPrint("📍 Location tick completed (next=${AdaptiveLocationPolicy.intervalForMode(_trackingMode, config: trackingConfig).inSeconds}s)");
     } catch (e) {
       debugPrint("⚠️ Location tick error: $e");
     } finally {
       _isSendingLocation = false;
+      _scheduleNextLocationTick();
     }
   }
 
@@ -500,15 +858,19 @@ class ReceiverDashboardController extends GetxController {
             .from('geofences')
             .select()
             .eq('receiver_id', user.id)
+            .order('updated_at', ascending: false)
+            .limit(1)
             .maybeSingle();
 
         if (res == null) {
           // Cache negative result with TTL to avoid repeated queries when no geofence exists
           _cachedGeofence = {'empty': true};
           _geofenceCachedAt = DateTime.now();
+          _nativeGeofenceRegisteredWithBg = false;
           try {
             await CacheService.instance.set(cacheKey, {'empty': true});
           } catch (_) {}
+          await NativeGeofenceService.removeGeofence();
           return;
         }
 
@@ -517,18 +879,35 @@ class ReceiverDashboardController extends GetxController {
         try {
           await CacheService.instance.set(cacheKey, res);
         } catch (_) {}
+        await _registerNativeGeofence(user.id, res);
       }
 
       if (_cachedGeofence == null || _cachedGeofence!['empty'] == true) {
         return;
       }
 
+      // Escalate tracking mode in real time on Safe Zone breach/return.
       final double sLat = (_cachedGeofence!['latitude'] as num).toDouble();
       final double sLng = (_cachedGeofence!['longitude'] as num).toDouble();
       final int radius = (_cachedGeofence!['radius'] as num).toInt();
-
       final distance = Geolocator.distanceBetween(lat, lng, sLat, sLng);
-      if (distance > radius) {
+      final nowOutside = distance > radius;
+
+      if (nowOutside) {
+        _setTrackingMode(TrackingMode.breach);
+      } else if (_hasExitedSafeZone) {
+        _stationaryStreak = 0;
+        _setTrackingMode(TrackingMode.moving);
+      }
+
+      // When native Android GeofencingClient is active with background permission,
+      // avoid sending duplicate exit alerts from the foreground Dart timer.
+      if (_nativeGeofenceRegisteredWithBg) {
+        _hasExitedSafeZone = nowOutside;
+        return;
+      }
+
+      if (nowOutside) {
         if (!_hasExitedSafeZone) {
           _hasExitedSafeZone = true;
           final caregiverId = await _getCaregiverId();
@@ -583,12 +962,8 @@ class ReceiverDashboardController extends GetxController {
       // fetch steps immediately
       await _fetchTodaySteps();
 
-      // refresh every 5 minutes
-      _stepsFlushTimer?.cancel();
-      _stepsFlushTimer = Timer.periodic(
-        const Duration(minutes: 5),
-        (_) => _fetchTodaySteps(),
-      );
+      // refresh periodically while foregrounded (20 min interval; unchanged counts skipped)
+      _startStepSyncTimer();
 
       debugPrint("🚶 Health step tracking started");
     } catch (e) {
@@ -604,21 +979,66 @@ class ReceiverDashboardController extends GetxController {
     }
   }
 
+  void _startStepSyncTimer() {
+    _stepsFlushTimer?.cancel();
+    _stepsFlushTimer = null;
+    if (isClosed || !_stepsStarted || !_isAppInForeground) return;
+    _stepsFlushTimer = Timer.periodic(
+      _stepSyncInterval,
+      (_) => _fetchTodaySteps(),
+    );
+  }
+
+  /// Pure helper deciding whether a Health Connect step count requires a DB upsert.
+  static bool shouldSyncSteps({
+    required int steps,
+    required String dateKey,
+    required int? lastSyncedSteps,
+    required String? lastSyncedDate,
+  }) {
+    if (steps < 0) return false;
+    if (lastSyncedDate == dateKey && lastSyncedSteps == steps) return false;
+    return true;
+  }
+
   Future<void> _fetchTodaySteps() async {
+    if (_isSyncingSteps || isClosed) return;
     final user = supabase.auth.currentUser;
     if (user == null) return;
 
+    _isSyncingSteps = true;
     try {
       final now = DateTime.now();
       final midnight = DateTime(now.year, now.month, now.day);
+      final dateKey = midnight.toIso8601String().substring(0, 10);
 
-      int steps =
-          await _health.getTotalStepsInInterval(midnight, now) ?? 0;
+      // Hydrate last-synced snapshot from disk cache once so restarts skip unchanged writes.
+      final cacheKey = CacheService.userKey(user.id, 'steps_sync_state');
+      if (_lastSyncedStepDate == null) {
+        try {
+          final cached = CacheService.instance.get<Map<String, dynamic>>(
+            cacheKey,
+            fromJson: (j) => Map<String, dynamic>.from(j as Map),
+          );
+          if (cached != null) {
+            _lastSyncedStepDate = cached.data['date']?.toString();
+            _lastSyncedSteps = (cached.data['steps'] as num?)?.toInt();
+          }
+        } catch (_) {}
+      }
 
+      final steps = await _health.getTotalStepsInInterval(midnight, now) ?? 0;
       debugPrint("🚶 Today's steps from Health API: $steps");
 
-      final dateKey =
-      midnight.toIso8601String().substring(0, 10);
+      if (!shouldSyncSteps(
+        steps: steps,
+        dateKey: dateKey,
+        lastSyncedSteps: _lastSyncedSteps,
+        lastSyncedDate: _lastSyncedStepDate,
+      )) {
+        debugPrint("ℹ️ Step count unchanged ($steps on $dateKey); skipping DB upsert");
+        return;
+      }
 
       await supabase.from('steps_data').upsert(
         {
@@ -630,6 +1050,15 @@ class ReceiverDashboardController extends GetxController {
         onConflict: 'user_id,date',
       );
 
+      _lastSyncedStepDate = dateKey;
+      _lastSyncedSteps = steps;
+      try {
+        await CacheService.instance.set(cacheKey, {
+          'date': dateKey,
+          'steps': steps,
+        });
+      } catch (_) {}
+
       if (Get.isRegistered<ActivityController>()) {
         Get.find<ActivityController>().markActive(syncToServer: false);
       }
@@ -637,6 +1066,8 @@ class ReceiverDashboardController extends GetxController {
       debugPrint("🚶 Steps synced: $steps");
     } catch (e) {
       debugPrint("❌ Health step fetch error: $e");
+    } finally {
+      _isSyncingSteps = false;
     }
   }
 
@@ -655,17 +1086,20 @@ class ReceiverDashboardController extends GetxController {
     debugPrint("🚨 SEND SOS tapped by ${user.id}");
 
     try {
+      // Always request a FRESH high-accuracy GPS fix first for SOS (never stale cache first).
       Position? position;
       try {
-        position = await Geolocator.getLastKnownPosition();
-        position ??= await Geolocator.getCurrentPosition(
-          locationSettings: const LocationSettings(
+        position = await Geolocator.getCurrentPosition(
+          locationSettings: LocationSettings(
             accuracy: LocationAccuracy.high,
-            timeLimit: Duration(seconds: 8),
+            timeLimit: trackingConfig.sosLocationTimeout,
           ),
         );
       } catch (locErr) {
-        debugPrint("⚠️ Could not acquire current location for SOS: $locErr");
+        debugPrint("⚠️ Fresh high-accuracy SOS fix timed out/failed ($locErr); trying last known fallback");
+        try {
+          position = await Geolocator.getLastKnownPosition();
+        } catch (_) {}
       }
 
       final double lat = position?.latitude ?? 0.0;
@@ -823,6 +1257,7 @@ class ReceiverDashboardController extends GetxController {
       if (!isClosed) {
         unawaited(startAutomaticLocationSharing());
         unawaited(startStepTracking());
+        unawaited(onAppResumed());
       }
     } finally {
       _isRefreshing = false;
@@ -830,72 +1265,7 @@ class ReceiverDashboardController extends GetxController {
   }
 
   Future<void> syncFcmToken() async {
-    try {
-      final user = supabase.auth.currentUser;
-
-      if (user == null) {
-        debugPrint("❌ Cannot sync FCM token: user not logged in");
-        return;
-      }
-
-      final userId = user.id;
-      debugPrint("👤 Syncing FCM for user: $userId");
-
-      final fcm = FirebaseMessaging.instance;
-      final token = await fcm.getToken();
-
-      debugPrint("🔥 FCM TOKEN: $token");
-
-      final cacheKey = CacheService.userKey(userId, 'fcm_token');
-      String? cachedToken;
-      try {
-        cachedToken = CacheService.instance.get<String>(cacheKey)?.data;
-      } catch (_) {}
-
-      if (token != null && token.isNotEmpty && token != cachedToken) {
-        await supabase
-            .from('users')
-            .update({'fcm_token': token})
-            .eq('id', userId);
-
-        try {
-          await CacheService.instance.set(cacheKey, token);
-        } catch (_) {}
-
-        debugPrint("✅ FCM token saved to Supabase and cache updated");
-      } else {
-        debugPrint("ℹ️ FCM token unchanged or empty; skipping update");
-      }
-
-      _tokenRefreshSub?.cancel();
-      _tokenRefreshSub = FirebaseMessaging.instance.onTokenRefresh.listen((newToken) async {
-        try {
-          debugPrint("🔄 FCM token refreshed: $newToken");
-
-          String? currentCached;
-          try {
-            currentCached = CacheService.instance.get<String>(cacheKey)?.data;
-          } catch (_) {}
-
-          if (newToken.isNotEmpty && newToken != currentCached) {
-            await supabase
-                .from('users')
-                .update({'fcm_token': newToken})
-                .eq('id', userId);
-
-            try {
-              await CacheService.instance.set(cacheKey, newToken);
-            } catch (_) {}
-
-            debugPrint("✅ Updated refreshed token in Supabase and cache");
-          }
-        } catch (e) {
-          debugPrint("⚠️ FCM token refresh update failed: $e");
-        }
-      });
-    } catch (e) {
-      debugPrint("⚠️ FCM token sync failed: $e");
-    }
+    await NotificationService.syncFcmToken();
   }
 
   Future<String?> _getCaregiverId() async {

@@ -1,7 +1,5 @@
 import 'dart:async';
-import 'package:battery_plus/battery_plus.dart';
 import 'package:elder_care/modules/events/controllers/events_controller.dart';
-import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
@@ -11,6 +9,8 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../../core/repositories/user_repository.dart';
 import '../../../core/services/cache_service.dart';
 import '../../../core/services/emergency_alert_service.dart';
+import '../../../core/services/location_realtime_manager.dart';
+import '../../../core/services/notification_service.dart';
 import '../../dashboard/controllers/nav_controller.dart';
 import '../../tasks/controllers/task_controller.dart';
 
@@ -59,11 +59,10 @@ class CaregiverDashboardController extends GetxController {
 
   // ----------------------------- CONTROLLERS -----------------------------
   GoogleMapController? mapCtrl;
-  RealtimeChannel? locationChannel;
+  VoidCallback? _unsubscribeLocation;
   RealtimeChannel? vitalsChannel;
   RealtimeChannel? stepsChannel;
   RealtimeChannel? sosChannel;
-  StreamSubscription<String>? _tokenRefreshSub;
 
   @override
   void onInit() {
@@ -90,7 +89,6 @@ class CaregiverDashboardController extends GetxController {
 
   @override
   void onClose() {
-    _tokenRefreshSub?.cancel();
     _cleanupLocationChannel();
     try {
       if (vitalsChannel != null) {
@@ -310,48 +308,30 @@ class CaregiverDashboardController extends GetxController {
 
 
    
-  // SUBSCRIBE REALTIME LOCATION (WEBSOCKET BROADCAST - 0% DB CPU)
-   
+  // SUBSCRIBE REALTIME LOCATION (CONSOLIDATED SINGLETON CHANNEL)
   void subscribeToLocationRealtime() {
     if (receiverId.value.isEmpty) return;
 
     _cleanupLocationChannel();
 
-    final channelName = 'tracking:${receiverId.value}';
-    locationChannel = supabase.channel(channelName);
+    _unsubscribeLocation = LocationRealtimeManager.instance.subscribe(
+      receiverId.value,
+      (update) {
+        debugPrint("📡 Broadcast location received: ${update.latitude}, ${update.longitude}");
+        lat.value = update.latitude;
+        lng.value = update.longitude;
+        lastLocationUpdate.value = update.updatedAt;
+        lastLocationRefresh.value = _formatTimeAgo(update.rawUpdatedAt);
 
-    locationChannel!
-        .onBroadcast(
-      event: 'location_update',
-      callback: (payload) {
-        debugPrint("📡 Broadcast location received: $payload");
-        final latVal = (payload['latitude'] as num?) ?? (payload['lat'] as num?);
-        final lngVal = (payload['longitude'] as num?) ?? (payload['lng'] as num?);
-        if (latVal != null && lngVal != null) {
-          lat.value = latVal.toDouble();
-          lng.value = lngVal.toDouble();
-
-          final updated = payload['updated_at']?.toString() ??
-              DateTime.now().toUtc().toIso8601String();
-          lastLocationUpdate.value =
-              DateTime.tryParse(updated)?.toLocal() ?? DateTime.now();
-          lastLocationRefresh.value = _formatTimeAgo(updated);
-
-          if (!isMapReady.value) isMapReady.value = true;
-          _animateMap();
-        }
+        if (!isMapReady.value) isMapReady.value = true;
+        _animateMap();
       },
-    ).subscribe();
+    );
   }
 
   void _cleanupLocationChannel() {
-    if (locationChannel != null) {
-      try {
-        locationChannel!.unsubscribe();
-        supabase.removeChannel(locationChannel!);
-      } catch (_) {}
-      locationChannel = null;
-    }
+    _unsubscribeLocation?.call();
+    _unsubscribeLocation = null;
   }
 
 
@@ -529,7 +509,12 @@ class CaregiverDashboardController extends GetxController {
     _mapReady = true;
     isMapReady.value = true;
 
-    _animateMap(); // safe now
+    _animateMap(force: true);
+  }
+
+  void onMapDisposed() {
+    mapCtrl = null;
+    _mapReady = false;
   }
 
    
@@ -587,14 +572,19 @@ class CaregiverDashboardController extends GetxController {
   bool _mapReady = false;
   DateTime? _lastCameraMove;
 
+  bool get _isHomeTabVisible {
+    if (!Get.isRegistered<NavController>()) return true;
+    return Get.find<NavController>().selectedIndex.value == 0;
+  }
 
-  void _animateMap() {
-    if (!_mapReady) return;
-    if (mapCtrl == null) return;
+  void _animateMap({bool force = false}) {
+    if (!_mapReady || mapCtrl == null) return;
+    if (!force && !_isHomeTabVisible) return;
     if (lat.value == 0.0 || lng.value == 0.0) return;
 
     // throttle camera moves (VERY IMPORTANT)
-    if (_lastCameraMove != null &&
+    if (!force &&
+        _lastCameraMove != null &&
         DateTime.now().difference(_lastCameraMove!).inSeconds < 2) {
       return;
     }
@@ -612,24 +602,6 @@ class CaregiverDashboardController extends GetxController {
       debugPrint("⚠️ animateCamera skipped safely: $e");
     }
   }
-
-  final batery = Battery();
-
-  Future<void> sendBatteryToSupabase(String userId) async {
-    final level = await batery.batteryLevel;
-
-    await Supabase.instance.client
-        .from("device_status")
-        .upsert({
-      "user_id": userId,
-      "battery_level": level,
-      "updated_at": DateTime.now().toIso8601String(),
-    });
-  }
-
-
-  //pedometer - for steps
-
 
 // ====================== STEPS ======================
   RxString steps = "--".obs;
@@ -784,64 +756,7 @@ class CaregiverDashboardController extends GetxController {
   }
   Future<void> syncFcmToken() async {
     if (kIsWeb) return;
-    final user = supabase.auth.currentUser;
-
-    if (user == null) {
-      debugPrint("❌ Cannot sync FCM token: user not logged in");
-      return;
-    }
-
-    final userId = user.id;
-    debugPrint("👤 Syncing FCM for user: $userId");
-
-    final fcm = FirebaseMessaging.instance;
-    final token = await fcm.getToken();
-
-    debugPrint("🔥 FCM TOKEN: $token");
-
-    final cacheKey = CacheService.userKey(userId, 'fcm_token');
-    String? cachedToken;
-    try {
-      cachedToken = CacheService.instance.get<String>(cacheKey)?.data;
-    } catch (_) {}
-
-    if (token != null && token.isNotEmpty && token != cachedToken) {
-      await supabase
-          .from('users')
-          .update({'fcm_token': token})
-          .eq('id', userId);
-
-      try {
-        await CacheService.instance.set(cacheKey, token);
-      } catch (_) {}
-
-      debugPrint("✅ FCM token saved to Supabase and cached");
-    } else {
-      debugPrint("ℹ️ FCM token unchanged or empty; skipping update");
-    }
-
-    _tokenRefreshSub?.cancel();
-    _tokenRefreshSub = FirebaseMessaging.instance.onTokenRefresh.listen((newToken) async {
-      debugPrint("🔄 FCM token refreshed: $newToken");
-
-      String? currentCached;
-      try {
-        currentCached = CacheService.instance.get<String>(cacheKey)?.data;
-      } catch (_) {}
-
-      if (newToken.isNotEmpty && newToken != currentCached) {
-        await supabase
-            .from('users')
-            .update({'fcm_token': newToken})
-            .eq('id', userId);
-
-        try {
-          await CacheService.instance.set(cacheKey, newToken);
-        } catch (_) {}
-
-        debugPrint("✅ Updated refreshed token in Supabase and cache");
-      }
-    });
+    await NotificationService.syncFcmToken();
   }
   Future<void> _refreshTasks() async {
     if (receiverId.value.isEmpty) return;

@@ -6,8 +6,36 @@ class NavController extends GetxController {
   // -----------------------------
   final selectedIndex = 0.obs;
 
+  /// Tracks whichever map tab (0 = Home, 2 = Location) currently owns the
+  /// single active native GoogleMap surface. Visiting Chat (1) or Profile (3)
+  /// keeps the last map tab mounted (with animations/updates paused) to avoid
+  /// unnecessary map recreation while guaranteeing at most ONE active surface.
+  final activeMapTab = 0.obs;
+
+  Worker? _tabWorker;
+
+  @override
+  void onInit() {
+    super.onInit();
+    _tabWorker?.dispose();
+    _tabWorker = ever<int>(selectedIndex, _syncActiveMapTab);
+  }
+
+  void _syncActiveMapTab(int index) {
+    if (index == 0 || index == 2) {
+      activeMapTab.value = index;
+    }
+  }
+
   void changeTab(int index) {
     selectedIndex.value = index;
+    _syncActiveMapTab(index);
+  }
+
+  @override
+  void onClose() {
+    _tabWorker?.dispose();
+    super.onClose();
   }
 
   // -----------------------------
@@ -36,6 +64,7 @@ class NavController extends GetxController {
   /// Reset navigation state back to default
   void reset() {
     selectedIndex.value = 0;
+    activeMapTab.value = 0;
     linkedReceiverId.value = "";
     isLoading.value = true;
   }
