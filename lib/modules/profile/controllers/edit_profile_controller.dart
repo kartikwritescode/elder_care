@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -35,16 +36,21 @@ class EditProfileController extends GetxController {
     emailController.text = user?.email ?? "";
     imagePreview.value = user?.profileImage ?? "";
 
-    // Load phone number if exists (split +91 & number)
+    // Load phone number if exists (avoid greedy country-code corruption).
     if (user?.phone != null && user!.phone!.isNotEmpty) {
-      final phone = user.phone!;
-
-      if (phone.startsWith("+")) {
-        final match = RegExp(r'^(\+\d{1,3})(\d+)$').firstMatch(phone);
+      final phone = user.phone!.trim();
+      if (phone.startsWith('+')) {
+        // Common 1/2/3-digit prefixes: prefer exact known match for +1/+7, then 2-digit (+91,+44,...).
+        final match = RegExp(r'^(\+(?:1|7|\d{2}))(\d{7,})$').firstMatch(phone) ??
+            RegExp(r'^(\+\d{1,3})(\d+)$').firstMatch(phone);
         if (match != null) {
           selectedCountryCode.value = match.group(1)!;
           phoneController.text = match.group(2)!;
+        } else {
+          phoneController.text = phone.replaceFirst('+', '');
         }
+      } else {
+        phoneController.text = phone;
       }
     }
   }
@@ -102,13 +108,15 @@ class EditProfileController extends GetxController {
           ? null
           : "${selectedCountryCode.value}$phone";
 
-      String? profileUrl = authController.user.value?.profileImage;
+      final oldProfileUrl = authController.user.value?.profileImage;
+      String? profileUrl = oldProfileUrl;
+      bool uploadedNewImage = false;
+      CloudinaryDeleteSignature? pendingOldDelete;
 
-      // Upload new image if selected
+      // Upload new image if selected (old image is only deleted AFTER DB update succeeds).
       if (selectedImage.value != null) {
         final uploadedUrl = await CloudinaryService.uploadImage(
           selectedImage.value!,
-          oldUrl: profileUrl,
         );
 
         if (uploadedUrl == null) {
@@ -117,31 +125,44 @@ class EditProfileController extends GetxController {
         }
 
         profileUrl = uploadedUrl;
+        uploadedNewImage = true;
+
+        // Authorize old avatar deletion before overwriting profile_image so
+        // ownership verification also succeeds for legacy avatars.
+        final oldPublicId = CloudinaryService.extractPublicId(oldProfileUrl);
+        if (oldPublicId != null && oldProfileUrl != profileUrl) {
+          pendingOldDelete =
+              await CloudinaryService.requestDeleteSignature(oldPublicId);
+        }
       }
 
       // Update user table
       await Supabase.instance.client.from("users").update({
         "full_name": newName,
-        "email": newEmail,
         "profile_image": profileUrl,
         "phone": fullPhone,
       }).eq("id", uid);
 
-      // Update auth email if changed
-      if (newEmail != authController.user.value?.email) {
+      // Update auth email only if changed and valid (avoid desyncing public.users.email before confirmation).
+      if (newEmail != authController.user.value?.email && newEmail.contains('@')) {
         await Supabase.instance.client.auth.updateUser(
           UserAttributes(email: newEmail),
         );
       }
 
-      // Update local user model
+      // Delete old Cloudinary avatar ONLY after Supabase persisted the new URL.
+      if (uploadedNewImage && pendingOldDelete != null) {
+        unawaited(CloudinaryService.deleteWithSignature(pendingOldDelete));
+      }
+
+      // Update local user model and persist cache.
       final u = authController.user.value;
       if (u != null) {
         u.fullName = newName;
-        u.email = newEmail;
         u.profileImage = profileUrl;
         u.phone = fullPhone;
         authController.user.refresh();
+        await authController.userRepo.cacheUser(u);
       }
 
       Get.back();
