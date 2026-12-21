@@ -179,3 +179,60 @@ Deno.test("send-fcm: returns 200 and binds caregiver_id/receiver_id on sync_geof
   assertEquals(capturedData?.["receiver_id"], TARGET_ID);
   assertEquals(capturedData?.["caregiver_id"], CALLER_ID);
 });
+
+Deno.test("send-fcm: returns 403 when caregiver sends sos to receiver", async () => {
+  const handler = makeHandler({
+    getCareLinkRelation: async () => ({
+      isCaregiverToReceiver: true,
+      isReceiverToCaregiver: false,
+    }),
+  });
+  const res = await handler(
+    new Request("http://localhost/send-fcm", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer valid-jwt",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        receiverId: TARGET_ID,
+        data: { type: "sos", title: "Fake SOS" },
+      }),
+    }),
+  );
+  assertEquals(res.status, 403);
+});
+
+Deno.test("send-fcm: returns 400 on unexpected top-level field", async () => {
+  const handler = makeHandler();
+  const res = await handler(
+    new Request("http://localhost/send-fcm", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer valid-jwt",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        receiverId: TARGET_ID,
+        data: { type: "chat", message: "hi" },
+        evilField: "oops",
+      }),
+    }),
+  );
+  assertEquals(res.status, 400);
+});
+
+Deno.test("send-fcm: returns 413 on oversized raw body", async () => {
+  const handler = makeHandler();
+  const res = await handler(
+    new Request("http://localhost/send-fcm", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer valid-jwt",
+        "Content-Type": "application/json",
+      },
+      body: "x".repeat(20_000),
+    }),
+  );
+  assertEquals(res.status, 413);
+});

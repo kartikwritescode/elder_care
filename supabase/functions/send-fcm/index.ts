@@ -52,6 +52,42 @@ export const CAREGIVER_ONLY_TYPES = new Set<string>([
   "remove_geofence",
 ]);
 
+/** Alert types that only a linked care receiver may send to their caregiver. */
+export const RECEIVER_ONLY_TYPES = new Set<string>([
+  "sos",
+]);
+
+const ALLOWED_TOP_LEVEL_KEYS = new Set<string>([
+  "receiverId",
+  "data",
+  "notification",
+]);
+
+const MAX_RAW_BODY_BYTES = 16_384;
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX_REQUESTS = 30;
+const RATE_LIMIT_MAX_SOS = 6;
+const rateBuckets = new Map<string, number[]>();
+
+function checkRateLimit(key: string, maxRequests: number, nowMs = Date.now()): boolean {
+  const cutoff = nowMs - RATE_LIMIT_WINDOW_MS;
+  const recent = (rateBuckets.get(key) ?? []).filter((t) => t > cutoff);
+  if (recent.length >= maxRequests) {
+    rateBuckets.set(key, recent);
+    return false;
+  }
+  recent.push(nowMs);
+  rateBuckets.set(key, recent);
+  if (rateBuckets.size > 2000) {
+    for (const [k, list] of rateBuckets) {
+      const kept = list.filter((t) => t > cutoff);
+      if (kept.length === 0) rateBuckets.delete(k);
+      else rateBuckets.set(k, kept);
+    }
+  }
+  return true;
+}
+
 const MAX_DATA_KEYS = 32;
 const MAX_DATA_VALUE_LEN = 1024;
 const MAX_TOTAL_DATA_BYTES = 3800; // safely below FCM 4KB data limit
@@ -190,11 +226,24 @@ export function createSendFcmHandler(deps: SendFcmDeps) {
 
     let body: Record<string, unknown>;
     try {
-      const parsed = await req.json();
+      const contentLength = Number(req.headers.get("content-length") ?? "0");
+      if (Number.isFinite(contentLength) && contentLength > MAX_RAW_BODY_BYTES) {
+        return jsonResponse({ error: "Payload too large" }, 413);
+      }
+      const rawText = await req.text();
+      if (new TextEncoder().encode(rawText).byteLength > MAX_RAW_BODY_BYTES) {
+        return jsonResponse({ error: "Payload too large" }, 413);
+      }
+      const parsed = JSON.parse(rawText);
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
         return jsonResponse({ error: "Invalid request body" }, 400);
       }
       body = parsed as Record<string, unknown>;
+      for (const k of Object.keys(body)) {
+        if (!ALLOWED_TOP_LEVEL_KEYS.has(k)) {
+          return jsonResponse({ error: "Unexpected request field" }, 400);
+        }
+      }
     } catch {
       return jsonResponse({ error: "Invalid JSON body" }, 400);
     }
@@ -235,11 +284,30 @@ export function createSendFcmHandler(deps: SendFcmDeps) {
         return jsonResponse({ error: "Forbidden" }, 403);
       }
 
-      // Bind geofence command identity fields to the verified caller and target.
+      if (
+        RECEIVER_ONLY_TYPES.has(validatedData.type) &&
+        !relation.isReceiverToCaregiver
+      ) {
+        return jsonResponse({ error: "Forbidden" }, 403);
+      }
+
+      if (!checkRateLimit(`all:${caller.id}`, RATE_LIMIT_MAX_REQUESTS)) {
+        return jsonResponse({ error: "Too many requests" }, 429);
+      }
+      if (
+        validatedData.type === "sos" &&
+        !checkRateLimit(`sos:${caller.id}`, RATE_LIMIT_MAX_SOS)
+      ) {
+        return jsonResponse({ error: "Too many SOS notifications" }, 429);
+      }
+
+      // Bind command identity fields to the verified caller and target.
       const outboundData: Record<string, string> = { ...validatedData.data };
       if (
         validatedData.type === "sync_geofence" ||
-        validatedData.type === "remove_geofence"
+        validatedData.type === "remove_geofence" ||
+        validatedData.type === "schedule_alarm" ||
+        validatedData.type === "cancel_alarm"
       ) {
         outboundData.receiver_id = receiverId;
         outboundData.caregiver_id = caller.id;

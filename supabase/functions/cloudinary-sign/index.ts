@@ -11,6 +11,23 @@ import { handleCorsPreflight, jsonResponse } from "../_shared/cors.ts";
 // ============================================================================
 
 const AVATAR_FOLDER_PREFIX = "elder_care/avatars";
+const ALLOWED_IMAGE_FORMATS = "jpg,jpeg,png,webp";
+const MAX_RAW_BODY_BYTES = 4_096;
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX_REQUESTS = 20;
+const signRateBuckets = new Map<string, number[]>();
+
+function checkSignRateLimit(userId: string, nowMs = Date.now()): boolean {
+  const cutoff = nowMs - RATE_LIMIT_WINDOW_MS;
+  const recent = (signRateBuckets.get(userId) ?? []).filter((t) => t > cutoff);
+  if (recent.length >= RATE_LIMIT_MAX_REQUESTS) {
+    signRateBuckets.set(userId, recent);
+    return false;
+  }
+  recent.push(nowMs);
+  signRateBuckets.set(userId, recent);
+  return true;
+}
 const SAFE_PUBLIC_ID_SEGMENT = /^[a-zA-Z0-9_-]{1,80}$/;
 const SAFE_PUBLIC_ID_PATH = /^[a-zA-Z0-9_-]+(\/[a-zA-Z0-9_-]+)*$/;
 
@@ -118,12 +135,6 @@ export function createCloudinarySignHandler(deps: CloudinarySignDeps) {
       return jsonResponse({ error: "Unauthorized" }, 401);
     }
 
-    const config = deps.getConfig();
-    if (!config) {
-      console.error("cloudinary-sign: missing server configuration");
-      return jsonResponse({ error: "Service unavailable" }, 500);
-    }
-
     let user: { id: string } | null = null;
     try {
       user = await deps.verifyUser(token);
@@ -136,9 +147,27 @@ export function createCloudinarySignHandler(deps: CloudinarySignDeps) {
       return jsonResponse({ error: "Unauthorized" }, 401);
     }
 
+    const config = deps.getConfig();
+    if (!config) {
+      console.error("cloudinary-sign: missing server configuration");
+      return jsonResponse({ error: "Service unavailable" }, 500);
+    }
+
+    if (!checkSignRateLimit(user.id)) {
+      return jsonResponse({ error: "Too many requests" }, 429);
+    }
+
     let body: Record<string, unknown>;
     try {
-      const parsed = await req.json();
+      const contentLength = Number(req.headers.get("content-length") ?? "0");
+      if (Number.isFinite(contentLength) && contentLength > MAX_RAW_BODY_BYTES) {
+        return jsonResponse({ error: "Payload too large" }, 413);
+      }
+      const rawText = await req.text();
+      if (new TextEncoder().encode(rawText).byteLength > MAX_RAW_BODY_BYTES) {
+        return jsonResponse({ error: "Payload too large" }, 413);
+      }
+      const parsed = JSON.parse(rawText);
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
         return jsonResponse({ error: "Invalid request body" }, 400);
       }
@@ -168,6 +197,7 @@ export function createCloudinarySignHandler(deps: CloudinarySignDeps) {
         }
 
         const paramsToSign: Record<string, string | number> = {
+          allowed_formats: ALLOWED_IMAGE_FORMATS,
           folder,
           timestamp,
           ...(publicId ? { public_id: publicId } : {}),
@@ -184,6 +214,7 @@ export function createCloudinarySignHandler(deps: CloudinarySignDeps) {
             api_key: config.apiKey,
             timestamp,
             folder,
+            allowed_formats: ALLOWED_IMAGE_FORMATS,
             ...(publicId ? { public_id: publicId } : {}),
             signature,
           },

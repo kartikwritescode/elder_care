@@ -44,6 +44,7 @@ export interface TriggerAlarmsDeps {
   ) => Promise<ClaimedMissedAlarm[]>;
   getOAuthToken: () => Promise<{ accessToken: string; projectId: string }>;
   sendFcm: (params: FcmSendParams) => Promise<void>;
+  releaseFailedAlarm?: (alarmId: string, kind: "due" | "missed") => Promise<void>;
 }
 
 const DEFAULT_BATCH_SIZE = 100;
@@ -100,13 +101,20 @@ export function createTriggerAlarmsHandler(deps: TriggerAlarmsDeps) {
       );
 
       const { accessToken, projectId } = await deps.getOAuthToken();
-      const fcmPromises: Promise<void>[] = [];
+      const dispatchTasks: Array<{
+        id: string;
+        kind: "due" | "missed";
+        promise: Promise<void>;
+      }> = [];
 
       for (const alarm of scheduledAlarms) {
         if (!alarm.receiver_fcm_token) continue;
         const alarmTitle = alarm.title || "Alarm";
-        fcmPromises.push(
-          deps.sendFcm({
+        const alarmId = String(alarm.id);
+        dispatchTasks.push({
+          id: alarmId,
+          kind: "due",
+          promise: deps.sendFcm({
             accessToken,
             projectId,
             fcmToken: alarm.receiver_fcm_token,
@@ -116,19 +124,23 @@ export function createTriggerAlarmsHandler(deps: TriggerAlarmsDeps) {
             },
             data: {
               type: "alarm_trigger",
-              alarm_id: String(alarm.id),
+              alarm_id: alarmId,
+              receiver_id: alarm.receiver_id ?? "",
               title: alarmTitle,
             },
             channelId: "alarm_channel",
           }),
-        );
+        });
       }
 
       for (const alarm of missedAlarms) {
         if (!alarm.caregiver_fcm_token) continue;
         const alarmTitle = alarm.title || "Alarm";
-        fcmPromises.push(
-          deps.sendFcm({
+        const alarmId = String(alarm.id);
+        dispatchTasks.push({
+          id: alarmId,
+          kind: "missed",
+          promise: deps.sendFcm({
             accessToken,
             projectId,
             fcmToken: alarm.caregiver_fcm_token,
@@ -138,17 +150,34 @@ export function createTriggerAlarmsHandler(deps: TriggerAlarmsDeps) {
             },
             data: {
               type: "alarm_missed",
-              alarm_id: String(alarm.id),
+              alarm_id: alarmId,
+              receiver_id: alarm.caregiver_id ?? "",
               title: alarmTitle,
             },
             channelId: "alarm_channel",
           }),
-        );
+        });
       }
 
-      const results = await Promise.allSettled(fcmPromises);
+      const results = await Promise.allSettled(dispatchTasks.map((t) => t.promise));
       const sentCount = results.filter((r) => r.status === "fulfilled").length;
       const failedCount = results.filter((r) => r.status === "rejected").length;
+
+      // Release failed alarms for retry so transient FCM outages don't drop meds.
+      if (deps.releaseFailedAlarm && failedCount > 0) {
+        const retryOps: Promise<void>[] = [];
+        results.forEach((r, idx) => {
+          if (r.status === "rejected") {
+            const task = dispatchTasks[idx];
+            retryOps.push(
+              deps.releaseFailedAlarm!(task.id, task.kind).catch((e) => {
+                console.error(`releaseFailedAlarm error (${task.id}):`, e);
+              }),
+            );
+          }
+        });
+        await Promise.allSettled(retryOps);
+      }
 
       const elapsed = (performance.now() - startTime).toFixed(2);
       console.log(
@@ -219,6 +248,16 @@ function createDefaultHandler() {
     },
     getOAuthToken: () => getGoogleOAuthToken(),
     sendFcm: (params) => sendFcmMessage(params),
+    releaseFailedAlarm: async (alarmId: string, kind: "due" | "missed") => {
+      const supabase = getSupabaseAdmin();
+      const { error } = await supabase.rpc("release_failed_alarm", {
+        p_alarm_id: alarmId,
+        p_kind: kind,
+      });
+      if (error) {
+        console.warn("release_failed_alarm unavailable or failed:", error.message);
+      }
+    },
   });
 }
 

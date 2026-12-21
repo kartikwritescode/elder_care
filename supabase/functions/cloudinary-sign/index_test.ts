@@ -160,11 +160,16 @@ Deno.test("cloudinary-sign: returns 200 with user-scoped folder signature on val
   assertEquals(res.status, 200);
   const body = await res.json();
   assertEquals(body.folder, `elder_care/avatars/${USER_ID}`);
+  assertEquals(body.allowed_formats, "jpg,jpeg,png,webp");
   assertEquals(body.cloud_name, TEST_CONFIG.cloudName);
   assertEquals(body.api_key, TEST_CONFIG.apiKey);
   assertEquals(body.timestamp, 1700000000);
   const expectedSig = await signCloudinaryParams(
-    { folder: `elder_care/avatars/${USER_ID}`, timestamp: 1700000000 },
+    {
+      allowed_formats: "jpg,jpeg,png,webp",
+      folder: `elder_care/avatars/${USER_ID}`,
+      timestamp: 1700000000,
+    },
     TEST_CONFIG.apiSecret,
   );
   assertEquals(body.signature, expectedSig);

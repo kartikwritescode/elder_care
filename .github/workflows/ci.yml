@@ -66,7 +66,8 @@ jobs:
           deno test --allow-net --allow-env \
             supabase/functions/cloudinary-sign/index_test.ts \
             supabase/functions/send-fcm/index_test.ts \
-            supabase/functions/trigger-alarms/index_test.ts
+            supabase/functions/trigger-alarms/index_test.ts \
+            supabase/functions/delete-account/index_test.ts
 
   android:
     name: Android Kotlin Compile & Unit Tests
