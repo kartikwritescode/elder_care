@@ -21,9 +21,6 @@
     <!-- Exact Alarms (Android 12+) -->
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
 
-    <!-- Exact Alarms (Android 14+ for specific apps) -->
-    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
-
     <!-- Reboot Reschedule -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
@@ -35,7 +32,8 @@
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.VIBRATE" />
 
-    <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />
+    <!-- Health Connect Step Tracking (Android 14+) -->
+    <uses-permission android:name="android.permission.health.READ_STEPS" />
 
     <application
         android:name="${applicationName}"
@@ -75,7 +73,22 @@
                 <data android:scheme="io.supabase.flutter" android:host="login-callback" />
                 <data android:scheme="io.supabase.flutter" android:host="reset-callback" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="androidx.health.ACTION_SHOW_PERMISSIONS_RATIONALE" />
+            </intent-filter>
         </activity>
+
+        <!-- Android 14+ Health Connect permission usage entry point -->
+        <activity-alias
+            android:name="ViewPermissionUsageActivity"
+            android:exported="true"
+            android:targetActivity=".MainActivity"
+            android:permission="android.permission.START_VIEW_PERMISSION_USAGE">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW_PERMISSION_USAGE" />
+                <category android:name="android.intent.category.HEALTH_PERMISSIONS" />
+            </intent-filter>
+        </activity-alias>
 
         <!-- Alarm Activity: Optimized for full-screen wake-up -->
         <activity
@@ -151,6 +164,15 @@
             <action android:name="android.intent.action.PROCESS_TEXT" />
             <data android:mimeType="text/plain" />
         </intent>
+        <intent>
+            <action android:name="android.intent.action.DIAL" />
+            <data android:scheme="tel" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.SENDTO" />
+            <data android:scheme="mailto" />
+        </intent>
+        <package android:name="com.google.android.apps.healthdata" />
     </queries>
 
 </manifest>

@@ -34,6 +34,15 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
 
             when (type) {
                 "schedule_alarm" -> {
+                    val targetReceiverId = data["receiver_id"]
+                    val activeUserId = GeofencePrefs.getAuthUserId(this)
+                    if (!targetReceiverId.isNullOrBlank() &&
+                        !activeUserId.isNullOrBlank() &&
+                        targetReceiverId != activeUserId
+                    ) {
+                        Log.w("FCM_DEBUG", "Ignoring schedule_alarm for non-active user")
+                        return
+                    }
                     val alarmId = data["alarm_id"] ?: return
                     val alarmTime = data["alarm_time"]?.toLongOrNull() ?: return
                     val title = data["title"]?.trim()?.takeIf { it.isNotEmpty() } ?: "Task Reminder"
@@ -71,9 +80,51 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
                     }
                 }
                 "cancel_alarm" -> {
+                    val targetReceiverId = data["receiver_id"]
+                    val activeUserId = GeofencePrefs.getAuthUserId(this)
+                    if (!targetReceiverId.isNullOrBlank() &&
+                        !activeUserId.isNullOrBlank() &&
+                        targetReceiverId != activeUserId
+                    ) {
+                        Log.w("FCM_DEBUG", "Ignoring cancel_alarm for non-active user")
+                        return
+                    }
                     val alarmId = data["alarm_id"] ?: return
                     Log.d("FCM_DEBUG", "Cancelling local alarm: $alarmId")
                     AlarmScheduler.cancel(this, alarmId)
+                }
+                "alarm_trigger" -> {
+                    val targetReceiverId = data["receiver_id"]
+                    val activeUserId = GeofencePrefs.getAuthUserId(this)
+                    if (!targetReceiverId.isNullOrBlank() &&
+                        !activeUserId.isNullOrBlank() &&
+                        targetReceiverId != activeUserId
+                    ) {
+                        Log.w("FCM_DEBUG", "Ignoring alarm_trigger for non-active user")
+                        return
+                    }
+                    val alarmId = data["alarm_id"]?.takeIf { it.isNotBlank() } ?: "alarm"
+                    val title = data["title"]?.trim()?.takeIf { it.isNotEmpty() } ?: "Medication Reminder"
+                    val serviceIntent = Intent(this, AlarmService::class.java).apply {
+                        putExtra("alarm_id", alarmId)
+                        putExtra("alarm_title", title)
+                        putExtra("is_sos", false)
+                    }
+                    try {
+                        ContextCompat.startForegroundService(this, serviceIntent)
+                    } catch (e: Exception) {
+                        Log.w("FCM_DEBUG", "AlarmService start failed; falling back to notification", e)
+                        showFullScreenAlarm(alarmId, title, false)
+                    }
+                }
+                "alarm_missed" -> {
+                    val title = data["title"]?.trim()?.takeIf { it.isNotEmpty() } ?: "Missed Alarm"
+                    showStandardNotification(
+                        ALARM_CHANNEL,
+                        "Missed Alarm Alert!",
+                        "The care receiver did not acknowledge alarm: $title",
+                        data["alarm_id"]
+                    )
                 }
                 "sync_geofence" -> {
                     val geofenceId = data["geofence_id"] ?: return
@@ -97,6 +148,15 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
                     )
                 }
                 "remove_geofence" -> {
+                    val targetReceiverId = data["receiver_id"]
+                    val activeUserId = GeofencePrefs.getAuthUserId(this)
+                    if (!targetReceiverId.isNullOrBlank() &&
+                        !activeUserId.isNullOrBlank() &&
+                        targetReceiverId != activeUserId
+                    ) {
+                        Log.w("FCM_DEBUG", "Ignoring remove_geofence for non-active user")
+                        return
+                    }
                     Log.d("FCM_DEBUG", "Removing native geofence from remote caregiver update")
                     GeofenceManager.remove(this)
                 }

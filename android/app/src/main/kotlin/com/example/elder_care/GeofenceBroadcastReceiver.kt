@@ -174,8 +174,7 @@ class GeofenceBroadcastReceiver : BroadcastReceiver() {
 
         Log.i(
             TAG,
-            "Native geofence transition=$transitionName receiver=${config.receiverId} " +
-                "outside=$isNowOutside alert=$shouldAlertCaregiver loc=${triggeringLocation?.latitude},${triggeringLocation?.longitude}"
+            "Native geofence transition=$transitionName outside=$isNowOutside alert=$shouldAlertCaregiver hasLoc=${triggeringLocation != null}"
         )
 
         val pendingResult = goAsync()

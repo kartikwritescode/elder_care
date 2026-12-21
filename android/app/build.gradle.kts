@@ -68,8 +68,15 @@ android {
 
     buildTypes {
         release {
+            val requireReleaseSigning =
+                project.findProperty("requireReleaseSigning")?.toString()?.toBoolean() == true ||
+                    System.getenv("CI")?.equals("true", ignoreCase = true) == true
             signingConfig = if (hasReleaseSigning) {
                 signingConfigs.getByName("release")
+            } else if (requireReleaseSigning) {
+                throw GradleException(
+                    "Release signing credentials required (android/key.properties or KEYSTORE_* env vars)."
+                )
             } else {
                 logger.warn(
                     "Release signing credentials not found (android/key.properties or KEYSTORE_* env vars). " +

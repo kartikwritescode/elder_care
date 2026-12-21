@@ -167,6 +167,31 @@ object AlarmScheduler {
     }
 
     /**
+     * Cancels every persisted alarm, advance notification, and snooze, and
+     * wipes `elder_care_alarms` (including `pending_taken_ids`) on logout/account switch.
+     */
+    @JvmStatic
+    fun clearAll(context: Context) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val alarmsJson = prefs.getString(KEY_ALARMS, "[]")
+        try {
+            val arr = JSONArray(alarmsJson)
+            val ids = mutableListOf<String>()
+            for (i in 0 until arr.length()) {
+                val id = arr.getJSONObject(i).optString("id")
+                if (id.isNotBlank()) ids.add(id)
+            }
+            for (id in ids) {
+                cancel(context, id)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Error cancelling alarms during clearAll", e)
+        }
+        prefs.edit().clear().apply()
+        Log.i(TAG, "Cleared all scheduled alarms and pending ack IDs")
+    }
+
+    /**
      * Reschedules the next occurrence of a repeating alarm immediately after it fires.
      * Prevents recurring medication alarms from stopping after the first day.
      */
@@ -240,8 +265,8 @@ object AlarmScheduler {
             val alarm = alarmsArray.getJSONObject(i)
             val id = alarm.getString("id")
             val title = alarm.getString("title")
-            val dosage = if (alarm.has("dosage")) alarm.getString("dosage") else null
-            val instructions = if (alarm.has("instructions")) alarm.getString("instructions") else null
+            val dosage = if (alarm.has("dosage") && !alarm.isNull("dosage")) alarm.getString("dosage") else null
+            val instructions = if (alarm.has("instructions") && !alarm.isNull("instructions")) alarm.getString("instructions") else null
             var triggerTime = alarm.getLong("time")
             val repeatType = alarm.getString("repeatType")
             

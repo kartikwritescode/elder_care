@@ -74,6 +74,10 @@ class MainActivity : FlutterActivity() {
                         result.error("INVALID_ARGUMENTS", "alarmId was null", null)
                     }
                 }
+                "clearAllAlarms" -> {
+                    AlarmScheduler.clearAll(this)
+                    result.success(null)
+                }
                 "getPendingTakenAlarmIds" -> {
                     val prefs = getSharedPreferences(ALARM_PREFS_NAME, Context.MODE_PRIVATE)
                     val ids = prefs.getStringSet(KEY_PENDING_TAKEN_IDS, emptySet())
