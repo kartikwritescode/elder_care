@@ -1,0 +1,132 @@
+name: ElderCare CI
+
+on:
+  push:
+    branches: [main, bug_fixes]
+  pull_request:
+    branches: [main]
+
+jobs:
+  flutter:
+    name: Flutter Analyze & Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Provide CI stub for gitignored constants.dart
+        if: hashFiles('lib/app/utils/constants.dart') == ''
+        run: |
+          cat <<'EOF' > lib/app/utils/constants.dart
+          class constants {
+            static const supabaseUrl = 'https://example.supabase.co';
+            static const supabaseKey = 'ci-placeholder-anon-key';
+            static const cloudName = 'eldercare';
+            static const webclient = '';
+            static const iosclient = '';
+            static const androidclient = '';
+            static const fbclient = '';
+            static const base64encodedsha1 = '';
+          }
+          EOF
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Analyze Dart code
+        run: flutter analyze --no-fatal-infos
+
+      - name: Run Flutter tests
+        run: flutter test
+
+  edge-functions:
+    name: Supabase Edge Functions (Deno)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Type-check Edge Functions
+        run: |
+          deno check \
+            supabase/functions/cloudinary-sign/index.ts \
+            supabase/functions/send-fcm/index.ts \
+            supabase/functions/trigger-alarms/index.ts \
+            supabase/functions/delete-account/index.ts
+
+      - name: Run Edge Function tests
+        run: |
+          deno test --allow-net --allow-env \
+            supabase/functions/cloudinary-sign/index_test.ts \
+            supabase/functions/send-fcm/index_test.ts \
+            supabase/functions/trigger-alarms/index_test.ts
+
+  android:
+    name: Android Kotlin Compile & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Provide CI stubs for gitignored Android configs
+        run: |
+          if [ ! -f lib/app/utils/constants.dart ]; then
+            cat <<'EOF' > lib/app/utils/constants.dart
+          class constants {
+            static const supabaseUrl = 'https://example.supabase.co';
+            static const supabaseKey = 'ci-placeholder-anon-key';
+            static const cloudName = 'eldercare';
+            static const webclient = '';
+            static const iosclient = '';
+            static const androidclient = '';
+            static const fbclient = '';
+            static const base64encodedsha1 = '';
+          }
+          EOF
+          fi
+          if [ ! -f android/app/src/main/res/values/secrets.xml ]; then
+            cat <<'EOF' > android/app/src/main/res/values/secrets.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+            <string name="google_maps_api_key">CI_PLACEHOLDER</string>
+          </resources>
+          EOF
+          fi
+          if [ ! -f android/app/google-services.json ]; then
+            cat <<'EOF' > android/app/google-services.json
+          {
+            "project_info": { "project_number": "0", "project_id": "ci-placeholder" },
+            "client": [{
+              "client_info": {
+                "mobilesdk_app_id": "1:0:android:0",
+                "android_client_info": { "package_name": "com.example.elder_care" }
+              },
+              "api_key": [{ "current_key": "ci-placeholder" }]
+            }],
+            "configuration_version": "1"
+          }
+          EOF
+          fi
+
+      - name: Install Flutter dependencies
+        run: flutter pub get
+
+      - name: Compile Kotlin & run JUnit tests
+        working-directory: android
+        run: ./gradlew :app:processDebugMainManifest :app:compileDebugKotlin :app:testDebugUnitTest
