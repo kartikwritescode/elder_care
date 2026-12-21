@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
+import '../../../app/utils/battery_utils.dart';
 import '../controllers/activity_controller.dart';
 import '../controllers/carereceiver_dashboard_controller.dart';
 
@@ -102,11 +103,17 @@ class _ReceiverStatusChipsState extends State<ReceiverStatusChips>
 
               ///  BATTERY
               Expanded(
-                child: _chip(
-                  h,
-                  icon: Icons.battery_full,
-                  iconColor: battery <= 20 ? Colors.red : Colors.green,
-                  label: "$battery%",
+                child: Semantics(
+                  label: "Battery level $battery percent",
+                  child: _chip(
+                    h,
+                    icon: BatteryStyle.iconForState(
+                      battery,
+                      isCharging: controller.isCharging.value,
+                    ),
+                    iconColor: BatteryStyle.colorForLevel(battery),
+                    label: "$battery%",
+                  ),
                 ),
               ),
 
@@ -177,7 +184,7 @@ class _ReceiverStatusChipsState extends State<ReceiverStatusChips>
             horizontal: isTight ? 8 : 12,
           ),
           decoration: BoxDecoration(
-            color: Colors.white.withOpacity(0.9),
+            color: Colors.white.withValues(alpha: 0.9),
             borderRadius: BorderRadius.circular(20),
           ),
           child: Row(

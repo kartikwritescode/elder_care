@@ -7,7 +7,6 @@ import 'package:flutter/foundation.dart';
 import 'package:get/get.dart';
 import '../../modules/auth/controllers/auth_controller.dart';
 import '../../modules/care_receiver/controllers/schedule_controller.dart';
-import '../../modules/dashboard/controllers/dashboard_controller.dart';
 import '../../modules/dashboard/controllers/nav_controller.dart';
 import '../../modules/events/controllers/events_controller.dart';
 import '../../modules/tasks/controllers/task_controller.dart';
@@ -28,7 +27,6 @@ class InitialBinding extends Bindings {
     Get.put(TaskController(), permanent: true);
     Get.put(EventsController(), permanent: true);
 
-    Get.lazyPut(() => DashboardController(), fenix: true);
     Get.lazyPut<ScheduleController>(() => ScheduleController(), fenix: true);
 
     debugPrint("[InitialBinding] end");

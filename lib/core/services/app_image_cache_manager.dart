@@ -6,6 +6,28 @@ import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 class AppImageCacheManager {
   static const String key = 'eldercare_image_cache';
 
+  /// Query parameters known to be volatile auth/signing tokens that should be
+  /// stripped so signed URLs reuse cached entries while distinct non-auth query
+  /// parameters (e.g. DiceBear `seed=...`, resize transforms) remain preserved.
+  static const Set<String> _volatileQueryParams = {
+    'token',
+    'expires',
+    'expiry',
+    'exp',
+    'sig',
+    'signature',
+    'x-amz-algorithm',
+    'x-amz-credential',
+    'x-amz-date',
+    'x-amz-expires',
+    'x-amz-security-token',
+    'x-amz-signature',
+    'x-amz-signedheaders',
+    'googleaccessid',
+    'policy',
+    'key-pair-id',
+  };
+
   static final CacheManager instance = CacheManager(
     Config(
       key,
@@ -31,18 +53,36 @@ class AppImageCacheManager {
     } catch (_) {}
   }
 
-  /// Generates a stable cache key by stripping volatile query parameters
-  /// from signed URLs while keeping the base asset path.
+  /// Generates a stable cache key by stripping only known volatile auth/signature
+  /// query parameters while keeping meaningful asset query params (e.g. `seed`).
   static String getStableCacheKey(String url) {
     if (url.isEmpty) return '';
     try {
       final uri = Uri.parse(url);
-      if (uri.hasQuery) {
-        // Strip out volatile expiry query params if it's a signed storage url
-        // but preserve the path
-        return '${uri.origin}${uri.path}';
+      if (!uri.hasQuery) return url;
+
+      final kept = <String, List<String>>{};
+      uri.queryParametersAll.forEach((k, values) {
+        if (!_volatileQueryParams.contains(k.toLowerCase())) {
+          kept[k] = values;
+        }
+      });
+
+      final base = '${uri.origin}${uri.path}';
+      if (kept.isEmpty) return base;
+
+      final sortedKeys = kept.keys.toList()..sort();
+      final queryParts = <String>[];
+      for (final k in sortedKeys) {
+        for (final v in kept[k]!) {
+          queryParts.add(
+            '${Uri.encodeQueryComponent(k)}=${Uri.encodeQueryComponent(v)}',
+          );
+        }
       }
-    } catch (_) {}
-    return url;
+      return '$base?${queryParts.join('&')}';
+    } catch (_) {
+      return url;
+    }
   }
 }

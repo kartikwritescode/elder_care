@@ -130,13 +130,15 @@ class AppCachedAvatar extends StatelessWidget {
 
     Widget avatarContent;
 
-    if (localFile != null && localFile!.existsSync()) {
-      // Local preview takes precedence (e.g. during profile photo editing)
+    if (localFile != null) {
+      // Avoid synchronous existsSync() disk I/O inside build(); fall back gracefully
+      // via Image.file's errorBuilder if the local file is missing or unreadable.
       avatarContent = Image.file(
         localFile!,
         width: diameter,
         height: diameter,
         fit: BoxFit.cover,
+        errorBuilder: (_, __, ___) => _buildFallbackIcon(),
       );
     } else if (imageUrl != null && imageUrl!.trim().isNotEmpty && (imageUrl!.startsWith('http://') || imageUrl!.startsWith('https://'))) {
       avatarContent = AppCachedImage(

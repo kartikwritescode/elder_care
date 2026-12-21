@@ -156,7 +156,7 @@ class _ContextStripState extends State<ContextStrip>
               decoration: BoxDecoration(
                 color: _currentIndex == index
                     ? Colors.teal
-                    : Colors.teal.withOpacity(0.3),
+                    : Colors.teal.withValues(alpha: 0.3),
                 borderRadius: BorderRadius.circular(6),
               ),
             ),
@@ -184,8 +184,8 @@ class _ContextCard extends StatelessWidget {
             borderRadius: BorderRadius.circular(20),
             gradient: LinearGradient(
               colors: [
-                item.color.withOpacity(0.10),
-                item.color.withOpacity(0.04),
+                item.color.withValues(alpha: 0.10),
+                item.color.withValues(alpha: 0.04),
               ],
               begin: Alignment.centerLeft,
               end: Alignment.centerRight,

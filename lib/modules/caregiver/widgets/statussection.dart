@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
+import '../../../app/utils/battery_utils.dart';
 import '../controllers/caregiver_dashboard_controller.dart';
 
 class StatusSection extends StatefulWidget {
@@ -120,13 +121,18 @@ class _StatusSectionState extends State<StatusSection>
               const SizedBox(width: 8),
 
               // Battery status
-              _statusChip(
-                icon: charging
-                    ? Icons.battery_charging_full
-                    : Icons.battery_full,
-                label: "$battery%",
-                iconColor:
-                battery > 40 ? Colors.green : Colors.orange,
+              Semantics(
+                label: charging
+                    ? "Receiver battery $battery percent, charging"
+                    : "Receiver battery $battery percent",
+                child: _statusChip(
+                  icon: BatteryStyle.iconForState(
+                    battery,
+                    isCharging: charging,
+                  ),
+                  label: "$battery%",
+                  iconColor: BatteryStyle.colorForLevel(battery),
+                ),
               ),
 
               const SizedBox(width: 8),

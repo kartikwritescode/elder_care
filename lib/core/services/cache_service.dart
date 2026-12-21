@@ -5,6 +5,12 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// Lightweight, production-grade local data persistence service.
 /// Uses SharedPreferences with user-scoped namespacing and metadata
 /// (timestamps and TTL) to prevent cross-account data leaks and stale data.
+///
+/// Data Retention & Security Note (P2-04):
+/// - Never store auth tokens, refresh tokens, passwords, or secrets here
+///   (native Android tokens live in Keystore-backed `EncryptedSharedPreferences`).
+/// - Cached entries are strictly user-namespaced (`cache:user:<uid>:...`),
+///   minimal UI metadata only, and wiped on logout via [clearUserCache].
 class CacheService {
   static CacheService? _instance;
   static CacheService get instance => _instance ??= CacheService._();

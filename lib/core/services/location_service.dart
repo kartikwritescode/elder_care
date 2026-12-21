@@ -1,5 +1,6 @@
 // core/services/location_service.dart
 
+import 'package:flutter/foundation.dart';
 import 'package:location/location.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
@@ -7,20 +8,26 @@ class LocationService {
   final Location _location = Location();
   final SupabaseClient _supabase = Supabase.instance.client;
 
+  void _log(String message) {
+    if (kDebugMode) {
+      debugPrint(message);
+    }
+  }
+
   /* -------------------------------------------------------------------------- */
   /*                          1) Permission + Service                           */
   /* -------------------------------------------------------------------------- */
 
   /// Requests location service + permission on DEVICE (receiver phone).
   Future<bool> requestPermissions() async {
-    print('[LocationService] Requesting permissions...');
+    _log('[LocationService] Requesting permissions...');
 
     // Check if location service is ON
     bool serviceEnabled = await _location.serviceEnabled();
     if (!serviceEnabled) {
       serviceEnabled = await _location.requestService();
       if (!serviceEnabled) {
-        print('[LocationService] User declined enabling location services.');
+        _log('[LocationService] User declined enabling location services.');
         return false;
       }
     }
@@ -32,11 +39,11 @@ class LocationService {
     }
 
     if (permission != PermissionStatus.granted) {
-      print('[LocationService] Location permission not granted.');
+      _log('[LocationService] Location permission not granted.');
       return false;
     }
 
-    print('[LocationService] Permissions granted.');
+    _log('[LocationService] Permissions granted.');
     return true;
   }
 
@@ -59,7 +66,7 @@ class LocationService {
       'updated_at': DateTime.now().toUtc().toIso8601String(),
     }, onConflict: 'user_id');
 
-    print('[LocationService] Location updated: ${loc.latitude}, ${loc.longitude}');
+    _log('[LocationService] Location updated: ${loc.latitude}, ${loc.longitude}');
   }
 
 
@@ -70,7 +77,7 @@ class LocationService {
   /// Fetches the MOST RECENT location of the linked user.
   /// Fetch receiver location (caregiver side)
   Future<Map<String, dynamic>?> getLocationOfLinkedUser(String linkedUserId) async {
-    print('[LocationService] Fetching latest location for $linkedUserId...');
+    _log('[LocationService] Fetching latest location for $linkedUserId...');
 
     final res = await _supabase
         .from('user_locations') // ✅ FIXED
@@ -78,7 +85,7 @@ class LocationService {
         .eq('user_id', linkedUserId)
         .maybeSingle();
 
-    print('[LocationService] Fetched location: $res');
+    _log('[LocationService] Fetched location: $res');
     return res;
   }
 
@@ -89,7 +96,7 @@ class LocationService {
 
   Future<Map<String, dynamic>?> fetchGeofence(String receiverId) async {
     try {
-      print('[LocationService] Fetching geofence for receiver $receiverId');
+      _log('[LocationService] Fetching geofence for receiver $receiverId');
 
       final res = await _supabase
           .from('geofences')
@@ -99,10 +106,10 @@ class LocationService {
           .limit(1)
           .maybeSingle();
 
-      print('[LocationService] Geofence result: $res');
+      _log('[LocationService] Geofence result: $res');
       return res;
     } catch (e) {
-      print('[LocationService] Error fetching geofence: $e');
+      _log('[LocationService] Error fetching geofence: $e');
       return null;
     }
   }
@@ -114,7 +121,7 @@ class LocationService {
   Future<bool> saveGeofence(
       String receiverId, double lat, double lng, int radius) async {
     try {
-      print('[LocationService] Saving geofence...');
+      _log('[LocationService] Saving geofence...');
 
       final existing = await fetchGeofence(receiverId);
 
@@ -140,10 +147,10 @@ class LocationService {
         });
       }
 
-      print('[LocationService] Geofence saved.');
+      _log('[LocationService] Geofence saved.');
       return true;
     } catch (e) {
-      print('[LocationService] Error saving geofence: $e');
+      _log('[LocationService] Error saving geofence: $e');
       return false;
     }
   }
@@ -154,12 +161,12 @@ class LocationService {
 
   Future<bool> removeGeofence(String receiverId) async {
     try {
-      print('[LocationService] Removing geofence...');
+      _log('[LocationService] Removing geofence...');
       await _supabase.from('geofences').delete().eq('receiver_id', receiverId);
-      print('[LocationService] Geofence removed.');
+      _log('[LocationService] Geofence removed.');
       return true;
     } catch (e) {
-      print('[LocationService] Error removing geofence: $e');
+      _log('[LocationService] Error removing geofence: $e');
       return false;
     }
   }
@@ -177,10 +184,10 @@ class LocationService {
 
       // Fetch location
       final loc = await _location.getLocation();
-      print('[LocationService] Current location: ${loc.latitude}, ${loc.longitude}');
+      _log('[LocationService] Current location: ${loc.latitude}, ${loc.longitude}');
       return loc;
     } catch (e) {
-      print('[LocationService] Error getting location: $e');
+      _log('[LocationService] Error getting location: $e');
       return null;
     }
   }
