@@ -25,27 +25,48 @@ class TaskRepository {
 
   String _cacheKey(String receiverId) => CacheService.userKey(receiverId, 'tasks');
 
-  /// Fetches tasks with stale-while-revalidate strategy.
-  /// Returns cached tasks immediately if available, then updates when network response arrives.
+  /// Computes the updated [TaskModel] when completing a task on [dayKey] (`yyyy-MM-dd`).
+  ///
+  /// - One-time (`repeatType == 'none'`) tasks set `isCompleted = true`.
+  /// - Repeating tasks append [dayKey] to `completedDates` without setting `isCompleted = true`.
+  static TaskModel applyCompletionForDay(TaskModel task, String dayKey) {
+    if (task.repeatType == 'none') {
+      return task.copyWith(isCompleted: true);
+    }
+    final updatedDates = List<String>.from(task.completedDates);
+    if (!updatedDates.contains(dayKey)) {
+      updatedDates.add(dayKey);
+    }
+    return task.copyWith(completedDates: updatedDates);
+  }
+
+  /// Fetches tasks with stale-while-revalidate strategy and pagination support.
+  /// Keeps repeating tasks, incomplete one-time tasks, and today's completed
+  /// one-time tasks visible across reloads.
   Future<List<TaskModel>> getTasks(
     String receiverId, {
     bool forceRemote = false,
     Duration maxAge = const Duration(minutes: 5),
+    int pageSize = 200,
+    int page = 0,
     void Function(List<TaskModel> cached)? onCacheLoaded,
   }) async {
     final key = _cacheKey(receiverId);
+    final isDefaultPage = page == 0;
 
-    // 1. Read cached tasks
-    final cached = _cache.get<List<TaskModel>>(
-      key,
-      maxAge: maxAge,
-      fromJson: (jsonList) {
-        if (jsonList is! List) return <TaskModel>[];
-        return jsonList
-            .map((e) => TaskModel.fromMap(Map<String, dynamic>.from(e as Map)))
-            .toList();
-      },
-    );
+    // 1. Read cached tasks (for initial page)
+    final cached = isDefaultPage
+        ? _cache.get<List<TaskModel>>(
+            key,
+            maxAge: maxAge,
+            fromJson: (jsonList) {
+              if (jsonList is! List) return <TaskModel>[];
+              return jsonList
+                  .map((e) => TaskModel.fromMap(Map<String, dynamic>.from(e as Map)))
+                  .toList();
+            },
+          )
+        : null;
 
     if (cached != null) {
       if (onCacheLoaded != null) {
@@ -63,25 +84,34 @@ class TaskRepository {
     }
 
     try {
-      debugPrint('🌐 [TaskRepository] Fetching remote tasks for receiver: $receiverId');
+      debugPrint('🌐 [TaskRepository] Fetching remote tasks for receiver: $receiverId (page=$page)');
+      final now = DateTime.now();
+      final startOfTodayUtc = DateTime(now.year, now.month, now.day)
+          .toUtc()
+          .toIso8601String();
+      final safePageSize = pageSize.clamp(1, 500);
+      final fromIdx = page < 0 ? 0 : page * safePageSize;
+      final toIdx = fromIdx + safePageSize - 1;
+
       final res = await _supabase
           .from('tasks')
           .select()
           .eq('receiver_id', receiverId)
-          .or('repeat_type.neq.none,is_completed.eq.false')
+          .or('repeat_type.neq.none,is_completed.eq.false,datetime.gte.$startOfTodayUtc')
           .order('datetime', ascending: true)
-          .limit(100);
+          .range(fromIdx, toIdx);
 
       final list = (res as List)
           .map((e) => TaskModel.fromMap(Map<String, dynamic>.from(e)))
           .toList();
 
-      // 3. Persist to cache
-      await _cache.set(key, list.map((t) => t.toMap()).toList());
+      // 3. Persist first page to cache
+      if (isDefaultPage) {
+        await _cache.set(key, list.map((t) => t.toMap()).toList());
+      }
       return list;
     } catch (e) {
       debugPrint('⚠️ [TaskRepository] Remote tasks fetch failed ($e). Using cached data.');
-      // 4. Return cached tasks if available
       if (cached != null) {
         return cached.data;
       }
@@ -106,7 +136,9 @@ class TaskRepository {
               .toList(),
         );
 
-        final updatedList = currentCached?.data != null ? List<TaskModel>.from(currentCached!.data) : <TaskModel>[];
+        final updatedList = currentCached?.data != null
+            ? List<TaskModel>.from(currentCached!.data)
+            : <TaskModel>[];
         updatedList.add(created);
         await _cache.set(key, updatedList.map((t) => t.toMap()).toList());
 
@@ -118,11 +150,17 @@ class TaskRepository {
     return null;
   }
 
-  /// Updates an existing task on Supabase and updates local cache.
+  /// Updates an existing task on Supabase (scoped to `receiver_id`) and updates local cache.
   Future<TaskModel?> updateTask(int taskId, TaskModel model) async {
     if (_supabase == null) return null;
     try {
-      final res = await _supabase.from('tasks').update(model.toUpdateMap()).eq('id', taskId).select().limit(1);
+      final res = await _supabase
+          .from('tasks')
+          .update(model.toUpdateMap())
+          .eq('id', taskId)
+          .eq('receiver_id', model.receiverId)
+          .select()
+          .limit(1);
       if (res.isNotEmpty) {
         final updated = TaskModel.fromMap(Map<String, dynamic>.from(res.first));
 
@@ -154,11 +192,20 @@ class TaskRepository {
     return null;
   }
 
-  /// Deletes a task from Supabase and removes it from the local cache.
+  /// Deletes a task from Supabase (scoped to `receiver_id`) and removes it from local cache.
+  /// Returns `false` when Supabase is unavailable or no row was deleted.
   Future<bool> deleteTask(int taskId, String receiverId) async {
+    if (_supabase == null) return false;
     try {
-      if (_supabase != null) {
-        await _supabase.from('tasks').delete().eq('id', taskId);
+      final res = await _supabase
+          .from('tasks')
+          .delete()
+          .eq('id', taskId)
+          .eq('receiver_id', receiverId)
+          .select('id');
+
+      if ((res as List).isEmpty) {
+        return false;
       }
 
       final key = _cacheKey(receiverId);

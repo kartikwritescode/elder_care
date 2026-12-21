@@ -30,7 +30,7 @@ class EventModel {
     return EventModel(
       id: map['id'],
       title: map['title'] ?? '',
-      eventTime: DateTime.parse(map['event_time']),
+      eventTime: DateTime.parse(map['event_time']).toLocal(),
       category: map['category'] ?? 'General',
       notes: map['notes'] ?? '',
       receiverId: map['receiver_id'],

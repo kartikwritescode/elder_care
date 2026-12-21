@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
+import 'package:intl/intl.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../../core/models/task_model.dart';
@@ -9,16 +10,36 @@ import '../../../core/services/fcm_service.dart';
 import '../../../core/services/reciever_service.dart';
 
 class TaskController extends GetxController {
-  final supabase = Supabase.instance.client;
-  TaskRepository get taskRepo => Get.isRegistered<TaskRepository>()
-      ? Get.find<TaskRepository>()
-      : TaskRepository();
+  final SupabaseClient? _supabaseOverride;
+  final TaskRepository? _taskRepoOverride;
+
+  TaskController({
+    SupabaseClient? supabase,
+    TaskRepository? taskRepository,
+  })  : _supabaseOverride = supabase,
+        _taskRepoOverride = taskRepository;
+
+  SupabaseClient get supabase => _supabaseOverride ?? Supabase.instance.client;
+
+  String? get _currentUserId {
+    try {
+      return supabase.auth.currentUser?.id;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  TaskRepository get taskRepo =>
+      _taskRepoOverride ??
+      (Get.isRegistered<TaskRepository>()
+          ? Get.find<TaskRepository>()
+          : TaskRepository());
 
   RxList<TaskModel> tasks = <TaskModel>[].obs;
 
   final titleController = TextEditingController();
   final dateController = TextEditingController();
-  
+
   DateTime? pickedDate;
   TimeOfDay? pickedTime;
   RxString repeatType = 'none'.obs;
@@ -37,6 +58,15 @@ class TaskController extends GetxController {
     titleController.dispose();
     dateController.dispose();
     super.onClose();
+  }
+
+  /// Resets all user-scoped state (invoked on logout since TaskController is permanent).
+  void resetState() {
+    tasks.clear();
+    clearForm();
+    _lastDeletedTask = null;
+    _lastDeletedIndex = null;
+    currentReceiverId = null;
   }
 
   void clearForm() {
@@ -91,12 +121,12 @@ class TaskController extends GetxController {
     }
   }
 
-  Future<void> addTask() async {
+  Future<bool> addTask() async {
     if (titleController.text.trim().isEmpty) {
       Get.snackbar('Validation', 'Enter medicine/task name');
-      return;
+      return false;
     }
-    if (currentReceiverId == null) return;
+    if (currentReceiverId == null) return false;
 
     final dt = _combinedDateTime();
     final model = TaskModel(
@@ -107,7 +137,7 @@ class TaskController extends GetxController {
       vibrate: reminderEnabled.value,
       taskType: isMedicine.value ? 'medicine' : 'normal',
       repeatType: repeatType.value,
-      repeatDays: repeatDays,
+      repeatDays: List<String>.from(repeatDays),
     );
 
     try {
@@ -116,7 +146,7 @@ class TaskController extends GetxController {
       if (created != null) {
         tasks.insert(0, created);
 
-        final myUid = supabase.auth.currentUser?.id;
+        final myUid = _currentUserId;
         final isReceiver = myUid == currentReceiverId;
 
         if (reminderEnabled.value && dt != null) {
@@ -148,7 +178,7 @@ class TaskController extends GetxController {
               receiverId: caregiverId,
               title: "Task Added",
               body: "Receiver added: ${created.title}",
-              type: "task_added"
+              type: "task_added",
             );
           }
         } else {
@@ -156,21 +186,24 @@ class TaskController extends GetxController {
             receiverId: currentReceiverId!,
             title: "New Task",
             body: "Caregiver added: ${created.title}",
-            type: "task_added"
+            type: "task_added",
           );
         }
 
         clearForm();
-        if (Get.isDialogOpen ?? false) Get.back();
+        return true;
       }
+      return false;
     } catch (e) {
       debugPrint('addTask error: $e');
+      return false;
     }
   }
 
-  Future<void> confirmEdit() async {
-    if (editingId == null || currentReceiverId == null) return;
+  Future<bool> confirmEdit() async {
+    if (editingId == null || currentReceiverId == null) return false;
 
+    final existing = tasks.firstWhereOrNull((t) => t.id == editingId);
     final dt = _combinedDateTime();
     final model = TaskModel(
       id: editingId,
@@ -181,15 +214,25 @@ class TaskController extends GetxController {
       vibrate: reminderEnabled.value,
       taskType: isMedicine.value ? 'medicine' : 'normal',
       repeatType: repeatType.value,
-      repeatDays: repeatDays,
+      repeatDays: List<String>.from(repeatDays),
+      isCompleted: existing?.isCompleted ?? false,
+      completedDates: existing != null
+          ? List<String>.from(existing.completedDates)
+          : const [],
+      createdAt: existing?.createdAt,
     );
 
     try {
       final updated = await taskRepo.updateTask(editingId!, model);
 
       if (updated != null) {
-        
-        final myUid = supabase.auth.currentUser?.id;
+        final idx = tasks.indexWhere((t) => t.id == updated.id);
+        if (idx != -1) {
+          tasks[idx] = updated;
+          tasks.refresh();
+        }
+
+        final myUid = _currentUserId;
         final isReceiver = myUid == currentReceiverId;
 
         // Cancel old alarm
@@ -227,20 +270,30 @@ class TaskController extends GetxController {
           }
         }
         clearForm();
-        if (Get.isDialogOpen ?? false) Get.back();
+        return true;
       }
+      return false;
     } catch (e) {
       debugPrint('confirmEdit error: $e');
+      return false;
     }
   }
 
   Future<void> deleteTaskConfirmed(TaskModel task) async {
     if (task.id == null || currentReceiverId == null) return;
     try {
-      await taskRepo.deleteTask(task.id!, currentReceiverId!);
+      final deleted = await taskRepo.deleteTask(task.id!, currentReceiverId!);
+      if (!deleted) {
+        Get.snackbar(
+          'Delete Failed',
+          'Could not delete task. Please check your connection.',
+          snackPosition: SnackPosition.BOTTOM,
+        );
+        return;
+      }
       tasks.removeWhere((t) => t.id == task.id);
 
-      final myUid = supabase.auth.currentUser?.id;
+      final myUid = _currentUserId;
       final isReceiver = myUid == currentReceiverId;
 
       if (isReceiver) {
@@ -251,24 +304,24 @@ class TaskController extends GetxController {
             receiverId: caregiverId,
             title: "Task Deleted",
             body: "Receiver deleted: ${task.title}",
-            type: "task_deleted"
+            type: "task_deleted",
           );
         }
       } else if (currentReceiverId != null) {
-         await FcmService.sendRemoteAlarm(
+        await FcmService.sendRemoteAlarm(
           receiverId: currentReceiverId!,
           alarmId: task.id.toString(),
           time: DateTime.now(),
           title: "",
           isCancel: true,
         );
-         
+
         await FcmService.sendNotification(
-            receiverId: currentReceiverId!,
-            title: "Task Removed",
-            body: "Caregiver removed: ${task.title}",
-            type: "task_deleted"
-          );
+          receiverId: currentReceiverId!,
+          title: "Task Removed",
+          body: "Caregiver removed: ${task.title}",
+          type: "task_deleted",
+        );
       }
       Get.snackbar('Deleted', 'Task removed');
     } catch (e) {
@@ -276,28 +329,46 @@ class TaskController extends GetxController {
     }
   }
 
+  /// Deletes via [TaskRepository] BEFORE cancelling alarms or sending FCMs.
   Future<void> deleteTaskWithUndo(TaskModel task, int index) async {
+    final receiverId = currentReceiverId ?? task.receiverId;
+    if (task.id == null || receiverId.isEmpty) return;
+    if (index < 0 || index >= tasks.length) return;
+
     _lastDeletedTask = task;
     _lastDeletedIndex = index;
     tasks.removeAt(index);
 
-    final myUid = supabase.auth.currentUser?.id;
-    final isReceiver = myUid == currentReceiverId;
-
-    if (isReceiver) {
-      await NativeAlarmService.cancel(task.id!.toString());
-    } else if (currentReceiverId != null) {
-      await FcmService.sendRemoteAlarm(
-        receiverId: currentReceiverId!,
-        alarmId: task.id.toString(),
-        time: DateTime.now(),
-        title: "",
-        isCancel: true,
-      );
-    }
-
     try {
-      await supabase.from('tasks').delete().eq('id', task.id!);
+      final deleted = await taskRepo.deleteTask(task.id!, receiverId);
+      if (!deleted) {
+        if (!tasks.contains(task)) {
+          tasks.insert(index.clamp(0, tasks.length), task);
+        }
+        _lastDeletedTask = null;
+        _lastDeletedIndex = null;
+        Get.snackbar(
+          'Error',
+          'Could not delete task',
+          snackPosition: SnackPosition.BOTTOM,
+        );
+        return;
+      }
+
+      // Cancel alarms only AFTER DB deletion is confirmed.
+      final myUid = _currentUserId;
+      final isReceiver = myUid == receiverId;
+      if (isReceiver) {
+        await NativeAlarmService.cancel(task.id!.toString());
+      } else {
+        await FcmService.sendRemoteAlarm(
+          receiverId: receiverId,
+          alarmId: task.id.toString(),
+          time: DateTime.now(),
+          title: "",
+          isCancel: true,
+        );
+      }
 
       Get.snackbar(
         'Task deleted',
@@ -316,29 +387,52 @@ class TaskController extends GetxController {
       if (!tasks.contains(task)) {
         tasks.insert(index.clamp(0, tasks.length), task);
       }
-      Get.snackbar('Error', 'Could not delete task', snackPosition: SnackPosition.BOTTOM);
+      _lastDeletedTask = null;
+      _lastDeletedIndex = null;
+      Get.snackbar(
+        'Error',
+        'Could not delete task',
+        snackPosition: SnackPosition.BOTTOM,
+      );
     }
   }
 
+  /// Restores the last deleted task via [TaskRepository] with bounded index insertion.
   Future<void> undoDelete() async {
-    if (_lastDeletedTask == null || _lastDeletedIndex == null) return;
+    final restored = _lastDeletedTask;
+    final restoredIndex = _lastDeletedIndex;
+    if (restored == null || restoredIndex == null) return;
+    _lastDeletedTask = null;
+    _lastDeletedIndex = null;
+
     if (Get.isSnackbarOpen) {
       Get.closeCurrentSnackbar();
     }
 
-    final restored = _lastDeletedTask!;
-    final map = restored.toMap()..remove('id');
+    final modelWithoutId = TaskModel(
+      receiverId: restored.receiverId,
+      title: restored.title,
+      datetime: restored.datetime,
+      alarmEnabled: restored.alarmEnabled,
+      vibrate: restored.vibrate,
+      repeatType: restored.repeatType,
+      repeatDays: List<String>.from(restored.repeatDays),
+      isCompleted: restored.isCompleted,
+      completedDates: List<String>.from(restored.completedDates),
+      createdAt: restored.createdAt,
+      taskType: restored.taskType,
+    );
 
     try {
-      final res = await supabase.from('tasks').insert(map).select().limit(1);
-      if (res.isNotEmpty) {
-        final recreated = TaskModel.fromMap(res.first);
-        tasks.insert(_lastDeletedIndex!, recreated);
+      final recreated = await taskRepo.createTask(modelWithoutId);
+      if (recreated != null) {
+        tasks.insert(restoredIndex.clamp(0, tasks.length), recreated);
 
         if (recreated.alarmEnabled && recreated.datetime != null) {
           final dt = DateTime.parse(recreated.datetime!).toLocal();
-          final isReceiver = supabase.auth.currentUser?.id == currentReceiverId;
-          
+          final receiverId = currentReceiverId ?? recreated.receiverId;
+          final isReceiver = _currentUserId == receiverId;
+
           if (isReceiver) {
             await NativeAlarmService.schedule(
               alarmId: recreated.id.toString(),
@@ -349,7 +443,7 @@ class TaskController extends GetxController {
             );
           } else {
             await FcmService.sendRemoteAlarm(
-              receiverId: currentReceiverId!,
+              receiverId: receiverId,
               alarmId: recreated.id.toString(),
               time: dt,
               title: recreated.title,
@@ -362,50 +456,108 @@ class TaskController extends GetxController {
     } catch (e) {
       debugPrint('undoDelete error: $e');
     }
-    _lastDeletedTask = null;
-    _lastDeletedIndex = null;
   }
 
-  Future<void> markTaskCompleted(TaskModel task, int index) async {
-    if (index >= 0 && index < tasks.length) {
+  /// Marks a task complete via [TaskRepository] BEFORE cancelling alarms or sending FCMs.
+  /// Repeating tasks append [dayKey] (defaults to today) to `completed_dates`
+  /// instead of setting `is_completed = true`.
+  Future<bool> markTaskCompleted(
+    TaskModel task,
+    int index, {
+    DateTime? completionDate,
+    bool showFeedback = true,
+  }) async {
+    final isRepeating = task.repeatType != 'none';
+    final dayKey = DateFormat('yyyy-MM-dd').format(completionDate ?? DateTime.now());
+    final updatedModel = TaskRepository.applyCompletionForDay(task, dayKey);
+
+    if (!isRepeating && index >= 0 && index < tasks.length) {
       tasks.removeAt(index);
     }
 
     try {
-      final myUid = supabase.auth.currentUser?.id;
-      final isReceiver = myUid == currentReceiverId;
+      TaskModel? saved;
+      if (task.id != null) {
+        saved = await taskRepo.updateTask(task.id!, updatedModel);
+        if (saved == null) {
+          if (!isRepeating && !tasks.contains(task)) {
+            tasks.insert(index.clamp(0, tasks.length), task);
+          }
+          if (showFeedback) {
+            Get.snackbar(
+              'Error',
+              'Failed to complete task',
+              snackPosition: SnackPosition.BOTTOM,
+            );
+          }
+          return false;
+        }
+      }
 
-      if (isReceiver && task.id != null) {
-        await NativeAlarmService.cancel(task.id!.toString());
-        final caregiverId = await ReceiverService.getLinkedCaregiverId();
-        if (caregiverId != null) {
-          await FcmService.sendNotification(
-            receiverId: caregiverId,
-            title: "Task Completed",
-            body: "Receiver completed: ${task.title}",
-            type: "task_completed"
+      if (isRepeating && saved != null) {
+        if (index >= 0 && index < tasks.length && tasks[index].id == saved.id) {
+          tasks[index] = saved;
+          tasks.refresh();
+        } else {
+          final existingIdx = tasks.indexWhere((t) => t.id == saved!.id);
+          if (existingIdx != -1) {
+            tasks[existingIdx] = saved;
+            tasks.refresh();
+          }
+        }
+      }
+
+      // Perform alarm cancellation / FCM notification ONLY after DB write succeeds.
+      final receiverId = currentReceiverId ?? task.receiverId;
+      final myUid = _currentUserId;
+      final isReceiver = myUid == receiverId;
+
+      if (task.id != null && myUid != null) {
+        if (isReceiver) {
+          if (!isRepeating) {
+            await NativeAlarmService.cancel(task.id!.toString());
+          }
+          final caregiverId = await ReceiverService.getLinkedCaregiverId();
+          if (caregiverId != null) {
+            await FcmService.sendNotification(
+              receiverId: caregiverId,
+              title: "Task Completed",
+              body: "Receiver completed: ${task.title}",
+              type: "task_completed",
+            );
+          }
+        } else if (!isRepeating) {
+          await FcmService.sendRemoteAlarm(
+            receiverId: receiverId,
+            alarmId: task.id.toString(),
+            time: DateTime.now(),
+            title: "",
+            isCancel: true,
           );
         }
-      } else if (currentReceiverId != null && task.id != null) {
-         await FcmService.sendRemoteAlarm(
-           receiverId: currentReceiverId!,
-           alarmId: task.id.toString(),
-           time: DateTime.now(),
-           title: "",
-           isCancel: true,
-         );
       }
 
-      if (task.id != null) {
-        await supabase.from('tasks').update({'is_completed': true}).eq('id', task.id!);
+      if (showFeedback) {
+        Get.snackbar(
+          'Task completed',
+          task.title,
+          snackPosition: SnackPosition.BOTTOM,
+        );
       }
-      Get.snackbar('Task completed', task.title, snackPosition: SnackPosition.BOTTOM);
+      return true;
     } catch (e) {
       debugPrint('markTaskCompleted error: $e');
-      if (!tasks.contains(task)) {
+      if (!isRepeating && !tasks.contains(task)) {
         tasks.insert(index.clamp(0, tasks.length), task);
       }
-      Get.snackbar('Error', 'Failed to complete task', snackPosition: SnackPosition.BOTTOM);
+      if (showFeedback) {
+        Get.snackbar(
+          'Error',
+          'Failed to complete task',
+          snackPosition: SnackPosition.BOTTOM,
+        );
+      }
+      return false;
     }
   }
 

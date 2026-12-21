@@ -25,26 +25,34 @@ class EventRepository {
 
   String _cacheKey(String receiverId) => CacheService.userKey(receiverId, 'events');
 
-  /// Fetches events with stale-while-revalidate strategy.
+  /// Fetches events with stale-while-revalidate strategy using a bounded
+  /// date window and pagination so queries are never unbounded.
   Future<List<EventModel>> getEvents(
     String receiverId, {
     bool forceRemote = false,
     Duration maxAge = const Duration(minutes: 5),
+    DateTime? from,
+    DateTime? to,
+    int pageSize = 200,
+    int page = 0,
     void Function(List<EventModel> cached)? onCacheLoaded,
   }) async {
     final key = _cacheKey(receiverId);
+    final isDefaultWindow = from == null && to == null && page == 0;
 
     // 1. Read cached events
-    final cached = _cache.get<List<EventModel>>(
-      key,
-      maxAge: maxAge,
-      fromJson: (jsonList) {
-        if (jsonList is! List) return <EventModel>[];
-        return jsonList
-            .map((e) => EventModel.fromMap(Map<String, dynamic>.from(e as Map)))
-            .toList();
-      },
-    );
+    final cached = isDefaultWindow
+        ? _cache.get<List<EventModel>>(
+            key,
+            maxAge: maxAge,
+            fromJson: (jsonList) {
+              if (jsonList is! List) return <EventModel>[];
+              return jsonList
+                  .map((e) => EventModel.fromMap(Map<String, dynamic>.from(e as Map)))
+                  .toList();
+            },
+          )
+        : null;
 
     if (cached != null) {
       if (onCacheLoaded != null) {
@@ -63,18 +71,37 @@ class EventRepository {
 
     try {
       debugPrint('🌐 [EventRepository] Fetching remote events for receiver: $receiverId');
+      final now = DateTime.now();
+      final windowFrom =
+          (from ?? DateTime(now.year, now.month, now.day).subtract(const Duration(days: 30)))
+              .toUtc()
+              .toIso8601String();
+      final windowTo =
+          (to ?? DateTime(now.year, now.month, now.day).add(const Duration(days: 365)))
+              .toUtc()
+              .toIso8601String();
+
+      final safePageSize = pageSize.clamp(1, 500);
+      final fromIdx = page < 0 ? 0 : page * safePageSize;
+      final toIdx = fromIdx + safePageSize - 1;
+
       final res = await _supabase
           .from('events')
           .select()
           .eq('receiver_id', receiverId)
-          .order('event_time', ascending: true);
+          .gte('event_time', windowFrom)
+          .lt('event_time', windowTo)
+          .order('event_time', ascending: true)
+          .range(fromIdx, toIdx);
 
       final list = (res as List)
           .map((e) => EventModel.fromMap(Map<String, dynamic>.from(e)))
           .toList();
 
-      // 3. Persist to cache
-      await _cache.set(key, list.map((e) => e.toMap()).toList());
+      // 3. Persist default window to cache
+      if (isDefaultWindow) {
+        await _cache.set(key, list.map((e) => e.toMap()).toList());
+      }
       return list;
     } catch (e) {
       debugPrint('⚠️ [EventRepository] Remote events fetch failed ($e). Using cached data.');
@@ -100,7 +127,9 @@ class EventRepository {
             .toList(),
       );
 
-      final list = currentCached?.data != null ? List<EventModel>.from(currentCached!.data) : <EventModel>[];
+      final list = currentCached?.data != null
+          ? List<EventModel>.from(currentCached!.data)
+          : <EventModel>[];
       list.add(created);
       list.sort((a, b) => a.eventTime.compareTo(b.eventTime));
       await _cache.set(key, list.map((e) => e.toMap()).toList());
@@ -120,11 +149,12 @@ class EventRepository {
           .from('events')
           .update({
             'title': event.title,
-            'event_time': event.eventTime.toIso8601String(),
+            'event_time': event.eventTime.toUtc().toIso8601String(),
             'category': event.category,
             'notes': event.notes,
           })
           .eq('id', event.id!)
+          .eq('receiver_id', event.receiverId)
           .select()
           .maybeSingle();
 
@@ -159,11 +189,20 @@ class EventRepository {
     return null;
   }
 
-  /// Deletes an event from Supabase and removes it from local cache.
+  /// Deletes an event from Supabase (scoped to `receiver_id`) and removes it from local cache.
+  /// Returns `false` when Supabase is unavailable or no row was deleted.
   Future<bool> deleteEvent(int id, String receiverId) async {
+    if (_supabase == null) return false;
     try {
-      if (_supabase != null) {
-        await _supabase.from('events').delete().eq('id', id);
+      final res = await _supabase
+          .from('events')
+          .delete()
+          .eq('id', id)
+          .eq('receiver_id', receiverId)
+          .select('id');
+
+      if ((res as List).isEmpty) {
+        return false;
       }
 
       final key = _cacheKey(receiverId);

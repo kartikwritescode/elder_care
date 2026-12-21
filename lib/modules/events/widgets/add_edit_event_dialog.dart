@@ -35,9 +35,6 @@ class _AddEditEventDialogState extends State<AddEditEventDialog> {
   // DatePicker needs a starting date; we show timeline from today
   final DateTime start = DateTime.now();
 
-  // Use a small fixed height for the timeline to avoid overflow
-  static final double _timelineHeight = Get.height * 0.11;
-
 
   // Open day-night time picker (animated)
   Future<void> _showTimePicker() async {
@@ -88,16 +85,19 @@ class _AddEditEventDialogState extends State<AddEditEventDialog> {
 
   @override
   Widget build(BuildContext context) {
-    final w = Get.width;
+    final size = MediaQuery.sizeOf(context);
+    final w = size.width;
+    final h = size.height;
+    final timelineHeight = h * 0.11;
     return Dialog(
       insetPadding: EdgeInsets.symmetric(
-        horizontal: Get.width * 0.05,
-        // vertical: Get.height * 0.04,
+        horizontal: w * 0.05,
+        // vertical: h * 0.04,
       ),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
       child: SingleChildScrollView(
         child: Container(
-          padding: EdgeInsets.all(Get.width * 0.045),
+          padding: EdgeInsets.all(w * 0.045),
           decoration: BoxDecoration(
               borderRadius: BorderRadius.all(Radius.circular(30)),
               gradient: LinearGradient(colors: [Color(0xFFeaf4f2), Colors.white])),
@@ -108,7 +108,7 @@ class _AddEditEventDialogState extends State<AddEditEventDialog> {
 
 
               Text(widget.isEdit ? 'Edit Event' : 'New Event', style: GoogleFonts.nunito(fontSize: 22, fontWeight: FontWeight.w800)),
-              SizedBox(height: Get.height * 0.015),
+              SizedBox(height: h * 0.015),
 
               // Title
               TextFormField(
@@ -116,11 +116,11 @@ class _AddEditEventDialogState extends State<AddEditEventDialog> {
                 decoration: _inputDecor('Event Name', Icons.edit, w),
                 validator: (v) => (v == null || v.trim().isEmpty) ? 'Please enter a title' : null,
               ),
-              SizedBox(height: Get.height * 0.015),
+              SizedBox(height: h * 0.015),
 
               // Date timeline - fixed height to avoid overflow
               SizedBox(
-                height: _timelineHeight,
+                height: timelineHeight,
                 child: DatePicker(
                   start,
                   initialSelectedDate: widget.controller.pickedDate ?? start,
@@ -313,17 +313,20 @@ class _AddEditEventDialogState extends State<AddEditEventDialog> {
                     widget.controller.clearForm();
                     Navigator.of(context).pop(true);
 
-
-                    Future.delayed(const Duration(milliseconds: 100), () {
-                      Get.snackbar(
-                        'Success',
-                        widget.isEdit ? 'Event updated' : 'Event added',
-                        snackPosition: SnackPosition.TOP,
-                        backgroundColor: Colors.green.shade100,
-                        colorText: Colors.black,
-                        margin: const EdgeInsets.all(12),
-                      );
-                    });
+                    // EventsController.addEvent() already shows the "Event added" snackbar;
+                    // only show the confirmation snackbar here for edits to avoid duplicates.
+                    if (widget.isEdit) {
+                      Future.delayed(const Duration(milliseconds: 100), () {
+                        Get.snackbar(
+                          'Success',
+                          'Event updated',
+                          snackPosition: SnackPosition.TOP,
+                          backgroundColor: Colors.green.shade100,
+                          colorText: Colors.black,
+                          margin: const EdgeInsets.all(12),
+                        );
+                      });
+                    }
                   }
                 },
                 style: ElevatedButton.styleFrom(

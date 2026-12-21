@@ -68,7 +68,8 @@ void main() {
       expect(deserialized.id, 101);
       expect(deserialized.title, 'Doctor Appointment');
       expect(deserialized.category, 'Medical');
-      expect(deserialized.eventTime, now);
+      expect(deserialized.eventTime.isUtc, false);
+      expect(deserialized.eventTime.toUtc(), now);
       expect(deserialized.notes, 'Bring previous lab results');
     });
   });

@@ -90,11 +90,6 @@ class _AddEditTaskDialogState extends State<AddEditTaskDialog> {
   Widget build(BuildContext context) {
     final w = Get.width;
 
-    // ensure when opened for edit the fields already set by controller.startEdit
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      setState(() {}); // update UI from controller pickedDate/pickedTime if needed
-    });
-
     return Dialog(
       insetPadding: const EdgeInsets.symmetric(horizontal: 20),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
@@ -292,42 +287,67 @@ class _AddEditTaskDialogState extends State<AddEditTaskDialog> {
 
 
               ElevatedButton(
-                onPressed: () async {
-                  if (!_form.currentState!.validate()) {
-                    setState(() {
-                      _errorText = "Please enter a task name";
-                    });
-                    return;
-                  }
-                  // if date chosen but no time -> ask
-                  if (widget.controller.pickedDate != null && widget.controller.pickedTime == null) {
-                    setState(() {
-                      _errorText = "Please select a time for the chosen date";
-                    });
-                    return;
-                  }
+                onPressed: loading
+                    ? null
+                    : () async {
+                        if (!_form.currentState!.validate()) {
+                          setState(() {
+                            _errorText = "Please enter a task name";
+                          });
+                          return;
+                        }
+                        if (widget.controller.repeatType.value == 'custom' &&
+                            widget.controller.repeatDays.isEmpty) {
+                          setState(() {
+                            _errorText = "Please select at least one repeat day";
+                          });
+                          return;
+                        }
+                        // if date chosen but no time -> ask
+                        if (widget.controller.pickedDate != null &&
+                            widget.controller.pickedTime == null) {
+                          setState(() {
+                            _errorText = "Please select a time for the chosen date";
+                          });
+                          return;
+                        }
 
-                  // if date is today + time picked ensure future
-                  if (widget.controller.pickedDate != null && widget.controller.pickedTime != null) {
-                    final combined = DateTime(widget.controller.pickedDate!.year, widget.controller.pickedDate!.month, widget.controller.pickedDate!.day, widget.controller.pickedTime!.hour, widget.controller.pickedTime!.minute);
-                    if (!combined.isAfter(DateTime.now())) {
-                      setState(() {
-                        _errorText = "Please choose a future time";
-                      });
-                      return;
-                    }
-                  }
+                        // if date is today + time picked ensure future
+                        if (widget.controller.pickedDate != null &&
+                            widget.controller.pickedTime != null &&
+                            widget.controller.repeatType.value == 'none') {
+                          final combined = DateTime(
+                            widget.controller.pickedDate!.year,
+                            widget.controller.pickedDate!.month,
+                            widget.controller.pickedDate!.day,
+                            widget.controller.pickedTime!.hour,
+                            widget.controller.pickedTime!.minute,
+                          );
+                          if (!combined.isAfter(DateTime.now())) {
+                            setState(() {
+                              _errorText = "Please choose a future time";
+                            });
+                            return;
+                          }
+                        }
 
-                  setState(() => loading = true);
-                  if (widget.isEdit) {
-                    await widget.controller.confirmEdit();
-                  } else {
-                    await widget.controller.addTask();
-                  }
-                  if (!mounted || !context.mounted) return;
-                  setState(() => loading = false);
-                  Navigator.pop(context, true);
-                },
+                        setState(() {
+                          loading = true;
+                          _errorText = null;
+                        });
+                        final ok = widget.isEdit
+                            ? await widget.controller.confirmEdit()
+                            : await widget.controller.addTask();
+                        if (!mounted || !context.mounted) return;
+                        setState(() => loading = false);
+                        if (ok) {
+                          Navigator.pop(context, true);
+                        } else {
+                          setState(() {
+                            _errorText = "Could not save task. Please try again.";
+                          });
+                        }
+                      },
                 style: ElevatedButton.styleFrom(
                   backgroundColor: kTeal,
                   minimumSize: const Size(double.infinity, 48),

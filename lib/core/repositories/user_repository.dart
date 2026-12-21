@@ -74,10 +74,18 @@ class UserRepository {
   }
 
   /// Updates user profile on Supabase and updates the local cache.
+  /// Returns `false` when Supabase is unavailable or no row was updated.
   Future<bool> updateUser(String userId, Map<String, dynamic> data) async {
+    if (_supabase == null) return false;
     try {
-      if (_supabase != null) {
-        await _supabase.from('users').update(data).eq('id', userId);
+      final res = await _supabase
+          .from('users')
+          .update(data)
+          .eq('id', userId)
+          .select('id');
+
+      if ((res as List).isEmpty) {
+        return false;
       }
 
       // Refresh cache with updated data

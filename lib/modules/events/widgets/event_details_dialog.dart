@@ -155,45 +155,9 @@ class EventDetailsDialog extends StatelessWidget {
                     ),
                     const SizedBox(width: 12),
                     Expanded(
-                      child: StatefulBuilder(
-                        builder: (context, setState) {
-                          return Obx(() {
-                            final deleting = controller.isLoading.value;
-                            return ElevatedButton(
-                              onPressed: deleting
-                                  ? null
-                                  : () async {
-                                await controller.deleteEventConfirmed(event.id!);
-                                if (!context.mounted) return;
-                                Navigator.of(context).pop();
-                              },
-                              style: ElevatedButton.styleFrom(
-                                backgroundColor: Colors.redAccent,
-                                padding: const EdgeInsets.symmetric(vertical: 14),
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(14),
-                                ),
-                                elevation: 0,
-                              ),
-                              child: deleting
-                                  ? const SizedBox(
-                                      width: 20,
-                                      height: 20,
-                                      child: CircularProgressIndicator(
-                                        color: Colors.white,
-                                        strokeWidth: 2,
-                                      ),
-                                    )
-                                  : Text(
-                                      'Delete',
-                                      style: GoogleFonts.nunito(
-                                        color: Colors.white,
-                                        fontWeight: FontWeight.w700,
-                                      ),
-                                    ),
-                            );
-                          });
-                        },
+                      child: _DeleteEventButton(
+                        eventId: event.id,
+                        controller: controller,
                       ),
                     ),
                   ],
@@ -243,5 +207,67 @@ class EventDetailsDialog extends StatelessWidget {
     final period = d.hour >= 12 ? 'PM' : 'AM';
 
     return '${d.day}/${d.month}/${d.year} • $hour12:$minute $period';
+  }
+}
+
+class _DeleteEventButton extends StatefulWidget {
+  final int? eventId;
+  final EventsController controller;
+
+  const _DeleteEventButton({
+    required this.eventId,
+    required this.controller,
+  });
+
+  @override
+  State<_DeleteEventButton> createState() => _DeleteEventButtonState();
+}
+
+class _DeleteEventButtonState extends State<_DeleteEventButton> {
+  bool _deleting = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return ElevatedButton(
+      onPressed: (_deleting || widget.eventId == null)
+          ? null
+          : () async {
+              setState(() => _deleting = true);
+              try {
+                await widget.controller.deleteEventConfirmed(widget.eventId!);
+                if (context.mounted && Navigator.of(context).canPop()) {
+                  Navigator.of(context).pop();
+                }
+              } finally {
+                if (mounted) {
+                  setState(() => _deleting = false);
+                }
+              }
+            },
+      style: ElevatedButton.styleFrom(
+        backgroundColor: Colors.redAccent,
+        padding: const EdgeInsets.symmetric(vertical: 14),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+        ),
+        elevation: 0,
+      ),
+      child: _deleting
+          ? const SizedBox(
+              width: 20,
+              height: 20,
+              child: CircularProgressIndicator(
+                color: Colors.white,
+                strokeWidth: 2,
+              ),
+            )
+          : Text(
+              'Delete',
+              style: GoogleFonts.nunito(
+                color: Colors.white,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+    );
   }
 }

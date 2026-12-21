@@ -34,7 +34,7 @@ class TaskTile extends StatelessWidget {
           ),
           boxShadow: [
             BoxShadow(
-              color: Colors.black.withOpacity(0.04),
+              color: Colors.black.withValues(alpha: 0.04),
               blurRadius: 8,
               offset: const Offset(0, 3),
             ),
@@ -114,19 +114,23 @@ class TaskTile extends StatelessWidget {
             ),
 
             // Task completed button right
-            GestureDetector(
-              onTap: onDone,
-              child: Container(
-                height: 42,
-                width: 42,
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  shape: BoxShape.circle,
-                  border: Border.all(color: Colors.grey.shade300),
-                ),
-                child: Icon(
-                  isMedicine ? Icons.task_alt_rounded : Icons.task_alt_rounded,
-                  color: isMedicine ? Colors.black87 : Colors.black87,
+            Semantics(
+              button: true,
+              label: 'Mark ${task.title} as completed',
+              child: GestureDetector(
+                onTap: onDone,
+                child: Container(
+                  height: 42,
+                  width: 42,
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    shape: BoxShape.circle,
+                    border: Border.all(color: Colors.grey.shade300),
+                  ),
+                  child: Icon(
+                    isMedicine ? Icons.task_alt_rounded : Icons.task_alt_rounded,
+                    color: isMedicine ? Colors.black87 : Colors.black87,
+                  ),
                 ),
               ),
             ),

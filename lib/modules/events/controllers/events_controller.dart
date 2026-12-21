@@ -27,17 +27,22 @@ class SupabaseEventService {
     return await _repo.updateEvent(event);
   }
 
-  static Future<void> deleteEvent(int id, {String? receiverId}) async {
+  static Future<bool> deleteEvent(int id, {String? receiverId}) async {
     if (receiverId != null) {
-      await _repo.deleteEvent(id, receiverId);
+      return await _repo.deleteEvent(id, receiverId);
     } else {
-      await Supabase.instance.client.from('events').delete().eq('id', id);
+      try {
+        await Supabase.instance.client.from('events').delete().eq('id', id);
+        return true;
+      } catch (_) {
+        return false;
+      }
     }
   }
 }
 
 class EventsController extends GetxController {
-  final supabase = Supabase.instance.client;
+  SupabaseClient get supabase => Supabase.instance.client;
   final RxList<EventModel> events = <EventModel>[].obs;
   String? currentReceiverId;
 
@@ -67,6 +72,14 @@ class EventsController extends GetxController {
     dateController.dispose();
     notesController.dispose();
     super.onClose();
+  }
+
+  /// Resets all user-scoped state (invoked on logout since EventsController is permanent).
+  void resetState() {
+    events.clear();
+    clearForm();
+    currentReceiverId = null;
+    isLoading.value = false;
   }
 
   void clearForm() {
@@ -206,31 +219,45 @@ class EventsController extends GetxController {
   }
 
   Future<void> deleteEventConfirmed(int id) async {
-    await SupabaseEventService.deleteEvent(id, receiverId: currentReceiverId);
+    if (currentReceiverId == null) return;
+    final deleted = await SupabaseEventService.deleteEvent(
+      id,
+      receiverId: currentReceiverId,
+    );
+    if (!deleted) {
+      Get.snackbar(
+        'Delete Failed',
+        'Could not delete event. Please check your connection.',
+        snackPosition: SnackPosition.BOTTOM,
+      );
+      return;
+    }
+
     events.removeWhere((e) => e.id == id);
-    await NativeAlarmService.cancel("event_$id");
-    if (currentReceiverId != null) {
-       await FcmService.sendRemoteAlarm(
+    final myUid = supabase.auth.currentUser?.id;
+    final isReceiver = myUid == currentReceiverId;
+
+    if (isReceiver) {
+      await NativeAlarmService.cancel("event_$id");
+      final caregiver = await _getCaregiverId();
+      if (caregiver != null) {
+        await FcmService.sendNotification(
+          receiverId: caregiver,
+          title: "Event Deleted",
+          body: "Receiver deleted an event",
+          type: "event_deleted",
+        );
+      }
+    } else {
+      await FcmService.sendRemoteAlarm(
         receiverId: currentReceiverId!,
         alarmId: "event_$id",
         time: DateTime.now(),
         title: "",
         isCancel: true,
       );
-
-       // Notify caregiver
-       if (supabase.auth.currentUser?.id == currentReceiverId) {
-          final caregiver = await _getCaregiverId();
-          if (caregiver != null) {
-            await FcmService.sendNotification(
-              receiverId: caregiver,
-              title: "Event Deleted",
-              body: "Receiver deleted an event",
-              type: "event_deleted"
-            );
-          }
-       }
     }
+
     Get.snackbar('Deleted', 'Event removed');
   }
 
