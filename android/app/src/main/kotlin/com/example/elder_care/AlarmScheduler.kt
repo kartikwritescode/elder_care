@@ -19,6 +19,16 @@ object AlarmScheduler {
     private const val PREFS_NAME = "elder_care_alarms"
     private const val KEY_ALARMS = "active_alarms"
 
+    /**
+     * Generates collision-resistant PendingIntent / notification request codes
+     * so sequential task IDs ("1", "2", "3") never collide across main/advance/snooze.
+     */
+    @JvmStatic
+    fun requestCodeFor(namespace: String, alarmId: String): Int {
+        val raw = "$namespace:$alarmId".hashCode()
+        return if (raw == 0) 1 else (raw and 0x7FFFFFFF)
+    }
+
     @JvmStatic
     fun schedule(
         context: Context, 
@@ -61,7 +71,7 @@ object AlarmScheduler {
 
         val pendingIntent = PendingIntent.getBroadcast(
             context,
-            alarmId.hashCode(),
+            requestCodeFor("main", alarmId),
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -104,7 +114,7 @@ object AlarmScheduler {
 
         val pendingIntent = PendingIntent.getBroadcast(
             context,
-            alarmId.hashCode() + 1,
+            requestCodeFor("advance", alarmId),
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -122,28 +132,98 @@ object AlarmScheduler {
     @JvmStatic
     fun cancel(context: Context, alarmId: String) {
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-        
+
         val intent = Intent(context, AlarmReceiver::class.java)
-        
+
         val pendingIntent = PendingIntent.getBroadcast(
             context,
-            alarmId.hashCode(),
+            requestCodeFor("main", alarmId),
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        
+
         val advancePendingIntent = PendingIntent.getBroadcast(
             context,
-            alarmId.hashCode() + 1,
+            requestCodeFor("advance", alarmId),
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val snoozeId = "snooze_$alarmId"
+        val snoozePendingIntent = PendingIntent.getBroadcast(
+            context,
+            requestCodeFor("main", snoozeId),
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
         alarmManager.cancel(pendingIntent)
         alarmManager.cancel(advancePendingIntent)
-        
+        alarmManager.cancel(snoozePendingIntent)
+
         removeAlarm(context, alarmId)
-        Log.d(TAG, "Alarm and advance notification canceled for $alarmId")
+        removeAlarm(context, snoozeId)
+        Log.d(TAG, "Alarm, advance notification, and snooze canceled for $alarmId")
+    }
+
+    /**
+     * Reschedules the next occurrence of a repeating alarm immediately after it fires.
+     * Prevents recurring medication alarms from stopping after the first day.
+     */
+    @JvmStatic
+    fun rescheduleNextAfterTrigger(context: Context, alarmId: String) {
+        if (alarmId.startsWith("snooze_")) return
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val alarmsJson = prefs.getString(KEY_ALARMS, "[]")
+        val alarmsArray = try {
+            JSONArray(alarmsJson)
+        } catch (e: Exception) {
+            Log.e(TAG, "Corrupt alarms JSON", e)
+            return
+        }
+
+        for (i in 0 until alarmsArray.length()) {
+            val alarm = alarmsArray.getJSONObject(i)
+            if (alarm.optString("id") != alarmId) continue
+
+            val repeatType = alarm.optString("repeatType", "none")
+            if (repeatType == "none" || repeatType == "tomorrow") {
+                removeAlarm(context, alarmId)
+                return
+            }
+
+            val repeatDays = alarm.optJSONArray("repeatDays") ?: JSONArray()
+            val nextTime = calculateNextOccurrence(
+                alarm.optLong("time", System.currentTimeMillis()),
+                repeatType,
+                repeatDays
+            )
+            if (nextTime <= System.currentTimeMillis()) {
+                Log.w(TAG, "No valid next occurrence for repeating alarm $alarmId ($repeatType)")
+                return
+            }
+
+            val title = alarm.optString("title", "Task Reminder")
+            val dosage = if (alarm.has("dosage") && !alarm.isNull("dosage")) alarm.getString("dosage") else null
+            val instructions = if (alarm.has("instructions") && !alarm.isNull("instructions")) alarm.getString("instructions") else null
+
+            schedule(
+                context,
+                alarmId,
+                nextTime,
+                title,
+                dosage,
+                instructions,
+                repeatType,
+                jsonArrayToList(repeatDays)
+            )
+            val advanceTime = nextTime - (10 * 60 * 1000)
+            if (advanceTime > System.currentTimeMillis()) {
+                scheduleAdvanceNotification(context, alarmId, advanceTime, title)
+            }
+            Log.i(TAG, "Rescheduled next occurrence for repeating alarm $alarmId at $nextTime")
+            return
+        }
     }
 
     @JvmStatic
@@ -167,10 +247,18 @@ object AlarmScheduler {
             
             // If it's in the past and not recurring, skip or update
             if (triggerTime < now) {
-                if (repeatType == "none") {
-                    continue 
+                if (repeatType == "none" || repeatType == "tomorrow") {
+                    continue
                 } else {
-                    triggerTime = calculateNextOccurrence(triggerTime, repeatType, alarm.getJSONArray("repeatDays"))
+                    triggerTime = calculateNextOccurrence(
+                        triggerTime,
+                        repeatType,
+                        alarm.optJSONArray("repeatDays") ?: JSONArray()
+                    )
+                    if (triggerTime <= now) {
+                        Log.w(TAG, "Skipping alarm $id: no valid next occurrence for repeatType=$repeatType")
+                        continue
+                    }
                 }
             }
             
@@ -192,28 +280,49 @@ object AlarmScheduler {
         }
     }
 
-    private fun calculateNextOccurrence(lastTime: Long, repeatType: String, repeatDays: JSONArray): Long {
-        val calendar = Calendar.getInstance()
+    internal fun calculateNextOccurrence(
+        lastTime: Long,
+        repeatType: String,
+        repeatDays: JSONArray,
+        nowMillis: Long = System.currentTimeMillis(),
+        timeZone: java.util.TimeZone = java.util.TimeZone.getDefault()
+    ): Long {
+        val calendar = Calendar.getInstance(timeZone)
         calendar.timeInMillis = lastTime
-        
-        val now = System.currentTimeMillis()
+
+        val now = nowMillis
+        val maxIterations = 370
+        var iterations = 0
+
         when (repeatType) {
             "daily" -> {
-                while (calendar.timeInMillis <= now) {
+                while (calendar.timeInMillis <= now && iterations < maxIterations) {
                     calendar.add(Calendar.DAY_OF_YEAR, 1)
+                    iterations++
                 }
             }
             "weekly" -> {
-                while (calendar.timeInMillis <= now) {
+                while (calendar.timeInMillis <= now && iterations < 60) {
                     calendar.add(Calendar.WEEK_OF_YEAR, 1)
+                    iterations++
                 }
             }
             "custom" -> {
-                val daysList = jsonArrayToList(repeatDays).map { it.lowercase() }
-                while (calendar.timeInMillis <= now || !isDayMatch(calendar, daysList)) {
+                val daysList = jsonArrayToList(repeatDays).map { it.lowercase().trim() }.filter { it.isNotEmpty() }
+                if (daysList.isEmpty()) {
+                    Log.w(TAG, "Custom repeat has empty repeatDays; aborting to prevent ANR loop.")
+                    return -1L
+                }
+                while ((calendar.timeInMillis <= now || !isDayMatch(calendar, daysList)) && iterations < maxIterations) {
                     calendar.add(Calendar.DAY_OF_YEAR, 1)
+                    iterations++
+                }
+                if (iterations >= maxIterations) {
+                    Log.w(TAG, "No matching custom repeat day found within $maxIterations days.")
+                    return -1L
                 }
             }
+            else -> return -1L
         }
         return calendar.timeInMillis
     }

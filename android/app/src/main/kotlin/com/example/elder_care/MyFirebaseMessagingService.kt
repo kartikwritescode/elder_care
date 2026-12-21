@@ -10,10 +10,16 @@ import android.os.Build
 import android.provider.Settings
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import org.json.JSONArray
 import org.json.JSONException
+import org.json.JSONObject
+import java.io.OutputStreamWriter
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.Executors
 
 class MyFirebaseMessagingService : FirebaseMessagingService() {
     override fun onMessageReceived(remoteMessage: RemoteMessage) {
@@ -95,7 +101,9 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
                     GeofenceManager.remove(this)
                 }
                 "sos" -> {
-                    showFullScreenAlarm("SOS", "EMERGENCY ALERT", true)
+                    val sosTitle = data["title"]?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: "EMERGENCY ALERT"
+                    triggerUrgentSosAlarm(sosTitle)
                 }
                 "chat" -> {
                     // Only show standard notification if not already handled by FCM system tray
@@ -239,11 +247,69 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
         }
     }
 
+    private fun triggerUrgentSosAlarm(title: String) {
+        val serviceIntent = Intent(this, AlarmService::class.java).apply {
+            putExtra("alarm_id", "SOS")
+            putExtra("alarm_title", title)
+            putExtra("is_sos", true)
+        }
+        try {
+            ContextCompat.startForegroundService(this, serviceIntent)
+            Log.i("FCM_DEBUG", "Routed urgent SOS payload to AlarmService")
+        } catch (e: Exception) {
+            // Fallback to high-priority alarm-usage full-screen notification if FGS start is blocked.
+            Log.w("FCM_DEBUG", "AlarmService FGS start failed for SOS; falling back to notification", e)
+            showFullScreenAlarm("SOS", title, true)
+        }
+    }
+
     override fun onNewToken(token: String) {
-        Log.d("FCM_DEBUG", "New token: $token")
+        Log.d("FCM_DEBUG", "New FCM token received")
+        val appContext = applicationContext
+        GeofencePrefs.savePendingFcmToken(appContext, token)
+
+        val auth = GeofencePrefs.getAuthContext(appContext) ?: return
+        tokenSyncExecutor.execute {
+            syncRefreshedTokenToSupabase(appContext, auth, token)
+        }
+    }
+
+    private fun syncRefreshedTokenToSupabase(
+        context: android.content.Context,
+        auth: SupabaseAuthContext,
+        token: String
+    ) {
+        var conn: HttpURLConnection? = null
+        try {
+            val url = URL("${auth.supabaseUrl}/rest/v1/users?id=eq.${auth.userId}")
+            val body = JSONObject().put("fcm_token", token).toString()
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "PATCH"
+                connectTimeout = 5_000
+                readTimeout = 5_000
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("apikey", auth.supabaseAnonKey)
+                setRequestProperty("Authorization", "Bearer ${auth.accessToken}")
+                setRequestProperty("Prefer", "return=minimal")
+                doOutput = true
+                OutputStreamWriter(outputStream, Charsets.UTF_8).use { it.write(body) }
+            }
+            val code = conn.responseCode
+            if (code in 200..299) {
+                GeofencePrefs.clearPendingFcmToken(context, token)
+                Log.d("FCM_DEBUG", "Synced refreshed FCM token to Supabase (HTTP $code)")
+            } else {
+                Log.w("FCM_DEBUG", "Failed syncing refreshed FCM token (HTTP $code); kept pending")
+            }
+        } catch (e: Exception) {
+            Log.w("FCM_DEBUG", "Exception syncing refreshed FCM token; kept pending", e)
+        } finally {
+            conn?.disconnect()
+        }
     }
 
     companion object {
         const val ALARM_CHANNEL = "alarm_channel"
+        private val tokenSyncExecutor = Executors.newSingleThreadExecutor()
     }
 }

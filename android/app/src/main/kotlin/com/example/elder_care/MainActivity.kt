@@ -74,6 +74,27 @@ class MainActivity : FlutterActivity() {
                         result.error("INVALID_ARGUMENTS", "alarmId was null", null)
                     }
                 }
+                "getPendingTakenAlarmIds" -> {
+                    val prefs = getSharedPreferences(ALARM_PREFS_NAME, Context.MODE_PRIVATE)
+                    val ids = prefs.getStringSet(KEY_PENDING_TAKEN_IDS, emptySet())
+                        ?.toList()
+                        ?: emptyList()
+                    result.success(ids)
+                }
+                "clearPendingTakenAlarmIds" -> {
+                    val idsToClear = call.argument<List<String>>("ids") ?: emptyList()
+                    if (idsToClear.isNotEmpty()) {
+                        val prefs = getSharedPreferences(ALARM_PREFS_NAME, Context.MODE_PRIVATE)
+                        val existing = prefs.getStringSet(KEY_PENDING_TAKEN_IDS, emptySet())
+                            ?.toMutableSet()
+                            ?: mutableSetOf()
+                        val changed = existing.removeAll(idsToClear.toSet())
+                        if (changed) {
+                            prefs.edit().putStringSet(KEY_PENDING_TAKEN_IDS, existing).apply()
+                        }
+                    }
+                    result.success(null)
+                }
                 "checkBatteryOptimizations" -> {
                     checkBatteryOptimizations()
                     result.success(null)
@@ -252,6 +273,8 @@ class MainActivity : FlutterActivity() {
     companion object {
         private const val CHANNEL = "eldercare/alarm"
         private const val GEOFENCE_CHANNEL = "eldercare/geofence"
+        private const val ALARM_PREFS_NAME = "elder_care_alarms"
+        private const val KEY_PENDING_TAKEN_IDS = "pending_taken_ids"
         private val mainHandler = Handler(Looper.getMainLooper())
         @Volatile
         private var geofenceChannel: MethodChannel? = null

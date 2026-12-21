@@ -2,8 +2,13 @@ package com.example.elder_care
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Build
+import android.util.Log
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.KeyStore
 
 data class GeofenceConfig(
     val geofenceId: String,
@@ -26,12 +31,20 @@ data class SupabaseAuthContext(
 )
 
 /**
- * Persistent local storage for native Android geofencing configuration,
+ * Encrypted persistent local storage for native Android geofencing configuration,
  * deduplication state, offline pending transition events, and the active
  * receiver's Supabase auth context (cleared completely on logout/account switch).
+ *
+ * Uses Android Keystore-backed [EncryptedSharedPreferences] with automatic
+ * one-time migration from legacy plaintext preferences and safe recovery on
+ * corrupted keystore/preference files (never silently downgrades secrets to plaintext).
  */
+@Suppress("DEPRECATION")
 object GeofencePrefs {
-    private const val PREFS_NAME = "elder_care_geofence"
+    private const val TAG = "GeofencePrefs"
+    private const val LEGACY_PREFS_NAME = "elder_care_geofence"
+    private const val ENCRYPTED_PREFS_NAME = "elder_care_geofence_encrypted"
+    private const val KEY_MIGRATED = "_migrated_from_legacy"
     private const val MAX_PENDING_EVENTS = 20
 
     // Geofence config keys
@@ -61,8 +74,116 @@ object GeofencePrefs {
     private const val KEY_REFRESH_TOKEN = "sb_refresh_token"
     private const val KEY_TOKEN_EXPIRES_AT = "sb_token_expires_at"
 
-    private fun prefs(context: Context): SharedPreferences =
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    // Pending refreshed FCM token synced when network/auth is available
+    private const val KEY_PENDING_FCM_TOKEN = "fcm_pending_token"
+
+    @Volatile
+    private var cachedEncryptedPrefs: SharedPreferences? = null
+
+    private fun prefs(context: Context): SharedPreferences {
+        cachedEncryptedPrefs?.let { return it }
+        synchronized(this) {
+            cachedEncryptedPrefs?.let { return it }
+            val appContext = context.applicationContext
+            val created = openOrRecoverEncryptedPrefs(appContext)
+            if (created != null) {
+                migrateLegacyPlaintextPrefsIfNeeded(appContext, created)
+                cachedEncryptedPrefs = created
+                return created
+            }
+            // Fail closed rather than persisting tokens in plaintext.
+            Log.e(TAG, "EncryptedSharedPreferences unavailable; using volatile in-memory store.")
+            val volatileStore = InMemorySharedPreferences()
+            cachedEncryptedPrefs = volatileStore
+            return volatileStore
+        }
+    }
+
+    private fun createEncryptedPrefs(appContext: Context): SharedPreferences {
+        val masterKey = MasterKey.Builder(appContext)
+            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+            .build()
+
+        return EncryptedSharedPreferences.create(
+            appContext,
+            ENCRYPTED_PREFS_NAME,
+            masterKey,
+            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+        )
+    }
+
+    private fun openOrRecoverEncryptedPrefs(appContext: Context): SharedPreferences? {
+        return try {
+            createEncryptedPrefs(appContext)
+        } catch (e: Exception) {
+            Log.w(TAG, "EncryptedSharedPreferences corrupted or keystore invalidated; resetting store.", e)
+            try {
+                deletePrefsFile(appContext, ENCRYPTED_PREFS_NAME)
+                val keyStore = KeyStore.getInstance("AndroidKeyStore")
+                keyStore.load(null)
+                if (keyStore.containsAlias(MasterKey.DEFAULT_MASTER_KEY_ALIAS)) {
+                    keyStore.deleteEntry(MasterKey.DEFAULT_MASTER_KEY_ALIAS)
+                }
+            } catch (cleanupErr: Exception) {
+                Log.w(TAG, "Error cleaning corrupted keystore entry", cleanupErr)
+            }
+            try {
+                createEncryptedPrefs(appContext)
+            } catch (retryErr: Exception) {
+                Log.e(TAG, "Failed recreating EncryptedSharedPreferences after reset.", retryErr)
+                null
+            }
+        }
+    }
+
+    private fun migrateLegacyPlaintextPrefsIfNeeded(
+        appContext: Context,
+        encrypted: SharedPreferences
+    ) {
+        if (encrypted.getBoolean(KEY_MIGRATED, false)) return
+
+        val legacy = appContext.getSharedPreferences(LEGACY_PREFS_NAME, Context.MODE_PRIVATE)
+        val entries = legacy.all
+        val editor = encrypted.edit()
+
+        for ((key, value) in entries) {
+            when (value) {
+                is String -> editor.putString(key, value)
+                is Long -> editor.putLong(key, value)
+                is Int -> editor.putInt(key, value)
+                is Float -> editor.putFloat(key, value)
+                is Boolean -> editor.putBoolean(key, value)
+                is Set<*> -> {
+                    @Suppress("UNCHECKED_CAST")
+                    editor.putStringSet(key, (value as Set<String>).toSet())
+                }
+            }
+        }
+        editor.putBoolean(KEY_MIGRATED, true)
+
+        if (editor.commit()) {
+            if (entries.isNotEmpty()) {
+                Log.i(TAG, "Migrated ${entries.size} legacy geofence preference(s) to encrypted storage.")
+            }
+            legacy.edit().clear().commit()
+            deletePrefsFile(appContext, LEGACY_PREFS_NAME)
+        } else {
+            Log.w(TAG, "Failed committing migration to EncryptedSharedPreferences; will retry next launch.")
+        }
+    }
+
+    private fun deletePrefsFile(appContext: Context, name: String) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                appContext.deleteSharedPreferences(name)
+            } else {
+                appContext.getSharedPreferences(name, Context.MODE_PRIVATE).edit().clear().commit()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed deleting SharedPreferences file: $name", e)
+        }
+    }
 
     fun saveAuthContext(
         context: Context,
@@ -94,6 +215,7 @@ object GeofencePrefs {
                 .remove(KEY_LAST_ALERT_SENT_AT)
                 .remove(KEY_IS_OUTSIDE)
                 .remove(KEY_PENDING_EVENTS)
+                .remove(KEY_PENDING_FCM_TOKEN)
         }
 
         editor
@@ -142,6 +264,17 @@ object GeofencePrefs {
             tokenExpiresAtMs = p.getLong(KEY_TOKEN_EXPIRES_AT, 0L),
             caregiverId = p.getString(KEY_CAREGIVER_ID, null)?.takeIf { it.isNotBlank() }
         )
+    }
+
+    fun savePendingFcmToken(context: Context, token: String) {
+        prefs(context).edit().putString(KEY_PENDING_FCM_TOKEN, token).apply()
+    }
+
+    fun clearPendingFcmToken(context: Context, expectedToken: String) {
+        val p = prefs(context)
+        if (p.getString(KEY_PENDING_FCM_TOKEN, null) == expectedToken) {
+            p.edit().remove(KEY_PENDING_FCM_TOKEN).apply()
+        }
     }
 
     fun saveGeofenceConfig(context: Context, config: GeofenceConfig) {
@@ -223,7 +356,7 @@ object GeofencePrefs {
     }
 
     fun clearAllOnLogout(context: Context) {
-        prefs(context).edit().clear().apply()
+        prefs(context).edit().clear().putBoolean(KEY_MIGRATED, true).apply()
     }
 
     fun getLastTransition(context: Context): String? =
@@ -292,4 +425,80 @@ object GeofencePrefs {
 
     fun getAuthUserId(context: Context): String? =
         prefs(context).getString(KEY_AUTH_USER_ID, null)?.takeIf { it.isNotBlank() }
+
+    /**
+     * Volatile fail-closed fallback used only if the device Keystore is completely
+     * unavailable. Prevents crashing background receivers while never writing
+     * secrets to plaintext disk storage.
+     */
+    private class InMemorySharedPreferences : SharedPreferences {
+        private val data = mutableMapOf<String, Any?>()
+        private val listeners = mutableSetOf<SharedPreferences.OnSharedPreferenceChangeListener>()
+
+        override fun getAll(): MutableMap<String, *> = synchronized(data) { HashMap(data) }
+        override fun getString(key: String?, defValue: String?): String? =
+            synchronized(data) { (data[key] as? String) ?: defValue }
+        @Suppress("UNCHECKED_CAST")
+        override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? =
+            synchronized(data) { (data[key] as? Set<String>)?.toMutableSet() ?: defValues }
+        override fun getInt(key: String?, defValue: Int): Int =
+            synchronized(data) { (data[key] as? Int) ?: defValue }
+        override fun getLong(key: String?, defValue: Long): Long =
+            synchronized(data) { (data[key] as? Long) ?: defValue }
+        override fun getFloat(key: String?, defValue: Float): Float =
+            synchronized(data) { (data[key] as? Float) ?: defValue }
+        override fun getBoolean(key: String?, defValue: Boolean): Boolean =
+            synchronized(data) { (data[key] as? Boolean) ?: defValue }
+        override fun contains(key: String?): Boolean = synchronized(data) { data.containsKey(key) }
+        override fun edit(): SharedPreferences.Editor = InMemoryEditor()
+        override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {
+            if (listener != null) synchronized(listeners) { listeners.add(listener) }
+        }
+        override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {
+            if (listener != null) synchronized(listeners) { listeners.remove(listener) }
+        }
+
+        private inner class InMemoryEditor : SharedPreferences.Editor {
+            private val pending = mutableMapOf<String, Any?>()
+            private var clearAll = false
+
+            override fun putString(key: String?, value: String?) = apply { if (key != null) pending[key] = value }
+            override fun putStringSet(key: String?, values: MutableSet<String>?) = apply { if (key != null) pending[key] = values?.toSet() }
+            override fun putInt(key: String?, value: Int) = apply { if (key != null) pending[key] = value }
+            override fun putLong(key: String?, value: Long) = apply { if (key != null) pending[key] = value }
+            override fun putFloat(key: String?, value: Float) = apply { if (key != null) pending[key] = value }
+            override fun putBoolean(key: String?, value: Boolean) = apply { if (key != null) pending[key] = value }
+            override fun remove(key: String?) = apply { if (key != null) pending[key] = null }
+            override fun clear() = apply { clearAll = true }
+
+            override fun commit(): Boolean {
+                val changedKeys = mutableListOf<String>()
+                synchronized(data) {
+                    if (clearAll) {
+                        changedKeys.addAll(data.keys)
+                        data.clear()
+                    }
+                    for ((k, v) in pending) {
+                        if (v == null) {
+                            data.remove(k)
+                        } else {
+                            data[k] = v
+                        }
+                        changedKeys.add(k)
+                    }
+                }
+                val snapshot = synchronized(listeners) { listeners.toList() }
+                for (l in snapshot) {
+                    for (k in changedKeys) {
+                        l.onSharedPreferenceChanged(this@InMemorySharedPreferences, k)
+                    }
+                }
+                return true
+            }
+
+            override fun apply() {
+                commit()
+            }
+        }
+    }
 }

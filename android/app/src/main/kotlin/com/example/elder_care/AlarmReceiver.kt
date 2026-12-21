@@ -19,6 +19,7 @@ class AlarmReceiver : BroadcastReceiver() {
         when (type) {
             "ALARM_TRIGGER" -> {
                 startAlarmService(context, alarmId, title, dosage, instructions, false)
+                AlarmScheduler.rescheduleNextAfterTrigger(context, alarmId)
             }
             "SOS_TRIGGER" -> {
                 startAlarmService(context, "SOS", "EMERGENCY ALERT", null, null, true)
@@ -63,7 +64,7 @@ class AlarmReceiver : BroadcastReceiver() {
 
         val pendingIntent = android.app.PendingIntent.getActivity(
             context,
-            alarmId.hashCode() + 2,
+            AlarmScheduler.requestCodeFor("advance_tap", alarmId),
             intent,
             android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
         )
@@ -77,7 +78,7 @@ class AlarmReceiver : BroadcastReceiver() {
             .setContentIntent(pendingIntent)
 
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
-        manager.notify(alarmId.hashCode() + 2, builder.build())
+        manager.notify(AlarmScheduler.requestCodeFor("advance_notif", alarmId), builder.build())
     }
 
     companion object {

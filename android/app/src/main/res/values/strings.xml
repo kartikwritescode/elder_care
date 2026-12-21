@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ElderCare</string>
+    <string name="alarm_default_time">08:00</string>
+    <string name="alarm_default_date">Monday, Oct 24</string>
+    <string name="alarm_default_title">Medicine Name</string>
+    <string name="alarm_default_dosage">1 Tablet</string>
+    <string name="alarm_default_instructions">After Breakfast</string>
+    <string name="alarm_icon_content_description">ElderCare alarm icon</string>
+    <string name="alarm_action_take_now">TAKE NOW</string>
+    <string name="alarm_action_snooze">SNOOZE</string>
+    <string name="alarm_action_dismiss">DISMISS</string>
+</resources>

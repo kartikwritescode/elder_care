@@ -1,11 +1,15 @@
 package com.example.elder_care
 
-import android.app.Activity
 import android.app.KeyguardManager
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.os.Build
 import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
+import androidx.core.content.ContextCompat
 import android.util.Log
 import android.view.WindowManager
 import android.widget.Button
@@ -14,7 +18,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-class AlarmActivity : Activity() {
+class AlarmActivity : ComponentActivity() {
     private var tvTime: TextView? = null
     private var tvDate: TextView? = null
     private var tvTitle: TextView? = null
@@ -23,9 +27,26 @@ class AlarmActivity : Activity() {
     private var btnStop: Button? = null
     private var btnSnooze: Button? = null
     private var btnTake: Button? = null
+    private var dismissReceiverRegistered = false
+
+    private val dismissReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == AlarmService.ACTION_DISMISS_ACTIVITY) {
+                Log.d("ALARM_DEBUG", "Dismiss broadcast received; finishing AlarmActivity")
+                finish()
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        ContextCompat.registerReceiver(
+            this,
+            dismissReceiver,
+            IntentFilter(AlarmService.ACTION_DISMISS_ACTIVITY),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        dismissReceiverRegistered = true
         val alarmId = intent.getStringExtra("alarm_id") ?: "unknown"
         Log.d("ALARM_DEBUG", "🚀 AlarmActivity launched for ID: $alarmId")
 
@@ -46,6 +67,17 @@ class AlarmActivity : Activity() {
         }
 
         setContentView(R.layout.activity_alarm)
+
+        // Block accidental back-button / predictive back-gesture dismissal while
+        // the alarm is active so the user must tap TAKE NOW, SNOOZE, or DISMISS.
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    Log.d("ALARM_DEBUG", "Back press ignored while alarm is active")
+                }
+            }
+        )
 
         tvTime = findViewById(R.id.tvTime)
         tvDate = findViewById(R.id.tvDate)
@@ -94,12 +126,13 @@ class AlarmActivity : Activity() {
 
         btnSnooze?.setOnClickListener {
             Log.d("ALARM_DEBUG", "Alarm snoozed (10 mins)")
+            val safeTitle = alarmTitle?.takeIf { it.isNotBlank() } ?: "Task Reminder"
             val snoozeTime = System.currentTimeMillis() + (10 * 60 * 1000)
             AlarmScheduler.schedule(
-                this, 
-                "snooze_$alarmId", 
-                snoozeTime, 
-                "Snoozed: $alarmTitle",
+                this,
+                "snooze_$alarmId",
+                snoozeTime,
+                "Snoozed: $safeTitle",
                 dosage,
                 instructions
             )
@@ -107,10 +140,28 @@ class AlarmActivity : Activity() {
         }
 
         btnTake?.setOnClickListener {
-            Log.d("ALARM_DEBUG", "Medication marked as TAKEN")
-            // Here you could send a broadcast to Flutter to update Supabase
+            Log.d("ALARM_DEBUG", "Medication marked as TAKEN for $alarmId")
+            // Persist locally so Flutter reconciles Supabase completion cleanly on resume
+            // (and dispatches immediately if the Flutter engine is alive).
+            val prefs = getSharedPreferences("elder_care_alarms", Context.MODE_PRIVATE)
+            val existing = prefs.getStringSet("pending_taken_ids", emptySet())?.toMutableSet()
+                ?: mutableSetOf()
+            if (alarmId != "unknown") {
+                existing.add(alarmId)
+                prefs.edit().putStringSet("pending_taken_ids", existing).apply()
+            }
             stopAlarm()
         }
+    }
+
+    override fun onDestroy() {
+        if (dismissReceiverRegistered) {
+            try {
+                unregisterReceiver(dismissReceiver)
+            } catch (_: Exception) {}
+            dismissReceiverRegistered = false
+        }
+        super.onDestroy()
     }
 
     private fun stopAlarm() {
@@ -123,9 +174,5 @@ class AlarmActivity : Activity() {
         }
         startService(stopServiceIntent)
         finish()
-    }
-
-    override fun onBackPressed() {
-        // Force button use to stop alarm
     }
 }

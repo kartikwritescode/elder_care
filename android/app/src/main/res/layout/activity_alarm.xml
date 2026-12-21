@@ -1,81 +1,91 @@
 <?xml version="1.0" encoding="utf-8"?>
-<RelativeLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="#121212"
+    android:orientation="vertical"
     android:padding="24dp">
 
-    <LinearLayout
+    <ScrollView
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:orientation="vertical"
-        android:gravity="center_horizontal"
-        android:layout_marginTop="40dp">
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:fillViewport="true"
+        android:scrollbars="none">
 
-        <TextView
-            android:id="@+id/tvTime"
-            android:layout_width="wrap_content"
+        <LinearLayout
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="08:00"
-            android:textColor="#FFFFFF"
-            android:textSize="72sp"
-            android:textStyle="bold" />
-
-        <TextView
-            android:id="@+id/tvDate"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="Monday, Oct 24"
-            android:textColor="#BDBDBD"
-            android:textSize="18sp"
-            android:layout_marginTop="4dp" />
-
-        <ImageView
-            android:id="@+id/ivAlarmIcon"
-            android:layout_width="80dp"
-            android:layout_height="80dp"
+            android:orientation="vertical"
+            android:gravity="center_horizontal"
             android:layout_marginTop="40dp"
-            android:src="@mipmap/ic_launcher"
-            android:tint="#FFFFFF" />
+            android:paddingBottom="16dp">
 
-        <TextView
-            android:id="@+id/tvTitle"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="Medicine Name"
-            android:textColor="#FFFFFF"
-            android:textSize="28sp"
-            android:textStyle="bold"
-            android:layout_marginTop="16dp"
-            android:gravity="center" />
+            <TextView
+                android:id="@+id/tvTime"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/alarm_default_time"
+                android:textColor="#FFFFFF"
+                android:textSize="72sp"
+                android:textStyle="bold" />
 
-        <TextView
-            android:id="@+id/tvDosage"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="1 Tablet"
-            android:textColor="#81C784"
-            android:textSize="20sp"
-            android:layout_marginTop="8dp"
-            android:visibility="gone" />
+            <TextView
+                android:id="@+id/tvDate"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/alarm_default_date"
+                android:textColor="#BDBDBD"
+                android:textSize="18sp"
+                android:layout_marginTop="4dp" />
 
-        <TextView
-            android:id="@+id/tvInstructions"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="After Breakfast"
-            android:textColor="#E0E0E0"
-            android:textSize="16sp"
-            android:layout_marginTop="8dp"
-            android:gravity="center"
-            android:visibility="gone" />
+            <ImageView
+                android:id="@+id/ivAlarmIcon"
+                android:layout_width="80dp"
+                android:layout_height="80dp"
+                android:layout_marginTop="40dp"
+                android:contentDescription="@string/alarm_icon_content_description"
+                android:src="@mipmap/ic_launcher" />
 
-    </LinearLayout>
+            <TextView
+                android:id="@+id/tvTitle"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/alarm_default_title"
+                android:textColor="#FFFFFF"
+                android:textSize="28sp"
+                android:textStyle="bold"
+                android:layout_marginTop="16dp"
+                android:gravity="center" />
+
+            <TextView
+                android:id="@+id/tvDosage"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/alarm_default_dosage"
+                android:textColor="#81C784"
+                android:textSize="20sp"
+                android:layout_marginTop="8dp"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/tvInstructions"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/alarm_default_instructions"
+                android:textColor="#E0E0E0"
+                android:textSize="16sp"
+                android:layout_marginTop="8dp"
+                android:gravity="center"
+                android:visibility="gone" />
+
+        </LinearLayout>
+
+    </ScrollView>
 
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_alignParentBottom="true"
         android:orientation="vertical"
         android:layout_marginBottom="20dp">
 
@@ -83,7 +93,7 @@
             android:id="@+id/btnTake"
             android:layout_width="match_parent"
             android:layout_height="64dp"
-            android:text="TAKE NOW"
+            android:text="@string/alarm_action_take_now"
             android:textSize="18sp"
             android:textStyle="bold"
             android:textColor="#FFFFFF"
@@ -100,7 +110,7 @@
                 android:layout_width="0dp"
                 android:layout_weight="1"
                 android:layout_height="60dp"
-                android:text="SNOOZE"
+                android:text="@string/alarm_action_snooze"
                 android:textSize="16sp"
                 android:textColor="#FFFFFF"
                 android:backgroundTint="#FF9800"
@@ -111,7 +121,7 @@
                 android:layout_width="0dp"
                 android:layout_weight="1"
                 android:layout_height="60dp"
-                android:text="DISMISS"
+                android:text="@string/alarm_action_dismiss"
                 android:textSize="16sp"
                 android:textColor="#FFFFFF"
                 android:backgroundTint="#F44336"
@@ -121,4 +131,4 @@
 
     </LinearLayout>
 
-</RelativeLayout>
+</LinearLayout>

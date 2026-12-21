@@ -100,8 +100,7 @@ class AlarmService : Service() {
     }
 
     private fun notificationIdFor(alarmId: String): Int {
-        val hash = alarmId.hashCode()
-        return if (hash == 0) 1 else hash
+        return AlarmScheduler.requestCodeFor("alarm_service_notif", alarmId)
     }
 
     private fun acquireWakeLock() {
@@ -176,12 +175,14 @@ class AlarmService : Service() {
         }
         val stopPendingIntent = PendingIntent.getService(
             this,
-            notifId + STOP_REQUEST_CODE_OFFSET,
+            AlarmScheduler.requestCodeFor("alarm_stop", alarmId),
             stopIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val channelId = AlarmReceiver.ALARM_CHANNEL
+        // Use a dedicated silent channel so FCM's immutable sound-enabled alarm_channel
+        // never plays duplicate overlapping audio alongside MediaPlayer.
+        val channelId = ALARM_SILENT_CHANNEL
 
         // Ensure notification channel exists.
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -325,6 +326,10 @@ class AlarmService : Service() {
         if (notifId != null) {
             cancelNotification(notifId)
         }
+        // Close AlarmActivity if it is currently displayed on screen.
+        sendBroadcast(
+            Intent(ACTION_DISMISS_ACTIVITY).setPackage(packageName)
+        )
         stopSelf()
     }
 
@@ -348,7 +353,8 @@ class AlarmService : Service() {
     companion object {
         private const val TAG = "AlarmService"
         private const val WAKE_LOCK_TAG = "ElderCare:AlarmWakeLock"
-        private const val STOP_REQUEST_CODE_OFFSET = 10_000
+        const val ALARM_SILENT_CHANNEL = "alarm_silent_channel"
+        const val ACTION_DISMISS_ACTIVITY = "com.example.elder_care.DISMISS_ALARM_ACTIVITY"
         const val MAX_RING_DURATION_MS = 2 * 60 * 1000L // 2 minutes max ring
         const val MAX_WAKE_LOCK_MS = MAX_RING_DURATION_MS + 15_000L // bounded safety margin
         const val ACTION_STOP_ALARM = "com.example.elder_care.STOP_ALARM"
