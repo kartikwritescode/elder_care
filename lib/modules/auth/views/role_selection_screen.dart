@@ -44,8 +44,20 @@ class _RoleSelectionViewState extends State<RoleSelectionView> {
               end: Alignment.bottomCenter,
             ),
           ),
-          child: SingleChildScrollView(
-            child: Padding(
+          child: SafeArea(
+            child: Stack(
+              children: [
+                Positioned(
+                  top: 8,
+                  right: 12,
+                  child: IconButton(
+                    tooltip: 'Log Out',
+                    icon: const Icon(Icons.logout, color: Colors.black54),
+                    onPressed: () => authController.logOut(),
+                  ),
+                ),
+                SingleChildScrollView(
+                  child: Padding(
               padding: EdgeInsets.symmetric(horizontal: w * 0.08),
               child: Column(
                 children: [
@@ -86,7 +98,7 @@ class _RoleSelectionViewState extends State<RoleSelectionView> {
                   /// ROLE CARDS WRAPPED IN A CARD PANEL
                   Card(
                     elevation: 10,
-                    color: Colors.white.withOpacity(0.92),
+                    color: Colors.white.withValues(alpha: 0.92),
                     shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(w * 0.06),
                     ),
@@ -160,6 +172,9 @@ class _RoleSelectionViewState extends State<RoleSelectionView> {
                 ],
               ),
             ),
+                ),
+              ],
+            ),
           ),
         );
       }),
@@ -184,16 +199,16 @@ class _RoleSelectionViewState extends State<RoleSelectionView> {
         duration: const Duration(milliseconds: 250),
         padding: EdgeInsets.symmetric(vertical: h * 0.025, horizontal: w * 0.04),
         decoration: BoxDecoration(
-          color: isSelected ? color.withOpacity(0.22) : color.withOpacity(0.12),
+          color: isSelected ? color.withValues(alpha: 0.22) : color.withValues(alpha: 0.12),
           borderRadius: BorderRadius.circular(w * 0.05),
           border: Border.all(
-            color: isSelected ? color : color.withOpacity(0.3),
+            color: isSelected ? color : color.withValues(alpha: 0.3),
             width: isSelected ? 2.2 : 1.2,
           ),
           boxShadow: isSelected
               ? [
             BoxShadow(
-              color: color.withOpacity(0.25),
+              color: color.withValues(alpha: 0.25),
               blurRadius: 10,
               offset: const Offset(0, 4),
             )
@@ -206,7 +221,7 @@ class _RoleSelectionViewState extends State<RoleSelectionView> {
               padding: EdgeInsets.all(w * 0.035),
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
-                color: color.withOpacity(0.25),
+                color: color.withValues(alpha: 0.25),
               ),
               child: Icon(icon, color: color, size: w * 0.09),
             ),

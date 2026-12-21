@@ -6,7 +6,6 @@ import 'package:google_fonts/google_fonts.dart';
 import '../../../app/widgets/app_cached_image.dart';
 
 import '../controllers/profile_controller.dart';
-import 'edit_profile_screen.dart';
 
 class ProfileScreen extends StatelessWidget {
   ProfileScreen({super.key});
@@ -73,12 +72,7 @@ class ProfileScreen extends StatelessWidget {
                   children: [
                     Center(
                       child: GestureDetector(
-                        onTap: () {
-                          Get.to(() => EditProfileScreen(),
-                            transition: Transition.cupertino,
-                            duration: const Duration(milliseconds: 300),
-                          );
-                        },
+                        onTap: controller.onEditProfileTap,
                         child: Stack(
                           clipBehavior: Clip.none,
                           children: [
@@ -322,15 +316,35 @@ class ProfileScreen extends StatelessWidget {
                 ),
               ),
 
-              SizedBox(height: h * 0.02),
+              SizedBox(height: h * 0.01),
 
-              /// Footer
               Center(
-                child: Text(
-                  "ElderCare v1.0.1",
-                  style: GoogleFonts.nunito(
-                    color: Colors.black45,
-                    fontSize: w * 0.032,
+                child: TextButton(
+                  onPressed: controller.onDeleteAccountTap,
+                  child: Text(
+                    "Delete Account",
+                    style: GoogleFonts.nunito(
+                      color: Colors.redAccent.withValues(alpha: 0.85),
+                      fontWeight: FontWeight.w700,
+                      fontSize: w * 0.036,
+                    ),
+                  ),
+                ),
+              ),
+
+              SizedBox(height: h * 0.01),
+
+              /// Footer (dynamically read from pubspec.yaml via package_info_plus)
+              Center(
+                child: Obx(
+                  () => Text(
+                    controller.appVersion.value.isEmpty
+                        ? "ElderCare"
+                        : "ElderCare v${controller.appVersion.value}",
+                    style: GoogleFonts.nunito(
+                      color: Colors.black45,
+                      fontSize: w * 0.032,
+                    ),
                   ),
                 ),
               ),

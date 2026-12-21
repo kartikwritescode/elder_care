@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
+import '../../auth/controllers/auth_controller.dart';
 import '../controllers/care_link_controller.dart';
 
 class CareLinkScreen extends StatelessWidget {
@@ -12,8 +13,9 @@ class CareLinkScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final h = Get.height;
-    final w = Get.width;
+    final size = MediaQuery.sizeOf(context);
+    final h = size.height;
+    final w = size.width;
 
     return Scaffold(
       backgroundColor: Colors.white,
@@ -32,170 +34,212 @@ class CareLinkScreen extends StatelessWidget {
             opacity: 0.08,
           ),
         ),
-        child: Center(
-          child: SingleChildScrollView(
-            padding: EdgeInsets.symmetric(horizontal: w * 0.08),
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-
-                Text(
-                  "Build Your Care Connection",
-                  textAlign: TextAlign.center,
-                  style: GoogleFonts.nunito(
-                    fontSize: w * 0.08,
-                    fontWeight: FontWeight.w700,
-                    color: Colors.black87,
+        child: SafeArea(
+          child: Stack(
+            children: [
+              Positioned(
+                top: 8,
+                right: 12,
+                child: IconButton(
+                  tooltip: 'Log Out',
+                  icon: const Icon(Icons.logout, color: Colors.black54),
+                  onPressed: () {
+                    if (Get.isRegistered<AuthController>()) {
+                      Get.find<AuthController>().logOut();
+                    }
+                  },
+                ),
+              ),
+              Center(
+                child: SingleChildScrollView(
+                  padding: EdgeInsets.symmetric(horizontal: w * 0.08),
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Text(
+                        "Build Your Care Connection",
+                        textAlign: TextAlign.center,
+                        style: GoogleFonts.nunito(
+                          fontSize: w * 0.08,
+                          fontWeight: FontWeight.w700,
+                          color: Colors.black87,
+                        ),
+                      ),
+                      SizedBox(height: h * 0.01),
+                      Text(
+                        "Enter the 6-digit Care ID shared with you.",
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontSize: w * 0.04,
+                          color: Colors.black54,
+                        ),
+                      ),
+                      SizedBox(height: h * 0.06),
+                      OtpInputRow(
+                        width: w,
+                        onChanged: (value) {
+                          controller.careIdController.text = value;
+                        },
+                      ),
+                      SizedBox(height: h * 0.06),
+                      Obx(
+                        () => ElevatedButton(
+                          onPressed: controller.isLoading.value
+                              ? null
+                              : () => controller.linkToReceiver(),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: const Color(0xFF7AB7A7),
+                            foregroundColor: Colors.white,
+                            minimumSize: Size(double.infinity, h * 0.065),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(w * 0.04),
+                            ),
+                            elevation: 6,
+                          ),
+                          child: controller.isLoading.value
+                              ? SizedBox(
+                                  height: w * 0.06,
+                                  width: w * 0.06,
+                                  child: const CircularProgressIndicator(
+                                    color: Colors.white,
+                                    strokeWidth: 2.5,
+                                  ),
+                                )
+                              : Text(
+                                  "Link Now",
+                                  style: TextStyle(
+                                    fontSize: w * 0.048,
+                                    fontWeight: FontWeight.bold,
+                                  ),
+                                ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
-
-                SizedBox(height: h * 0.01),
-
-                Text(
-                  "Enter the 6-digit Care ID shared with you.",
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                    fontSize: w * 0.04,
-                    color: Colors.black54,
-                  ),
-                ),
-
-                SizedBox(height: h * 0.06),
-
-
-                _otpInputRow(w, h),
-
-                SizedBox(height: h * 0.06),
-
-
-                Obx(() => ElevatedButton(
-                  onPressed: controller.isLoading.value
-                      ? null
-                      : () => controller.linkToReceiver(),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: const Color(0xFF7AB7A7),
-                    foregroundColor: Colors.white,
-                    minimumSize: Size(double.infinity, h * 0.065),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(w * 0.04),
-                    ),
-                    elevation: 6,
-                  ),
-                  child: controller.isLoading.value
-                      ? SizedBox(
-                    height: w * 0.06,
-                    width: w * 0.06,
-                    child: const CircularProgressIndicator(
-                      color: Colors.white,
-                      strokeWidth: 2.5,
-                    ),
-                  )
-                      : Text(
-                    "Link Now",
-                    style: TextStyle(
-                      fontSize: w * 0.048,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                )),
-              ],
-            ),
+              ),
+            ],
           ),
         ),
       ),
     );
   }
+}
 
+/// Properly disposes all 6 [TextEditingController]s and [FocusNode]s on unmount (M-05).
+class OtpInputRow extends StatefulWidget {
+  final double width;
+  final ValueChanged<String> onChanged;
 
-  Widget _otpInputRow(double w, double h) {
-    final List<TextEditingController> boxes =
-    List.generate(6, (_) => TextEditingController());
-    final List<FocusNode> nodes =
-    List.generate(6, (_) => FocusNode());
+  const OtpInputRow({
+    super.key,
+    required this.width,
+    required this.onChanged,
+  });
 
-    void updateValue() {
-      controller.careIdController.text = boxes.map((e) => e.text).join();
-    }
+  @override
+  State<OtpInputRow> createState() => OtpInputRowState();
+}
 
-    return StatefulBuilder(builder: (context, setState) {
+class OtpInputRowState extends State<OtpInputRow> {
+  static const int _length = 6;
 
-      for (int i = 0; i < 6; i++) {
-        boxes[i].addListener(() {
-          final text = boxes[i].text;
+  @visibleForTesting
+  late final List<TextEditingController> boxes;
 
+  @visibleForTesting
+  late final List<FocusNode> nodes;
 
-          if (text.length > 1) {
-            final chars = text.split("");
+  bool _isUpdatingPaste = false;
 
-            for (int j = 0; j < 6; j++) {
-              boxes[j].text = j < chars.length ? chars[j] : "";
-            }
-
-            FocusScope.of(context).unfocus();
-            updateValue();
-          }
-        });
-      }
-
-      return Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: List.generate(6, (index) {
-          return SizedBox(
-            width: w * 0.12,
-            height: w * 0.14,
-            child: TextField(
-              controller: boxes[index],
-              focusNode: nodes[index],
-              textAlign: TextAlign.center,
-              textAlignVertical: TextAlignVertical.center,
-              keyboardType: TextInputType.number,
-              style: TextStyle(
-                height: 1.1,
-                fontSize: w * 0.065,
-                fontWeight: FontWeight.bold,
-                color: Colors.black87,
-              ),
-              decoration: InputDecoration(
-                counterText: "",
-                filled: true,
-                fillColor: Colors.white,
-                contentPadding: EdgeInsets.zero,
-                enabledBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(14),
-                  borderSide: BorderSide(color: Colors.grey.shade300),
-                ),
-                focusedBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(14),
-                  borderSide: BorderSide(color: Colors.teal.shade300, width: 2),
-                ),
-              ),
-
-
-              onChanged: (value) {
-
-                if (value.length > 1) {
-                  boxes[index].text = value.substring(0, 1);
-                }
-
-                if (value.isNotEmpty) {
-                  if (index < 5) {
-                    FocusScope.of(context).requestFocus(nodes[index + 1]);
-                  } else {
-                    FocusScope.of(context).unfocus();
-                  }
-                } else {
-                  if (index > 0) {
-                    FocusScope.of(context).requestFocus(nodes[index - 1]);
-                  }
-                }
-
-                updateValue();
-              },
-            ),
-          );
-        }),
-      );
-    });
+  @override
+  void initState() {
+    super.initState();
+    boxes = List.generate(_length, (_) => TextEditingController());
+    nodes = List.generate(_length, (_) => FocusNode());
   }
 
+  @override
+  void dispose() {
+    for (final c in boxes) {
+      c.dispose();
+    }
+    for (final n in nodes) {
+      n.dispose();
+    }
+    super.dispose();
+  }
+
+  void _emitValue() {
+    widget.onChanged(boxes.map((e) => e.text).join());
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final w = widget.width;
+
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      children: List.generate(_length, (index) {
+        return SizedBox(
+          width: w * 0.12,
+          height: w * 0.14,
+          child: TextField(
+            controller: boxes[index],
+            focusNode: nodes[index],
+            textAlign: TextAlign.center,
+            textAlignVertical: TextAlignVertical.center,
+            keyboardType: TextInputType.number,
+            style: TextStyle(
+              height: 1.1,
+              fontSize: w * 0.065,
+              fontWeight: FontWeight.bold,
+              color: Colors.black87,
+            ),
+            decoration: InputDecoration(
+              counterText: "",
+              filled: true,
+              fillColor: Colors.white,
+              contentPadding: EdgeInsets.zero,
+              enabledBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(14),
+                borderSide: BorderSide(color: Colors.grey.shade300),
+              ),
+              focusedBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(14),
+                borderSide: BorderSide(color: Colors.teal.shade300, width: 2),
+              ),
+            ),
+            onChanged: (value) {
+              if (_isUpdatingPaste) return;
+
+              if (value.length > 1) {
+                _isUpdatingPaste = true;
+                final chars = value.split('');
+                for (int j = 0; j < _length; j++) {
+                  boxes[j].text = j < chars.length ? chars[j] : '';
+                }
+                _isUpdatingPaste = false;
+                FocusScope.of(context).unfocus();
+                _emitValue();
+                return;
+              }
+
+              if (value.isNotEmpty) {
+                if (index < _length - 1) {
+                  FocusScope.of(context).requestFocus(nodes[index + 1]);
+                } else {
+                  FocusScope.of(context).unfocus();
+                }
+              } else if (index > 0) {
+                FocusScope.of(context).requestFocus(nodes[index - 1]);
+              }
+
+              _emitValue();
+            },
+          ),
+        );
+      }),
+    );
+  }
 }

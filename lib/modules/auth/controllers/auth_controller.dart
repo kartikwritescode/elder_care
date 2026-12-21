@@ -14,21 +14,38 @@ import '../../care_receiver/controllers/activity_controller.dart';
 import '../../care_receiver/controllers/reciever_location_controller.dart';
 import '../../caregiver/controllers/location_controller.dart';
 import '../../chat/controllers/chat_controller.dart';
+import '../../chat/views/direct_chat.dart';
+import '../../profile/controllers/edit_profile_controller.dart';
+import '../../profile/controllers/help_support_controller.dart';
+import '../../profile/controllers/linked_users_controller.dart';
+import '../../splash/controllers/splash_controller.dart';
 
 import '../../care_receiver/controllers/carereceiver_dashboard_controller.dart';
+import '../../care_receiver/controllers/schedule_controller.dart';
 import '../../caregiver/controllers/caregiver_dashboard_controller.dart';
 import '../../care_receiver/views/care_id_display_screen.dart';
 import '../../caregiver/views/care_link_screen.dart';
 import '../../caregiver/controllers/care_link_controller.dart';
-import '../../dashboard/controllers/dashboard_controller.dart';
 import '../../dashboard/controllers/nav_controller.dart';
+import '../../events/controllers/events_controller.dart';
 import '../../profile/controllers/profile_controller.dart';
+import '../../tasks/controllers/task_controller.dart';
 import '../views/login_screen.dart';
 import '../views/new_password_screen.dart';
 import '../views/role_selection_screen.dart';
 
 class AuthController extends GetxController {
-  final SupabaseClient supabase = Supabase.instance.client;
+  final SupabaseClient? _supabaseOverride;
+  final bool _autoInitListener;
+
+  AuthController({
+    SupabaseClient? supabase,
+    bool autoInitListener = true,
+  })  : _supabaseOverride = supabase,
+        _autoInitListener = autoInitListener;
+
+  SupabaseClient get supabase => _supabaseOverride ?? Supabase.instance.client;
+
   UserRepository get userRepo => Get.isRegistered<UserRepository>()
       ? Get.find<UserRepository>()
       : UserRepository();
@@ -39,6 +56,9 @@ class AuthController extends GetxController {
   final wrongPassword = false.obs;
   final isPasswordVisible = false.obs;
 
+  /// Preserved across cold-start so SplashController never redirects over NewPasswordScreen.
+  final RxBool isPasswordRecovery = false.obs;
+
   // Text controllers
   final nameController = TextEditingController();
   final emailController = TextEditingController();
@@ -47,11 +67,22 @@ class AuthController extends GetxController {
 
   StreamSubscription<AuthState>? _authSubscription;
   bool _isCleaningUpLogout = false;
+  bool _isLoggingOut = false;
+  bool _isSigningUp = false;
+
+  /// Builds a privacy-safe DiceBear avatar URL seeded with the user's opaque UUID
+  /// instead of exposing raw email addresses (EL-024).
+  static String defaultAvatarUrl(String userId) {
+    final safeSeed = Uri.encodeComponent(userId);
+    return 'https://api.dicebear.com/6.x/pixel-art/png?seed=$safeSeed';
+  }
 
   @override
   void onInit() {
     super.onInit();
-    initAuthListener(); // This handles password reset deep links and centralizes auth handling
+    if (_autoInitListener) {
+      initAuthListener();
+    }
   }
 
   @override
@@ -64,74 +95,108 @@ class AuthController extends GetxController {
     super.onClose();
   }
 
-  
   // AUTH STATE LISTENER
-  
+
   void initAuthListener() {
-    // Ensure we don't attach multiple listeners accidentally
     _authSubscription?.cancel();
 
     _authSubscription = supabase.auth.onAuthStateChange.listen((event) async {
       final authEvent = event.event;
       final session = event.session;
 
-      print("🔥 Auth Event: $authEvent");
+      debugPrint("🔥 Auth Event: $authEvent");
 
-      // When user clicks reset link from email:
+      // Password recovery deep link: persist flag so SplashController yields.
       if (authEvent == AuthChangeEvent.passwordRecovery) {
-        print("🔐 Password recovery deep link detected!");
-        // Use Get.to so user can set new password
-        Get.to(NewPasswordScreen());
+        isPasswordRecovery.value = true;
+        debugPrint("🔐 Password recovery deep link detected!");
+        Get.offAll(() => NewPasswordScreen());
         return;
       }
 
-      // Handle sign in centrally (email/password and OAuth will both trigger this)
+      // Handle sign in centrally (skip during explicit signup or active password recovery).
       if (authEvent == AuthChangeEvent.signedIn && session != null) {
+        if (isPasswordRecovery.value || _isSigningUp) {
+          debugPrint("Skipping signedIn navigation (recovery=${isPasswordRecovery.value}, signingUp=$_isSigningUp)");
+          return;
+        }
         try {
-          // Ensure user exists in users table for first-time OAuth logins
           await insertUserIfNew(session.user);
-          // fetch role and navigate
           await fetchRoleAndNavigate(session.user.id);
         } catch (e) {
-          print("Error handling signedIn event: $e");
+          debugPrint("Error handling signedIn event: $e");
         }
         return;
       }
 
-      // Handle sign out
+      // Handle sign out (skip duplicate cleanup/navigation if logOut() already runs it).
       if (authEvent == AuthChangeEvent.signedOut) {
-        print("User signed out via listener");
+        isPasswordRecovery.value = false;
+        if (_isLoggingOut) {
+          debugPrint("Skipping signedOut listener cleanup (manual logOut in progress)");
+          return;
+        }
+        debugPrint("User signed out via listener");
         await performLogoutCleanup();
         Get.offAll(() => LoginScreen());
       }
     });
   }
 
-  
   // 👤 SIGN UP
-  
+
   Future<void> signUp() async {
+    if (_isSigningUp) return;
+    _isSigningUp = true;
     isLoading.value = true;
     try {
+      final email = emailController.text.trim();
+      final password = passwordController.text.trim();
+      final fullName = nameController.text.trim();
+
       final response = await supabase.auth.signUp(
-        email: emailController.text.trim(),
-        password: passwordController.text.trim(),
+        email: email,
+        password: password,
+        data: {
+          'full_name': fullName,
+        },
       );
 
       if (response.user == null) {
         throw 'Sign up failed. Please try again.';
       }
 
-      await supabase.from('users').insert({
+      // When email confirmation is enabled, session is null until the user verifies.
+      // Do not attempt authenticated DB writes before a session exists; insertUserIfNew
+      // will create the profile row automatically on first confirmed sign-in.
+      if (response.session == null) {
+        nameController.clear();
+        emailController.clear();
+        passwordController.clear();
+        confirmPasswordController.clear();
+
+        Get.snackbar(
+          'Verify Your Email',
+          'A confirmation link has been sent to $email. Please verify your email and log in.',
+          snackPosition: SnackPosition.BOTTOM,
+          backgroundColor: const Color(0xFF7AB7A7),
+          colorText: Colors.white,
+          duration: const Duration(seconds: 5),
+        );
+        Get.offAll(() => LoginScreen());
+        return;
+      }
+
+      await supabase.from('users').upsert({
         'id': response.user!.id,
-        'email': emailController.text.trim(),
-        'full_name': nameController.text.trim(),
-        'profile_image':
-        'https://api.dicebear.com/6.x/pixel-art/png?seed=${emailController.text.trim()}',
+        'email': email,
+        'full_name': fullName,
+        'profile_image': defaultAvatarUrl(response.user!.id),
       });
 
-      // Generate Care ID for new user
-      final careLinkController = Get.find<CareLinkController>();
+      final careLinkController = Get.isRegistered<CareLinkController>()
+          ? Get.find<CareLinkController>()
+          : Get.put(CareLinkController(), permanent: true);
       await careLinkController.generateAndAssignCareId(response.user!.id);
 
       nameController.clear();
@@ -141,18 +206,21 @@ class AuthController extends GetxController {
 
       Get.offAll(() => RoleSelectionView());
     } catch (e) {
-      Get.snackbar('Error', e.toString(),
-          snackPosition: SnackPosition.BOTTOM,
-          backgroundColor: Colors.red,
-          colorText: Colors.white);
+      Get.snackbar(
+        'Error',
+        e.toString().replaceAll('Exception: ', ''),
+        snackPosition: SnackPosition.BOTTOM,
+        backgroundColor: Colors.red,
+        colorText: Colors.white,
+      );
     } finally {
+      _isSigningUp = false;
       isLoading.value = false;
     }
   }
 
-  
   // 🔐 LOGIN (EMAIL + PASSWORD)
-  
+
   Future<void> logIn() async {
     isLoading.value = true;
     wrongPassword.value = false;
@@ -169,10 +237,9 @@ class AuthController extends GetxController {
       }
 
       wrongPassword.value = false;
+      isPasswordRecovery.value = false;
       emailController.clear();
       passwordController.clear();
-
-      // Navigation and user insertion handled by the central auth listener (onAuthStateChange)
     } catch (e) {
       final message = e.toString();
 
@@ -181,18 +248,20 @@ class AuthController extends GetxController {
         wrongPassword.value = true;
       }
 
-      Get.snackbar('Error', message.replaceAll('Exception: ', ''),
-          snackPosition: SnackPosition.BOTTOM,
-          backgroundColor: Colors.red,
-          colorText: Colors.white);
+      Get.snackbar(
+        'Error',
+        message.replaceAll('Exception: ', ''),
+        snackPosition: SnackPosition.BOTTOM,
+        backgroundColor: Colors.red,
+        colorText: Colors.white,
+      );
     } finally {
       isLoading.value = false;
     }
   }
 
-  
   // 🤳 GOOGLE LOGIN
-  
+
   Future<void> signInWithGoogle() async {
     try {
       await supabase.auth.signInWithOAuth(
@@ -200,20 +269,20 @@ class AuthController extends GetxController {
         redirectTo: 'io.supabase.flutter://login-callback/',
         authScreenLaunchMode: LaunchMode.externalApplication,
       );
-
-
     } catch (e) {
-      print("Google Login Error: $e");
-      Get.snackbar("Login Error", e.toString(),
-          backgroundColor: Colors.red,
-          colorText: Colors.white,
-          snackPosition: SnackPosition.BOTTOM);
+      debugPrint("Google Login Error: $e");
+      Get.snackbar(
+        "Login Error",
+        "Unable to sign in with Google. Please try again.",
+        backgroundColor: Colors.red,
+        colorText: Colors.white,
+        snackPosition: SnackPosition.BOTTOM,
+      );
     }
   }
 
-  
   // 📘 FACEBOOK LOGIN
-  
+
   Future<void> signInWithFacebook() async {
     try {
       await supabase.auth.signInWithOAuth(
@@ -221,46 +290,50 @@ class AuthController extends GetxController {
         redirectTo: 'io.supabase.flutter://login-callback/',
         authScreenLaunchMode: LaunchMode.externalApplication,
       );
-
-      // Central listener will pick up the signedIn event and handle DB + navigation.
-    } catch (e) {
-      Get.snackbar("Login Error", e.toString(),
-          backgroundColor: Colors.red,
-          colorText: Colors.white,
-          snackPosition: SnackPosition.BOTTOM);
+    } catch (_) {
+      Get.snackbar(
+        "Login Error",
+        "Unable to sign in with Facebook. Please try again.",
+        backgroundColor: Colors.red,
+        colorText: Colors.white,
+        snackPosition: SnackPosition.BOTTOM,
+      );
     }
   }
 
-  
-  // 🔧 Insert user in DB if it's first login via OAuth
-  
-  Future<void> insertUserIfNew(User user) async {
+  // 🔧 Insert user in DB if it's first login via OAuth / confirmed signup
+
+  Future<void> insertUserIfNew(User authUser) async {
     final existing = await supabase
         .from('users')
-        .select()
-        .eq('id', user.id)
+        .select('id')
+        .eq('id', authUser.id)
         .maybeSingle();
 
     if (existing == null) {
       await supabase.from('users').insert({
-        'id': user.id,
-        'email': user.email,
-        'full_name': user.userMetadata?['full_name'] ?? "Anonymous",
-        'profile_image': user.userMetadata?['avatar_url'] ??
-            'https://api.dicebear.com/6.x/pixel-art/png?seed=${user.email}',
+        'id': authUser.id,
+        'email': authUser.email,
+        'full_name': authUser.userMetadata?['full_name'] ?? "Anonymous",
+        'profile_image':
+            authUser.userMetadata?['avatar_url'] ?? defaultAvatarUrl(authUser.id),
       });
 
-      final careLinkController = Get.find<CareLinkController>();
-      await careLinkController.generateAndAssignCareId(user.id);
+      final careLinkController = Get.isRegistered<CareLinkController>()
+          ? Get.find<CareLinkController>()
+          : Get.put(CareLinkController(), permanent: true);
+      await careLinkController.generateAndAssignCareId(authUser.id);
     }
   }
 
-  
-  // 🚪 LOGOUT (FIXED & PROPER)
-  
+  // 🚪 LOGOUT (single idempotent cleanup)
+
   /// Centralized, idempotent cleanup invoked by both manual logout and
   /// [AuthChangeEvent.signedOut] to prevent leaked timers, channels, or stale data.
-  Future<void> performLogoutCleanup({String? userId}) async {
+  Future<void> performLogoutCleanup({
+    String? userId,
+    bool skipPlatformCalls = false,
+  }) async {
     if (_isCleaningUpLogout) return;
     _isCleaningUpLogout = true;
 
@@ -270,43 +343,72 @@ class AuthController extends GetxController {
           ? Get.find<CaregiverDashboardController>().receiverId.value
           : '';
 
-      // 1. Stop native Android geofencing & clear stored credentials.
-      await NativeGeofenceService.clearOnLogout();
+      if (!skipPlatformCalls) {
+        // 1. Stop native Android geofencing & clear stored credentials.
+        await NativeGeofenceService.clearOnLogout();
 
-      // 2. Close shared Realtime tracking channels & cancel FCM refresh listener.
-      LocationRealtimeManager.instance.clearAll();
-      await NotificationService.cancelTokenRefreshListener();
+        // 2. Close shared Realtime tracking channels & cancel FCM refresh listener.
+        LocationRealtimeManager.instance.clearAll();
+        await NotificationService.cancelTokenRefreshListener();
+      } else {
+        LocationRealtimeManager.instance.clearAll();
+      }
 
       // 3. Reset navigation back to home tab.
       if (Get.isRegistered<NavController>()) {
         Get.find<NavController>().reset();
       }
 
-      // 4. Cleanly close & delete user-scoped controllers (including tagged LocationController).
+      // 4. Cleanly close & delete user-scoped controllers (including tagged instances).
       if (linkedReceiverId.isNotEmpty &&
           Get.isRegistered<LocationController>(tag: linkedReceiverId)) {
         Get.delete<LocationController>(tag: linkedReceiverId, force: true);
       }
 
-      if (Get.isRegistered<ChatController>()) {
-        Get.find<ChatController>().unsubscribeRealtime();
-        Get.delete<ChatController>(force: true);
+      final chatIds = List<String>.from(ChatController.activeChatIds);
+      for (final cid in chatIds) {
+        if (Get.isRegistered<ChatController>(tag: cid)) {
+          Get.find<ChatController>(tag: cid).unsubscribeRealtime();
+          Get.delete<ChatController>(tag: cid, force: true);
+        }
       }
+      ChatController.activeChatIds.clear();
+      ChatController.currentlyVisibleChatId = null;
 
+      if (Get.isRegistered<DirectChatResolverController>()) {
+        Get.delete<DirectChatResolverController>(force: true);
+      }
       if (Get.isRegistered<ReceiverLocationController>()) {
         Get.delete<ReceiverLocationController>(force: true);
       }
-
       if (Get.isRegistered<ActivityController>()) {
         Get.find<ActivityController>().resetState();
         Get.delete<ActivityController>(force: true);
       }
 
-      if (Get.isRegistered<DashboardController>()) {
-        Get.delete<DashboardController>(force: true);
+      // Reset permanent task/event controllers and lazy schedule controller.
+      if (Get.isRegistered<TaskController>()) {
+        Get.find<TaskController>().resetState();
       }
-      if (Get.isRegistered<CareLinkController>()) {
-        Get.delete<CareLinkController>(force: true);
+      if (Get.isRegistered<EventsController>()) {
+        Get.find<EventsController>().resetState();
+      }
+      if (Get.isRegistered<ScheduleController>()) {
+        Get.find<ScheduleController>().resetState();
+        Get.delete<ScheduleController>(force: true);
+      }
+
+      if (Get.isRegistered<EditProfileController>()) {
+        Get.delete<EditProfileController>(force: true);
+      }
+      if (Get.isRegistered<LinkedUsersController>()) {
+        Get.delete<LinkedUsersController>(force: true);
+      }
+      if (Get.isRegistered<HelpSupportController>()) {
+        Get.delete<HelpSupportController>(force: true);
+      }
+      if (Get.isRegistered<SplashController>()) {
+        Get.delete<SplashController>(force: true);
       }
       if (Get.isRegistered<CaregiverDashboardController>()) {
         Get.delete<CaregiverDashboardController>(force: true);
@@ -318,13 +420,19 @@ class AuthController extends GetxController {
         Get.delete<ProfileController>(force: true);
       }
 
-      // 5. Clear user cache and disk image cache to prevent cross-account leakage.
+      // 5. Clear both current user AND linked receiver caches.
       if (currentUid != null && currentUid.isNotEmpty) {
         await CacheService.instance.clearUserCache(currentUid);
       }
-      await AppImageCacheManager.emptyCache();
+      if (linkedReceiverId.isNotEmpty) {
+        await CacheService.instance.clearUserCache(linkedReceiverId);
+      }
+      if (!skipPlatformCalls) {
+        await AppImageCacheManager.emptyCache();
+      }
 
-      // 6. Clear current user state.
+      // 6. Clear current user state & recovery flag.
+      isPasswordRecovery.value = false;
       user.value = null;
     } finally {
       _isCleaningUpLogout = false;
@@ -332,38 +440,88 @@ class AuthController extends GetxController {
   }
 
   Future<void> logOut() async {
+    if (_isLoggingOut) return;
+    _isLoggingOut = true;
     try {
       isLoading.value = true;
       final currentUid = user.value?.id;
 
-      // Clean up native geofencing, channels, timers, and user controllers.
       await performLogoutCleanup(userId: currentUid);
-
-      // Supabase Logout
       await supabase.auth.signOut();
-
-      // Navigate to Login
       Get.offAll(() => LoginScreen());
     } catch (e) {
       Get.snackbar(
         'Logout Failed',
-        e.toString(),
+        'Could not sign out cleanly. Please try again.',
         backgroundColor: Colors.red,
         colorText: Colors.white,
         snackPosition: SnackPosition.BOTTOM,
       );
     } finally {
       isLoading.value = false;
+      _isLoggingOut = false;
+    }
+  }
+
+  /// Permanently deletes the signed-in user's account via the `delete-account`
+  /// Supabase Edge Function (EL-024 App Store / Play Store compliance).
+  Future<bool> deleteAccount() async {
+    if (_isLoggingOut) return false;
+    _isLoggingOut = true;
+    isLoading.value = true;
+    try {
+      final currentUid = supabase.auth.currentUser?.id ?? user.value?.id;
+      final response = await supabase.functions.invoke('delete-account');
+
+      if (response.status < 200 || response.status >= 300) {
+        Get.snackbar(
+          'Delete Failed',
+          'Could not delete your account. Please try again.',
+          backgroundColor: Colors.red,
+          colorText: Colors.white,
+          snackPosition: SnackPosition.BOTTOM,
+        );
+        return false;
+      }
+
+      await performLogoutCleanup(userId: currentUid);
+      try {
+        await supabase.auth.signOut();
+      } catch (_) {}
+
+      Get.offAll(() => LoginScreen());
+      Get.snackbar(
+        'Account Deleted',
+        'Your account and associated data have been removed.',
+        snackPosition: SnackPosition.BOTTOM,
+      );
+      return true;
+    } catch (e) {
+      debugPrint("deleteAccount error: $e");
+      Get.snackbar(
+        'Delete Failed',
+        'Could not delete your account. Please check your connection.',
+        backgroundColor: Colors.red,
+        colorText: Colors.white,
+        snackPosition: SnackPosition.BOTTOM,
+      );
+      return false;
+    } finally {
+      isLoading.value = false;
+      _isLoggingOut = false;
     }
   }
 
   // 🔄 RESET PASSWORD (EMAIL)
   Future<void> resetPassword(String email) async {
     if (email.isEmpty) {
-      Get.snackbar("Error", "Please enter your email.",
-          snackPosition: SnackPosition.BOTTOM,
-          backgroundColor: Colors.red,
-          colorText: Colors.white);
+      Get.snackbar(
+        "Error",
+        "Please enter your email.",
+        snackPosition: SnackPosition.BOTTOM,
+        backgroundColor: Colors.red,
+        colorText: Colors.white,
+      );
       return;
     }
 
@@ -375,27 +533,36 @@ class AuthController extends GetxController {
         redirectTo: "io.supabase.flutter://reset-callback/",
       );
 
-      Get.snackbar("Success", "A reset link has been sent to your email.",
-          snackPosition: SnackPosition.BOTTOM,
-          backgroundColor: Colors.green,
-          colorText: Colors.white);
-    } catch (e) {
-      Get.snackbar("Error", e.toString(),
-          snackPosition: SnackPosition.BOTTOM,
-          backgroundColor: Colors.red,
-          colorText: Colors.white);
+      Get.snackbar(
+        "Success",
+        "A reset link has been sent to your email.",
+        snackPosition: SnackPosition.BOTTOM,
+        backgroundColor: Colors.green,
+        colorText: Colors.white,
+      );
+    } catch (_) {
+      Get.snackbar(
+        "Error",
+        "Could not send reset email. Please check the address and try again.",
+        snackPosition: SnackPosition.BOTTOM,
+        backgroundColor: Colors.red,
+        colorText: Colors.white,
+      );
     } finally {
       isLoading.value = false;
     }
   }
 
-  ///setting new password
+  /// Setting new password
   Future<void> setNewPassword(String newPassword) async {
     if (newPassword.isEmpty || newPassword.length < 6) {
-      Get.snackbar('Error', 'Password must be at least 6 characters.',
-          snackPosition: SnackPosition.BOTTOM,
-          backgroundColor: Colors.red,
-          colorText: Colors.white);
+      Get.snackbar(
+        'Error',
+        'Password must be at least 6 characters.',
+        snackPosition: SnackPosition.BOTTOM,
+        backgroundColor: Colors.red,
+        colorText: Colors.white,
+      );
       return;
     }
 
@@ -410,21 +577,32 @@ class AuthController extends GetxController {
         throw "Session expired. Please try again.";
       }
 
-      Get.snackbar("Success", "Password updated successfully.",
-          snackPosition: SnackPosition.BOTTOM,
-          backgroundColor: Colors.green,
-          colorText: Colors.white);
+      isPasswordRecovery.value = false;
 
-      if (Get.isRegistered<NavController>()) {
-        Get.find<NavController>().reset();
+      Get.snackbar(
+        "Success",
+        "Password updated successfully.",
+        snackPosition: SnackPosition.BOTTOM,
+        backgroundColor: Colors.green,
+        colorText: Colors.white,
+      );
+
+      _isLoggingOut = true;
+      try {
+        await performLogoutCleanup(userId: response.user!.id);
+        await supabase.auth.signOut();
+      } finally {
+        _isLoggingOut = false;
       }
-      await supabase.auth.signOut();
       Get.offAll(() => LoginScreen());
     } catch (e) {
-      Get.snackbar("Error", e.toString(),
-          snackPosition: SnackPosition.BOTTOM,
-          backgroundColor: Colors.red,
-          colorText: Colors.white);
+      Get.snackbar(
+        "Error",
+        e.toString().replaceAll('Exception: ', ''),
+        snackPosition: SnackPosition.BOTTOM,
+        backgroundColor: Colors.red,
+        colorText: Colors.white,
+      );
     } finally {
       isLoading.value = false;
     }
@@ -441,11 +619,10 @@ class AuthController extends GetxController {
         throw "User not found. Please log in again.";
       }
 
-      // Update role in database
       await supabase.from('users').update({'role': role}).eq('id', userId);
+      await userRepo.clearUser(userId);
 
-      // After updating, fetch full user data + navigate
-      await fetchRoleAndNavigate(userId);
+      await fetchRoleAndNavigate(userId, forceRemote: true);
     } catch (e) {
       Get.snackbar(
         'Error',
@@ -459,13 +636,16 @@ class AuthController extends GetxController {
     }
   }
 
-  
   // 🎯 FETCH USER ROLE + REDIRECT
-  
-  Future<void> fetchRoleAndNavigate(String userId) async {
+
+  Future<void> fetchRoleAndNavigate(
+    String userId, {
+    bool forceRemote = false,
+  }) async {
+    if (isPasswordRecovery.value) return;
+
     try {
-      // 1. Fetch user model via UserRepository (cached or fresh)
-      final loadedUser = await userRepo.getUser(userId);
+      final loadedUser = await userRepo.getUser(userId, forceRemote: forceRemote);
 
       if (loadedUser == null) {
         throw "Could not retrieve user data.";
@@ -473,14 +653,6 @@ class AuthController extends GetxController {
 
       user.value = loadedUser;
 
-      // Delete any user-specific controllers to avoid stale state
-      // (they will be recreated by bindings or when needed)
-      if (Get.isRegistered<DashboardController>()) {
-        Get.delete<DashboardController>(force: true);
-      }
-      if (Get.isRegistered<CareLinkController>()) {
-        Get.delete<CareLinkController>(force: true);
-      }
       if (Get.isRegistered<CaregiverDashboardController>()) {
         Get.delete<CaregiverDashboardController>(force: true);
       }
@@ -491,7 +663,6 @@ class AuthController extends GetxController {
         Get.delete<ProfileController>(force: true);
       }
 
-      // Reset navigation tab so user lands on HomeScreen of desired role
       if (Get.isRegistered<NavController>()) {
         Get.find<NavController>().selectedIndex.value = 0;
       }
@@ -515,7 +686,6 @@ class AuthController extends GetxController {
           isLinked = links.isNotEmpty;
           await CacheService.instance.set(linkKey, isLinked);
         } catch (_) {
-          // Fallback to cached link state if offline
           final cachedState = CacheService.instance.get<bool>(linkKey);
           isLinked = cachedState?.data ?? false;
         }
@@ -523,7 +693,6 @@ class AuthController extends GetxController {
         if (!isLinked) {
           Get.offAll(() => CareLinkScreen());
         } else {
-          // ensure NavController / bindings are ready (InitialBinding should lazyPut them)
           Get.offAll(() => const MainScaffold());
         }
       } else if (role == "receiver") {
@@ -531,7 +700,7 @@ class AuthController extends GetxController {
         if (careId == null || careId.isEmpty) {
           final careLinkController = Get.isRegistered<CareLinkController>()
               ? Get.find<CareLinkController>()
-              : Get.put(CareLinkController());
+              : Get.put(CareLinkController(), permanent: true);
           careId = await careLinkController.generateAndAssignCareId(userId);
           user.value?.careId = careId;
         }
@@ -557,8 +726,12 @@ class AuthController extends GetxController {
       }
     } catch (e) {
       debugPrint("fetchRoleAndNavigate error: $e");
-      Get.snackbar('Error', 'Could not load user data.',
-          backgroundColor: Colors.red, colorText: Colors.white);
+      Get.snackbar(
+        'Error',
+        'Could not load user data.',
+        backgroundColor: Colors.red,
+        colorText: Colors.white,
+      );
       Get.offAll(() => LoginScreen());
     }
   }
@@ -568,12 +741,10 @@ class AuthController extends GetxController {
     if (userId == null) return false;
 
     try {
-      final success = await userRepo.updateUser(userId, data);
-      return success;
+      return await userRepo.updateUser(userId, data);
     } catch (e) {
       debugPrint("updateUserData error: $e");
       return false;
     }
   }
-
 }

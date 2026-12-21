@@ -20,6 +20,10 @@ class SplashController extends GetxController {
 
     try {
       debugPrint("[SPLASH] Checking saved session...");
+      if (authController.isPasswordRecovery.value) {
+        debugPrint("[SPLASH] Password recovery active → skipping auto-redirect");
+        return;
+      }
       final session = supabase.auth.currentSession;
 
       if (session == null) {
@@ -30,11 +34,28 @@ class SplashController extends GetxController {
       debugPrint("[SPLASH] Session found for user ${session.user.id}. Validating session…");
 
       bool isOfflineOrNetworkError = false;
+      bool isAuthInvalid = false;
       try {
         await supabase.auth.refreshSession();
+      } on AuthException catch (authErr) {
+        debugPrint("[SPLASH] Session revoked/invalid: ${authErr.message}");
+        isAuthInvalid = true;
       } catch (refreshErr) {
         debugPrint("[SPLASH] Session refresh warning (likely offline): $refreshErr");
         isOfflineOrNetworkError = true;
+      }
+
+      if (authController.isPasswordRecovery.value) {
+        debugPrint("[SPLASH] Password recovery active after refresh → staying on NewPasswordScreen");
+        return;
+      }
+
+      if (isAuthInvalid) {
+        await authController.performLogoutCleanup(userId: session.user.id);
+        try {
+          await supabase.auth.signOut();
+        } catch (_) {}
+        return Get.offAll(() => LoginScreen());
       }
 
       // Check if user has cached profile
@@ -47,6 +68,7 @@ class SplashController extends GetxController {
         await authController.fetchRoleAndNavigate(session.user.id);
       } else {
         // Corrupted session with no cached profile
+        await authController.performLogoutCleanup(userId: session.user.id);
         try {
           await supabase.auth.signOut();
         } catch (_) {}

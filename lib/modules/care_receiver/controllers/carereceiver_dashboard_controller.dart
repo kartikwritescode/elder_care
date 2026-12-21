@@ -5,14 +5,18 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:health/health.dart';
 import 'package:geolocator/geolocator.dart';
+import 'package:intl/intl.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../../app/utils/constants.dart';
+import '../../../core/models/task_model.dart';
+import '../../../core/repositories/task_repository.dart';
 import '../../../core/repositories/user_repository.dart';
 import '../../../core/services/adaptive_location_policy.dart';
 import '../../../core/services/cache_service.dart';
 import '../../../core/services/fcm_service.dart';
+import '../../../core/services/native_alarm_service.dart';
 import '../../../core/services/native_geofence_service.dart';
 import '../../../core/services/notification_service.dart';
 import '../../events/controllers/events_controller.dart';
@@ -111,7 +115,9 @@ class ReceiverDashboardController extends GetxController {
   bool _isStartingSteps = false;
   bool _healthDialogShown = false;
   bool _isSendingSOS = false;
+  final RxBool isSendingSOS = false.obs;
   bool _isRefreshing = false;
+  bool _isReconcilingTakenAlarms = false;
 
   static const Duration _networkTimeout = Duration(seconds: 10);
   static const Duration _locationTimeout = Duration(seconds: 10);
@@ -144,6 +150,7 @@ class ReceiverDashboardController extends GetxController {
 
     syncFcmToken();
     _notifyCaregiverAppOpened();
+    unawaited(reconcilePendingTakenAlarms());
   }
 
   void _setupNativeGeofenceListeners() {
@@ -180,6 +187,7 @@ class ReceiverDashboardController extends GetxController {
     _isAppInForeground = true;
     await _syncNativeAuthContext();
     await _flushPendingGeofenceEvents();
+    await reconcilePendingTakenAlarms();
     await _syncNativeGeofenceFromCacheOrServer();
     if (_locationStarted) {
       _scheduleNextLocationTick();
@@ -259,6 +267,149 @@ class ReceiverDashboardController extends GetxController {
       tokenExpiresAtMs: expiresAtMs,
       caregiverId: resolvedCaregiverId,
     );
+  }
+
+  Future<void> reconcilePendingTakenAlarms() async {
+    if (_isReconcilingTakenAlarms || isClosed) return;
+    _isReconcilingTakenAlarms = true;
+
+    try {
+      final user = supabase.auth.currentUser;
+      if (user == null) return;
+
+      final pendingIds = await NativeAlarmService.getPendingTakenAlarmIds();
+      if (pendingIds.isEmpty) return;
+
+      debugPrint(
+        "🔄 Reconciling ${pendingIds.length} pending TAKEN alarm acknowledgement(s)",
+      );
+
+      final taskRepo = Get.isRegistered<TaskRepository>()
+          ? Get.find<TaskRepository>()
+          : TaskRepository(supabase: supabase);
+
+      final nowIso = DateTime.now().toUtc().toIso8601String();
+      final todayKey = DateFormat('yyyy-MM-dd').format(DateTime.now());
+      final confirmedIds = <String>[];
+      bool anyTaskUpdated = false;
+
+      // Load tasks once (force remote so completed_dates stays authoritative).
+      List<TaskModel> tasks = const [];
+      bool tasksLoadedRemotely = false;
+      try {
+        tasks = await taskRepo
+            .getTasks(user.id, forceRemote: true)
+            .timeout(_networkTimeout);
+        tasksLoadedRemotely = true;
+      } catch (e) {
+        debugPrint("⚠️ Failed loading tasks during alarm ack reconciliation: $e");
+      }
+
+      for (final rawAlarmId in pendingIds) {
+        final alarmId = rawAlarmId.trim();
+        if (alarmId.isEmpty) {
+          confirmedIds.add(rawAlarmId);
+          continue;
+        }
+
+        final normalizedId = alarmId.startsWith('snooze_')
+            ? alarmId.substring('snooze_'.length)
+            : alarmId;
+
+        bool alarmAckError = false;
+        bool alarmAckSucceeded = false;
+
+        try {
+          await supabase
+              .from('alarm_instances')
+              .update({
+                'status': 'acknowledged',
+                'acknowledged_at': nowIso,
+              })
+              .eq('id', normalizedId)
+              .timeout(_networkTimeout);
+          alarmAckSucceeded = true;
+        } on PostgrestException catch (e) {
+          // 22P02 occurs when alarm_instances.id is UUID while the native alarm ID
+          // is a numeric task ID or `event_<id>`. Do not treat schema mismatch as a
+          // transient failure that blocks task completion clearing.
+          if (e.code != '22P02') {
+            alarmAckError = true;
+            debugPrint(
+              "⚠️ alarm_instances ack failed for $alarmId (${e.code}): ${e.message}",
+            );
+          }
+        } catch (e) {
+          alarmAckError = true;
+          debugPrint("⚠️ alarm_instances ack failed for $alarmId: $e");
+        }
+
+        final taskId = int.tryParse(normalizedId);
+        if (taskId != null) {
+          if (!tasksLoadedRemotely) {
+            // Cannot confirm task completion without reaching Supabase; retry later.
+            continue;
+          }
+
+          TaskModel? matchingTask;
+          for (final t in tasks) {
+            if (t.id == taskId) {
+              matchingTask = t;
+              break;
+            }
+          }
+
+          if (matchingTask != null) {
+            final updatedDates = List<String>.from(matchingTask.completedDates);
+            final alreadyMarkedToday = updatedDates.contains(todayKey);
+            if (!alreadyMarkedToday) {
+              updatedDates.add(todayKey);
+            }
+            final updatedTask = matchingTask.copyWith(
+              isCompleted: matchingTask.repeatType == 'none'
+                  ? true
+                  : matchingTask.isCompleted,
+              completedDates: updatedDates,
+            );
+
+            final saved = await taskRepo
+                .updateTask(taskId, updatedTask)
+                .timeout(_networkTimeout);
+
+            if (saved != null && !alarmAckError) {
+              confirmedIds.add(rawAlarmId);
+              anyTaskUpdated = true;
+              debugPrint("✅ Reconciled TAKEN alarm for task #$taskId ($todayKey)");
+            } else {
+              debugPrint(
+                "⚠️ Leaving pending alarm $alarmId queued (saved=${saved != null}, ackErr=$alarmAckError)",
+              );
+            }
+          } else if (!alarmAckError) {
+            // Task no longer exists on server and alarm_instances had no transient error.
+            confirmedIds.add(rawAlarmId);
+          }
+        } else {
+          // Non-numeric ID (e.g., UUID alarm_instance or event_<id>).
+          if (alarmAckSucceeded || (!alarmAckError && normalizedId.startsWith('event_'))) {
+            confirmedIds.add(rawAlarmId);
+          }
+        }
+      }
+
+      if (confirmedIds.isNotEmpty) {
+        await NativeAlarmService.clearPendingTakenAlarmIds(confirmedIds);
+        debugPrint("🧹 Cleared ${confirmedIds.length} reconciled alarm ID(s)");
+      }
+
+      if (anyTaskUpdated && Get.isRegistered<TaskController>() && !isClosed) {
+        unawaited(taskController.loadTasksForReceiver(user.id));
+      }
+    } catch (e) {
+      debugPrint("⚠️ reconcilePendingTakenAlarms error: $e");
+    } finally {
+      _isReconcilingTakenAlarms = false;
+    }
   }
 
   Future<void> _flushPendingGeofenceEvents() async {
@@ -1082,6 +1233,7 @@ class ReceiverDashboardController extends GetxController {
       return;
     }
     _isSendingSOS = true;
+    isSendingSOS.value = true;
 
     debugPrint("🚨 SEND SOS tapped by ${user.id}");
 
@@ -1102,13 +1254,15 @@ class ReceiverDashboardController extends GetxController {
         } catch (_) {}
       }
 
-      final double lat = position?.latitude ?? 0.0;
-      final double lng = position?.longitude ?? 0.0;
-      final String msg = position != null
+      final hasLocation = position != null &&
+          AdaptiveLocationPolicy.isValidLatLng(position.latitude, position.longitude);
+      final double lat = hasLocation ? position.latitude : 0.0;
+      final double lng = hasLocation ? position.longitude : 0.0;
+      final String msg = hasLocation
           ? 'Emergency SOS triggered'
           : 'Emergency SOS triggered (Location unavailable)';
 
-      debugPrint("📍 SOS location: $lat, $lng");
+      debugPrint("📍 SOS location: $lat, $lng (valid=$hasLocation)");
 
       await supabase.from('sos_alerts').insert({
         'user_id': user.id,
@@ -1118,15 +1272,21 @@ class ReceiverDashboardController extends GetxController {
         'handled': false,
       });
 
-      // 🔥 Send Remote SOS Alarm to Caregiver
-      final caregiverId = await _getCaregiverId();
-      if (caregiverId != null) {
-        await FcmService.sendNotification(
-          receiverId: caregiverId,
-          title: "EMERGENCY SOS",
-          body: "Receiver has triggered an SOS alert!",
-          type: "sos",
-        );
+      // Notify caregiver separately so FCM failure doesn't falsely report DB insert failure.
+      try {
+        final caregiverId = await _getCaregiverId();
+        if (caregiverId != null && caregiverId.isNotEmpty) {
+          await FcmService.sendNotification(
+            receiverId: caregiverId,
+            title: "EMERGENCY SOS",
+            body: hasLocation
+                ? "Receiver has triggered an SOS alert!"
+                : "Receiver triggered an SOS alert (location unavailable).",
+            type: "sos",
+          );
+        }
+      } catch (fcmErr) {
+        debugPrint("⚠️ SOS saved to DB, but push notification failed: $fcmErr");
       }
 
       if (Get.isRegistered<ActivityController>()) {
@@ -1135,7 +1295,9 @@ class ReceiverDashboardController extends GetxController {
 
       Get.snackbar(
         "SOS Sent",
-        "Caregiver has been notified",
+        hasLocation
+            ? "Caregiver has been notified with your location"
+            : "Caregiver alerted (GPS unavailable)",
         backgroundColor: Colors.red.shade600,
         colorText: Colors.white,
         snackPosition: SnackPosition.BOTTOM,
@@ -1144,24 +1306,31 @@ class ReceiverDashboardController extends GetxController {
     } catch (e) {
       debugPrint("❌ SOS INSERT FAILED: $e");
       Get.snackbar(
-        "Error",
-        "Failed to send SOS. Please call emergency services directly.",
+        "SOS Failed",
+        "Could not send alert. Please call emergency services directly.",
+        backgroundColor: Colors.red.shade700,
+        colorText: Colors.white,
         snackPosition: SnackPosition.BOTTOM,
+        duration: const Duration(seconds: 5),
       );
     } finally {
       _isSendingSOS = false;
+      if (!isClosed) {
+        isSendingSOS.value = false;
+      }
     }
   }
 
 // MOOD DIALOG CONTROL (2-HOUR LOGIC)
 
   final shouldShowMoodDialog = false.obs;
+  final isSubmittingMood = false.obs;
   DateTime? _lastMoodSubmissionTime;
   Future<void> checkTodayMood() async {
     final user = supabase.auth.currentUser;
     if (user == null) return;
 
-    final today = DateTime.now().toIso8601String().substring(0, 10);
+    final today = DateFormat('yyyy-MM-dd').format(DateTime.now());
 
     final res = await supabase
         .from('mood_tracking')
@@ -1194,39 +1363,58 @@ class ReceiverDashboardController extends GetxController {
 
 
   Future<void> submitMood(String mood) async {
+    if (isSubmittingMood.value) return;
     final user = supabase.auth.currentUser;
     if (user == null) return;
 
-    final today = DateTime.now().toIso8601String().substring(0, 10);
+    isSubmittingMood.value = true;
+    try {
+      final today = DateFormat('yyyy-MM-dd').format(DateTime.now());
 
-    selectedMood.value = mood;
-    moodSubmittedToday.value = true;
-    shouldShowMoodDialog.value = false;
-    _lastMoodSubmissionTime = DateTime.now();
+      selectedMood.value = mood;
+      moodSubmittedToday.value = true;
+      shouldShowMoodDialog.value = false;
+      _lastMoodSubmissionTime = DateTime.now();
 
-    await supabase.from('mood_tracking').upsert(
-      {
-        'user_id': user.id,
-        'mood': mood,
-        'mood_date': today,
-        'updated_at': DateTime.now().toUtc().toIso8601String(),
-      },
-      onConflict: 'user_id,mood_date',
-    );
-
-    // Notify Caregiver
-    final caregiverId = await _getCaregiverId();
-    if (caregiverId != null) {
-      await FcmService.sendNotification(
-        receiverId: caregiverId,
-        title: "Mood Update",
-        body: "Receiver is feeling $mood",
-        type: "mood_update"
+      await supabase.from('mood_tracking').upsert(
+        {
+          'user_id': user.id,
+          'mood': mood,
+          'mood_date': today,
+          'updated_at': DateTime.now().toUtc().toIso8601String(),
+        },
+        onConflict: 'user_id,mood_date',
       );
-    }
 
-    Get.back();
-    debugPrint("🙂 Mood updated → $mood");
+      // Notify Caregiver without failing mood submission if FCM fails
+      try {
+        final caregiverId = await _getCaregiverId();
+        if (caregiverId != null) {
+          await FcmService.sendNotification(
+            receiverId: caregiverId,
+            title: "Mood Update",
+            body: "Receiver is feeling $mood",
+            type: "mood_update",
+          );
+        }
+      } catch (fcmErr) {
+        debugPrint("⚠️ Mood FCM notification failed: $fcmErr");
+      }
+
+      if (Get.isDialogOpen == true) {
+        Get.back();
+      }
+      debugPrint("🙂 Mood updated → $mood");
+    } catch (e) {
+      debugPrint("❌ Mood submit failed: $e");
+      Get.snackbar(
+        "Could Not Save Mood",
+        "Please check your connection and try again.",
+        snackPosition: SnackPosition.BOTTOM,
+      );
+    } finally {
+      isSubmittingMood.value = false;
+    }
   }
 
   Future<void> refreshDashboard() async {

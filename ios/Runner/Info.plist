@@ -22,8 +22,27 @@
 	<string>????</string>
 	<key>CFBundleVersion</key>
 	<string>$(FLUTTER_BUILD_NUMBER)</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLName</key>
+			<string>com.example.elderCare.auth</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>io.supabase.flutter</string>
+			</array>
+		</dict>
+	</array>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>location</string>
+		<string>fetch</string>
+		<string>remote-notification</string>
+	</array>
 	<key>UILaunchStoryboardName</key>
 	<string>LaunchScreen</string>
 	<key>UIMainStoryboardFile</key>
@@ -46,9 +65,18 @@
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
 	<key>NSLocationWhenInUseUsageDescription</key>
-    <string>We use your location to keep your caregiver informed for safety.</string>
-
-    <key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
-    <string>Your caregiver can see your location for emergency and safety purposes.</string>
+	<string>We use your location to keep your caregiver informed for safety.</string>
+	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+	<string>Your caregiver can see your location for emergency and safety purposes.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>ElderCare uses the camera so you can take a profile photo.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>ElderCare accesses your photo library so you can choose a profile photo.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>ElderCare uses the microphone only when you record audio or place supported communication calls.</string>
+	<key>NSHealthShareUsageDescription</key>
+	<string>ElderCare reads daily step counts and supported vitals to share activity updates with your linked caregiver.</string>
+	<key>NSHealthUpdateUsageDescription</key>
+	<string>ElderCare may update health tracking metrics you choose to record in the app.</string>
 </dict>
 </plist>

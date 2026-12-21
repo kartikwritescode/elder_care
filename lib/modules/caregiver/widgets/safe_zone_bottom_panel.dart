@@ -504,8 +504,11 @@ class _DirectionsButton extends StatelessWidget {
           )
         : BorderSide.none;
 
-    return SizedBox(
-      height: 42,
+    return Semantics(
+      button: true,
+      label: 'Open directions to care receiver',
+      child: SizedBox(
+        height: 42,
       child: Material(
         color: bgColor,
         shape: RoundedRectangleBorder(
@@ -555,6 +558,7 @@ class _DirectionsButton extends StatelessWidget {
             ),
           ),
         ),
+      ),
       ),
     );
   }

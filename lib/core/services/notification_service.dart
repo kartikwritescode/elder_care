@@ -3,7 +3,6 @@ import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter/foundation.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
-import 'package:get/get.dart';
 import '../../modules/chat/controllers/chat_controller.dart';
 import 'cache_service.dart';
 
@@ -99,12 +98,9 @@ class NotificationService {
     // Don't show in-app banner for chat if user is already actively looking at that chat
     if (type == 'chat') {
       final String? chatId = message.data['chat_id'];
-      if (chatId != null && Get.isRegistered<ChatController>()) {
-        final chatCtl = Get.find<ChatController>();
-        if (chatCtl.activeChatId == chatId && Get.currentRoute == '/chat') {
-          debugPrint("🔇 Chat screen is currently open for $chatId. Skipping banner.");
-          return;
-        }
+      if (chatId != null && ChatController.currentlyVisibleChatId == chatId) {
+        debugPrint("🔇 Chat screen is currently open for $chatId. Skipping banner.");
+        return;
       }
     }
 

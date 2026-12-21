@@ -1,4 +1,5 @@
-import 'package:elder_care/modules/care_receiver/views/carereciever_dashboard.dart';
+import '../../auth/controllers/auth_controller.dart';
+import '../../dashboard/views/main_scaffold.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
@@ -46,9 +47,25 @@ class CareIdDisplayScreen extends StatelessWidget {
 
         padding: EdgeInsets.symmetric(horizontal: w * 0.08),
 
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
+        child: SafeArea(
+          child: Stack(
+            children: [
+              Positioned(
+                top: 8,
+                right: 0,
+                child: IconButton(
+                  tooltip: 'Log Out',
+                  icon: const Icon(Icons.logout, color: Colors.black54),
+                  onPressed: () {
+                    if (Get.isRegistered<AuthController>()) {
+                      Get.find<AuthController>().logOut();
+                    }
+                  },
+                ),
+              ),
+              Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
             /// LOGO (same style as login)
             Image.asset(
               'assets/images/eldercare_logo.png',
@@ -129,7 +146,7 @@ class CareIdDisplayScreen extends StatelessWidget {
               width: double.infinity,
               height: h * 0.065,
               child: ElevatedButton(
-                onPressed: () => Get.offAll(() => ReceiverDashboardScreen()),
+                onPressed: () => Get.offAll(() => const MainScaffold()),
                 style: ElevatedButton.styleFrom(
                   backgroundColor:  Color(0xFF7AB7A7),
                   foregroundColor: Colors.white,
@@ -147,7 +164,10 @@ class CareIdDisplayScreen extends StatelessWidget {
             ),
 
             SizedBox(height: h * 0.04),
-          ],
+                ],
+              ),
+            ],
+          ),
         ),
       ),
     );

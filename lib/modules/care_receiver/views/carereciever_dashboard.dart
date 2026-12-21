@@ -5,6 +5,7 @@ import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
 
 import '../../events/views/eventssection.dart';
+import '../../tasks/controllers/task_controller.dart';
 import '../../tasks/views/task_section.dart';
 import '../controllers/carereceiver_dashboard_controller.dart';
 import '../widgets/context_strip.dart';
@@ -30,17 +31,83 @@ class _ReceiverDashboardScreenState extends State<ReceiverDashboardScreen> {
   void initState() {
     super.initState();
 
+    if (controller.shouldShowMoodDialog.value && !_dialogShown) {
+      _scheduleMoodDialog();
+    }
+
     _moodWorker = ever(controller.shouldShowMoodDialog, (bool show) {
       if (show && !_dialogShown && mounted) {
-        _dialogShown = true;
-
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) {
-            MoodDialog.show(context);
-          }
-        });
+        _scheduleMoodDialog();
+      } else if (!show) {
+        _dialogShown = false;
       }
     });
+  }
+
+  void _scheduleMoodDialog() {
+    _dialogShown = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && Get.isDialogOpen != true) {
+        MoodDialog.show(context);
+      }
+    });
+  }
+
+  List<ContextStripItem> _buildRealContextItems() {
+    final items = <ContextStripItem>[];
+    final now = DateTime.now();
+
+    final upcomingEvents = eventsController.events
+        .where((e) => e.eventTime.toLocal().isAfter(now))
+        .toList()
+      ..sort((a, b) => a.eventTime.compareTo(b.eventTime));
+
+    if (upcomingEvents.isNotEmpty) {
+      final nextEvent = upcomingEvents.first;
+      final local = nextEvent.eventTime.toLocal();
+      final hour12 = local.hour % 12 == 0 ? 12 : local.hour % 12;
+      final minute = local.minute.toString().padLeft(2, '0');
+      final period = local.hour >= 12 ? 'PM' : 'AM';
+      items.add(
+        ContextStripItem(
+          icon: Icons.event,
+          title: "Upcoming",
+          subtitle: "${nextEvent.title} at $hour12:$minute $period",
+          color: Colors.teal,
+        ),
+      );
+    }
+
+    if (Get.isRegistered<TaskController>()) {
+      final pendingTasks = Get.find<TaskController>()
+          .tasks
+          .where((t) => !t.isCompleted)
+          .length;
+      if (pendingTasks > 0) {
+        items.add(
+          ContextStripItem(
+            icon: Icons.medication,
+            title: "Today's Tasks",
+            subtitle:
+                "$pendingTasks pending ${pendingTasks == 1 ? 'reminder' : 'reminders'} scheduled",
+            color: Colors.orange,
+          ),
+        );
+      }
+    }
+
+    if (items.isEmpty) {
+      items.add(
+        ContextStripItem(
+          icon: Icons.check_circle,
+          title: "All set",
+          subtitle: "No upcoming alerts right now",
+          color: Colors.green,
+        ),
+      );
+    }
+
+    return items;
   }
 
   @override
@@ -111,32 +178,8 @@ class _ReceiverDashboardScreenState extends State<ReceiverDashboardScreen> {
 
                   SizedBox(height: h * 0.01),
 
-                  // sample data rn
-                  ContextStrip(
-                    items: [
-                      ContextStripItem(
-                        icon: Icons.event,
-                        title: "Upcoming",
-                        subtitle: "Doctor appointment at 6:00 PM",
-                        color: Colors.teal,
-                        onTap: () {
-                          // Navigate to events
-                        },
-                      ),
-                      ContextStripItem(
-                        icon: Icons.medication,
-                        title: "Reminder",
-                        subtitle: "You haven’t taken your morning medicines",
-                        color: Colors.orange,
-                      ),
-                      ContextStripItem(
-                        icon: Icons.check_circle,
-                        title: "All set",
-                        subtitle: "You’re doing great today 😊",
-                        color: Colors.green,
-                      ),
-                    ],
-                  ),
+                  // Real dynamic items derived from actual events & tasks (no hardcoded alerts)
+                  Obx(() => ContextStrip(items: _buildRealContextItems())),
 
 
                   /// EVENTS

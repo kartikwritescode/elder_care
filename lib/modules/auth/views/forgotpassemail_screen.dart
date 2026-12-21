@@ -3,16 +3,35 @@ import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
 import '../controllers/auth_controller.dart';
 
-class ForgotPasswordEmailScreen extends StatelessWidget {
-  ForgotPasswordEmailScreen({super.key});
+class ForgotPasswordEmailScreen extends StatefulWidget {
+  const ForgotPasswordEmailScreen({super.key});
 
+  @override
+  State<ForgotPasswordEmailScreen> createState() =>
+      _ForgotPasswordEmailScreenState();
+}
+
+class _ForgotPasswordEmailScreenState extends State<ForgotPasswordEmailScreen> {
   final AuthController authController = Get.find<AuthController>();
-  final TextEditingController emailController = TextEditingController();
+  late final TextEditingController emailController;
+
+  @override
+  void initState() {
+    super.initState();
+    emailController = TextEditingController();
+  }
+
+  @override
+  void dispose() {
+    emailController.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
-    final h = Get.height;
-    final w = Get.width;
+    final size = MediaQuery.sizeOf(context);
+    final h = size.height;
+    final w = size.width;
 
     return Scaffold(
       backgroundColor: Colors.white,
@@ -44,9 +63,7 @@ class ForgotPasswordEmailScreen extends StatelessWidget {
                     fontWeight: FontWeight.w800,
                   ),
                 ),
-
                 SizedBox(height: h * 0.01),
-
                 Text(
                   "Enter your email and we’ll send you a reset link.",
                   style: GoogleFonts.nunito(
@@ -55,16 +72,16 @@ class ForgotPasswordEmailScreen extends StatelessWidget {
                   ),
                   textAlign: TextAlign.center,
                 ),
-
                 SizedBox(height: h * 0.06),
-
                 TextField(
                   controller: emailController,
                   keyboardType: TextInputType.emailAddress,
                   decoration: InputDecoration(
                     hintText: "Email",
-                    prefixIcon: Icon(Icons.email_outlined,
-                        color: Colors.teal.shade400),
+                    prefixIcon: Icon(
+                      Icons.email_outlined,
+                      color: Colors.teal.shade400,
+                    ),
                     filled: true,
                     fillColor: Colors.white,
                     border: OutlineInputBorder(
@@ -74,24 +91,20 @@ class ForgotPasswordEmailScreen extends StatelessWidget {
                     focusedBorder: OutlineInputBorder(
                       borderRadius: BorderRadius.circular(16),
                       borderSide:
-                      BorderSide(color: Colors.teal.shade400, width: 2),
+                          BorderSide(color: Colors.teal.shade400, width: 2),
                     ),
                   ),
                 ),
-
                 SizedBox(height: h * 0.06),
-
                 Obx(
-                      () => ElevatedButton(
-                    //     onPressed: (){},
+                  () => ElevatedButton(
                     onPressed: authController.isLoading.value
                         ? null
-
                         : () async {
-                      await authController.resetPassword(
-                        emailController.text.trim(),
-                      );
-                    },
+                            await authController.resetPassword(
+                              emailController.text.trim(),
+                            );
+                          },
                     style: ElevatedButton.styleFrom(
                       backgroundColor: const Color(0xFF7AB7A7),
                       minimumSize: Size(double.infinity, h * 0.065),
@@ -101,20 +114,20 @@ class ForgotPasswordEmailScreen extends StatelessWidget {
                     ),
                     child: authController.isLoading.value
                         ? const CircularProgressIndicator(
-                        color: Colors.white, strokeWidth: 2.5)
+                            color: Colors.white,
+                            strokeWidth: 2.5,
+                          )
                         : Text(
-                      "Send Reset Link",
-                      style: GoogleFonts.nunito(
-                        color: Colors.white,
-                        fontSize: w * 0.045,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
+                            "Send Reset Link",
+                            style: GoogleFonts.nunito(
+                              color: Colors.white,
+                              fontSize: w * 0.045,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
                   ),
                 ),
-
                 SizedBox(height: h * 0.03),
-
                 GestureDetector(
                   onTap: () => Get.back(),
                   child: Text(

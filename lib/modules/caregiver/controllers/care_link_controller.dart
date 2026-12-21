@@ -1,47 +1,45 @@
+import 'dart:math';
 import 'package:elder_care/modules/dashboard/views/main_scaffold.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
-import 'dart:math';
 
 class CareLinkController extends GetxController {
   final SupabaseClient supabase = Supabase.instance.client;
   final careIdController = TextEditingController();
   final isLoading = false.obs;
 
+  static final Random _secureRandom = Random.secure();
+  static const int _maxCareIdAttempts = 10;
 
-  ///generating and assigning a care id to user (during sign up)
-
-
-  Future<String> generateAndAssignCareId(String userId) async {
-    String careId = '';
-    bool isUnique = false;
-
-    while (!isUnique) {
-      careId = (100000 + Random().nextInt(900000)).toString();
-
-      final response = await supabase
-          .from('users')
-          .select('id')
-          .eq('care_id', careId)
-          .limit(1);
-
-      if ((response as List).isEmpty) {
-        isUnique = true;
-      }
-    }
-
-    // assigning care id to care receiver
-    await supabase
-        .from('users')
-        .update({'care_id': careId})
-        .eq('id', userId);
-
-    return careId;
+  @override
+  void onClose() {
+    careIdController.dispose();
+    super.onClose();
   }
 
- ///linking , multi caregiver to care receiver arch
+  /// Generates and assigns a CSPRNG 6-digit Care ID with bounded retry on
+  /// database UNIQUE constraint conflict (23505) to avoid TOCTOU races.
+  Future<String> generateAndAssignCareId(String userId) async {
+    for (int attempt = 0; attempt < _maxCareIdAttempts; attempt++) {
+      final candidate = (100000 + _secureRandom.nextInt(900000)).toString();
+      try {
+        await supabase
+            .from('users')
+            .update({'care_id': candidate})
+            .eq('id', userId);
+        return candidate;
+      } on PostgrestException catch (e) {
+        if (e.code == '23505') {
+          continue; // collision under UNIQUE(care_id) — retry with fresh CSPRNG value
+        }
+        rethrow;
+      }
+    }
+    throw Exception('Could not generate a unique Care ID. Please try again.');
+  }
 
+  /// Linking multi-caregiver to care receiver arch
   Future<void> linkToReceiver() async {
     final careIdInput = careIdController.text.trim();
 
@@ -61,7 +59,6 @@ class CareLinkController extends GetxController {
       final caregiverId = supabase.auth.currentUser?.id;
       if (caregiverId == null) throw "Authentication error. Please log in again.";
 
-      // Find receiver using care ID
       final receiverResponse = await supabase
           .from('users')
           .select('id')
@@ -74,19 +71,17 @@ class CareLinkController extends GetxController {
 
       final receiverId = receiverResponse['id'];
 
-     //checking duplicate entries
       final existing = await supabase
           .from('care_links')
-          .select()
+          .select('caregiver_id')
           .eq('caregiver_id', caregiverId)
           .eq('receiver_id', receiverId)
-          .maybeSingle();
+          .limit(1);
 
-      if (existing != null) {
+      if (existing.isNotEmpty) {
         throw "You are already linked with this person.";
       }
 
-   //inserting into care_links table form multi care giver arch
       await supabase.from('care_links').insert({
         'caregiver_id': caregiverId,
         'receiver_id': receiverId,
@@ -101,8 +96,7 @@ class CareLinkController extends GetxController {
         colorText: Colors.white,
       );
 
-      Get.offAll(() => MainScaffold());
-
+      Get.offAll(() => const MainScaffold());
     } catch (e) {
       Get.snackbar(
         'Error',
@@ -110,12 +104,8 @@ class CareLinkController extends GetxController {
         backgroundColor: Colors.red,
         colorText: Colors.white,
       );
-
     } finally {
       isLoading.value = false;
     }
   }
-
-
-
 }

@@ -16,12 +16,27 @@ class MessageModel {
   });
 
   factory MessageModel.fromJson(Map<String, dynamic> json) {
+    final rawId = json['id'];
+    final int parsedId;
+    if (rawId is int) {
+      parsedId = rawId;
+    } else if (rawId is num) {
+      parsedId = rawId.toInt();
+    } else {
+      parsedId = int.tryParse(rawId?.toString() ?? '') ?? 0;
+    }
+
+    final rawCreatedAt = json['created_at']?.toString();
+    final parsedCreatedAt = rawCreatedAt != null
+        ? (DateTime.tryParse(rawCreatedAt)?.toLocal() ?? DateTime.now())
+        : DateTime.now();
+
     return MessageModel(
-      id: json['id'],
-      chatId: json['chat_id'],
-      senderId: json['sender_id'],
-      content: json['content'],
-      createdAt: DateTime.parse(json['created_at']).toLocal(),
+      id: parsedId,
+      chatId: json['chat_id']?.toString() ?? '',
+      senderId: json['sender_id']?.toString() ?? '',
+      content: json['content']?.toString() ?? '',
+      createdAt: parsedCreatedAt,
       isSeen: json['is_seen'] == true,
     );
   }

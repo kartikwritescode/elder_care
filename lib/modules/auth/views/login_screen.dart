@@ -147,9 +147,8 @@ class LoginScreen extends StatefulWidget {
 
                           SizedBox(height: h * 0.008),
 
-                          /// SHOW ONLY ON WRONG PASSWORD
-                          Obx(() => authController.wrongPassword.value
-                              ? Align(
+                          /// ALWAYS SHOW FORGOT PASSWORD LINK
+                          Align(
                             alignment: Alignment.centerRight,
                             child: GestureDetector(
                               onTap: () => Get.to(() => ForgotPasswordEmailScreen()),
@@ -162,18 +161,19 @@ class LoginScreen extends StatefulWidget {
                                 ),
                               ),
                             ),
-                          )
-                              : const SizedBox()),
+                          ),
 
                           SizedBox(height: h * 0.04),
 
                           /// SIGN IN BUTTON
                           Obx(() => ElevatedButton(
-                            onPressed: () async {
-                              if (_formKey.currentState!.validate()) {
-                                await authController.logIn();
-                              }
-                            },
+                            onPressed: authController.isLoading.value
+                                ? null
+                                : () async {
+                                    if (_formKey.currentState!.validate()) {
+                                      await authController.logIn();
+                                    }
+                                  },
                             style: ElevatedButton.styleFrom(
                               backgroundColor: const Color(0xFF7AB7A7),
                               foregroundColor: Colors.white,

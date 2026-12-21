@@ -44,19 +44,25 @@ class _DirectChatScreenState extends State<DirectChatScreen> {
         return Center(child: Text(controller.error.value!));
       }
 
+      final cid = controller.chatId.value;
+      final pid = controller.partnerId.value;
+      final pname = controller.partnerName.value;
+      if (cid == null || pid == null || pname == null) {
+        return const Center(child: Text("No care partner linked yet."));
+      }
+
       final keyboardInset = MediaQuery.of(context).viewInsets.bottom;
       return ChatScreen(
-        chatId: controller.chatId!,
-        partnerId: controller.partnerId!,
-        partnerName: controller.partnerName!,
-        partnerImage: controller.partnerImage,
-        partnerPhone: controller.partnerPhone,
+        chatId: cid,
+        partnerId: pid,
+        partnerName: pname,
+        partnerImage: controller.partnerImage.value,
+        partnerPhone: controller.partnerPhone.value,
         keyboardInset: keyboardInset,
       );
     });
   }
 }
-
 
 class DirectChatResolverController extends GetxController {
   final SupabaseClient? _supabase;
@@ -70,18 +76,17 @@ class DirectChatResolverController extends GetxController {
   final isLoading = true.obs;
   final error = RxnString();
 
-  String? partnerName;
-  String? partnerImage;
-  String? partnerPhone;
-  String? chatId;
-  String? partnerId;
+  final partnerName = RxnString();
+  final partnerImage = RxnString();
+  final partnerPhone = RxnString();
+  final chatId = RxnString();
+  final partnerId = RxnString();
 
   @override
   void onInit() {
     super.onInit();
     resolve();
   }
-
 
   Future<void> resolve() async {
     final me = auth?.user.value;
@@ -93,7 +98,7 @@ class DirectChatResolverController extends GetxController {
     final myId = me.id;
     final cacheKey = CacheService.userKey(myId, 'direct_chat_info');
 
-    // 1️⃣ Check local cache for immediate display
+    // 1. Load cached chat metadata for instant display
     final cached = CacheService.instance.get<Map<String, dynamic>>(
       cacheKey,
       fromJson: (json) => Map<String, dynamic>.from(json as Map),
@@ -101,94 +106,114 @@ class DirectChatResolverController extends GetxController {
 
     if (cached != null) {
       final data = cached.data;
-      partnerId = data['partnerId'];
-      partnerName = data['partnerName'];
-      partnerImage = data['partnerImage'];
-      partnerPhone = data['partnerPhone'];
-      chatId = data['chatId'];
-      if (partnerId != null && chatId != null) {
+      partnerId.value = data['partnerId']?.toString();
+      partnerName.value = data['partnerName']?.toString();
+      partnerImage.value = data['partnerImage']?.toString();
+      partnerPhone.value = data['partnerPhone']?.toString();
+      chatId.value = data['chatId']?.toString();
+      if (partnerId.value != null && chatId.value != null) {
         isLoading.value = false;
       }
     }
 
     try {
-      // 2️⃣ Fetch care link
-      final link = me.role == 'receiver'
+      // 2. Fetch linked partner using limit(1) so multi-link accounts never throw PGRST116
+      final links = me.role == 'receiver'
           ? await supabase
-          .from('care_links')
-          .select('caregiver_id')
-          .eq('receiver_id', myId)
-          .maybeSingle()
+              .from('care_links')
+              .select('caregiver_id')
+              .eq('receiver_id', myId)
+              .limit(1)
           : await supabase
-          .from('care_links')
-          .select('receiver_id')
-          .eq('caregiver_id', myId)
-          .maybeSingle();
+              .from('care_links')
+              .select('receiver_id')
+              .eq('caregiver_id', myId)
+              .limit(1);
 
-      if (link == null) {
-        if (partnerId == null) {
+      if (links.isEmpty) {
+        if (partnerId.value == null) {
           error.value = "No care partner linked yet.";
         }
         return;
       }
 
-      // 3️⃣ SET partnerId FIRST
-      partnerId = me.role == 'receiver'
-          ? link['caregiver_id']
-          : link['receiver_id'];
+      final resolvedPartnerId = (me.role == 'receiver'
+              ? links.first['caregiver_id']
+              : links.first['receiver_id'])
+          ?.toString();
 
-      // 4️⃣ Fetch partner user data
+      if (resolvedPartnerId == null || resolvedPartnerId.isEmpty) {
+        if (partnerId.value == null) {
+          error.value = "No care partner linked yet.";
+        }
+        return;
+      }
+
+      partnerId.value = resolvedPartnerId;
+
+      // 3. Fetch partner profile safely with maybeSingle()
       final partner = await supabase
           .from('users')
           .select('full_name, profile_image, phone')
-          .eq('id', partnerId!)
-          .single();
+          .eq('id', resolvedPartnerId)
+          .maybeSingle();
 
-      partnerName = partner['full_name'];
-      partnerImage = partner['profile_image'];
-      partnerPhone = partner['phone'];
+      if (partner != null) {
+        partnerName.value = partner['full_name']?.toString() ?? 'Care Partner';
+        partnerImage.value = partner['profile_image']?.toString();
+        partnerPhone.value = partner['phone']?.toString();
+      } else {
+        partnerName.value ??= 'Care Partner';
+      }
 
-      // 5️⃣ Find existing chat
-      final existing = await supabase.rpc(
+      // 4. Atomically resolve (or create) direct chat via `get_direct_chat` RPC
+      final rpcResult = await supabase.rpc(
         'get_direct_chat',
         params: {
           'user_a': myId,
-          'user_b': partnerId,
+          'user_b': resolvedPartnerId,
         },
       );
 
-      if (existing != null && existing.isNotEmpty) {
-        chatId = existing.first['chat_id'];
-      } else {
-        // 6️⃣ Create new chat if none exists
-        final chat =
-        await supabase.from('chats').insert({}).select().single();
-
-        await supabase.from('chat_members').insert([
-          {'chat_id': chat['id'], 'user_id': myId},
-          {'chat_id': chat['id'], 'user_id': partnerId},
-        ]);
-
-        chatId = chat['id'];
+      String? resolvedChatId;
+      if (rpcResult is String && rpcResult.isNotEmpty) {
+        resolvedChatId = rpcResult;
+      } else if (rpcResult is Map && rpcResult['chat_id'] != null) {
+        resolvedChatId = rpcResult['chat_id'].toString();
+      } else if (rpcResult is List && rpcResult.isNotEmpty) {
+        final first = rpcResult.first;
+        if (first is Map && first['chat_id'] != null) {
+          resolvedChatId = first['chat_id'].toString();
+        } else if (first is String && first.isNotEmpty) {
+          resolvedChatId = first;
+        }
       }
 
-      // 7️⃣ Cache resolved direct chat information
-      if (chatId != null && partnerId != null) {
-        await CacheService.instance.set(cacheKey, {
-          'partnerId': partnerId,
-          'partnerName': partnerName,
-          'partnerImage': partnerImage,
-          'partnerPhone': partnerPhone,
-          'chatId': chatId,
-        });
+      if (resolvedChatId == null || resolvedChatId.isEmpty) {
+        if (chatId.value == null) {
+          error.value = "Could not load chat. Please try again.";
+        }
+        return;
       }
+
+      chatId.value = resolvedChatId;
+      error.value = null;
+
+      // 5. Persist resolved direct chat info to cache
+      await CacheService.instance.set(cacheKey, {
+        'partnerId': partnerId.value,
+        'partnerName': partnerName.value,
+        'partnerImage': partnerImage.value,
+        'partnerPhone': partnerPhone.value,
+        'chatId': chatId.value,
+      });
     } catch (e) {
-      if (chatId == null) {
-        error.value = e.toString();
+      debugPrint("DirectChatResolverController.resolve error: $e");
+      if (chatId.value == null) {
+        error.value = "Could not load chat. Please try again.";
       }
     } finally {
       isLoading.value = false;
     }
   }
-
 }

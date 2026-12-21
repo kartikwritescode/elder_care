@@ -30,16 +30,39 @@ class ChatScreen extends StatefulWidget {
 }
 
 class _ChatScreenState extends State<ChatScreen> {
-  late final ChatController controller;
+  late ChatController controller;
   final AuthController authController = Get.find<AuthController>();
   final TextEditingController textController = TextEditingController();
   final ScrollController scrollController = ScrollController();
   Worker? _messageWorker;
+  int _previousLength = 0;
 
   @override
   void initState() {
     super.initState();
+    scrollController.addListener(_onScroll);
+    _attachController();
+  }
 
+  @override
+  void didUpdateWidget(covariant ChatScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.chatId != widget.chatId ||
+        oldWidget.partnerId != widget.partnerId ||
+        oldWidget.partnerName != widget.partnerName ||
+        oldWidget.partnerImage != widget.partnerImage) {
+      _messageWorker?.dispose();
+      _messageWorker = null;
+      if (oldWidget.chatId != widget.chatId &&
+          Get.isRegistered<ChatController>(tag: oldWidget.chatId)) {
+        Get.delete<ChatController>(tag: oldWidget.chatId);
+      }
+      _previousLength = 0;
+      _attachController();
+    }
+  }
+
+  void _attachController() {
     controller = Get.isRegistered<ChatController>(tag: widget.chatId)
         ? Get.find<ChatController>(tag: widget.chatId)
         : Get.put(ChatController(), tag: widget.chatId);
@@ -51,28 +74,34 @@ class _ChatScreenState extends State<ChatScreen> {
       partnerImage: widget.partnerImage,
     );
 
-    /// Listen for new messages
-    int previousLength = 0;
-
     _messageWorker = ever(controller.messages, (list) {
-      if (list.length > previousLength) {
-        // Only auto-scroll if we are near the bottom or if it's our own message
-        if (_isNearBottom() || (list.isNotEmpty && list.first.senderId == authController.user.value?.id)) {
+      if (list.length > _previousLength) {
+        if (_isNearBottom() ||
+            (list.isNotEmpty &&
+                list.first.senderId == authController.user.value?.id)) {
           _scrollToBottom();
         }
       }
-      previousLength = list.length;
+      _previousLength = list.length;
     });
+  }
+
+  void _onScroll() {
+    if (!scrollController.hasClients) return;
+    if (scrollController.position.pixels >=
+        scrollController.position.maxScrollExtent - 200) {
+      controller.loadMoreMessages();
+    }
   }
 
   bool _isNearBottom() {
     if (!scrollController.hasClients) return true;
-    // In a reversed list, 0.0 is the bottom.
     return scrollController.offset < 100;
   }
 
   @override
   void dispose() {
+    scrollController.removeListener(_onScroll);
     _messageWorker?.dispose();
     scrollController.dispose();
     textController.dispose();
@@ -94,50 +123,57 @@ class _ChatScreenState extends State<ChatScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final size = MediaQuery.sizeOf(context);
     return Scaffold(
       resizeToAvoidBottomInset: true,
       extendBody: false,
-
-
       appBar: AppBar(
         elevation: 0,
         backgroundColor: Colors.white,
         titleSpacing: 0,
-        title: Obx(() => Row(
-          children: [
-            SizedBox(width: Get.width * 0.05),
-            AppCachedAvatar(
-              radius: 20,
-              imageUrl: controller.partnerImage.value,
-              backgroundColor: Colors.teal.shade100,
-              iconColor: Colors.teal,
-            ),
-            SizedBox(width: Get.width * 0.05),
-            Text(
-              controller.partnerName.value,
-              style: GoogleFonts.nunito(
-                fontWeight: FontWeight.w800,
-                fontSize: 17,
+        title: Obx(
+          () => Row(
+            children: [
+              SizedBox(width: size.width * 0.05),
+              AppCachedAvatar(
+                radius: 20,
+                imageUrl: controller.partnerImage.value,
+                backgroundColor: Colors.teal.shade100,
+                iconColor: Colors.teal,
               ),
-            ),
-          ],
-        )),
+              SizedBox(width: size.width * 0.05),
+              Expanded(
+                child: Text(
+                  controller.partnerName.value,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: GoogleFonts.nunito(
+                    fontWeight: FontWeight.w800,
+                    fontSize: 17,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
         actions: [
           IconButton(
             icon: const Icon(Icons.call),
             onPressed: () {
-              if (widget.partnerPhone != null && widget.partnerPhone!.isNotEmpty) {
+              if (widget.partnerPhone != null &&
+                  widget.partnerPhone!.isNotEmpty) {
                 makePhoneCall(widget.partnerPhone!);
               } else {
-                Get.snackbar("Call Unavailable", "No phone number linked for this contact.");
+                Get.snackbar(
+                  "Call Unavailable",
+                  "No phone number linked for this contact.",
+                );
               }
             },
           ),
           IconButton(icon: const Icon(Icons.more_vert), onPressed: () {}),
         ],
       ),
-
-      //  BODY
       body: Container(
         decoration: const BoxDecoration(
           gradient: LinearGradient(
@@ -153,33 +189,44 @@ class _ChatScreenState extends State<ChatScreen> {
 
           return Column(
             children: [
-
-              /// MESSAGES AREA
               Expanded(
                 child: Stack(
                   children: [
                     _chatBackground(),
-
                     ListView.builder(
                       controller: scrollController,
-                      reverse: true, // Crucial for chat apps
-                      physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
-                      padding: EdgeInsets.symmetric(
-                        vertical: Get.height * 0.01,
+                      reverse: true,
+                      physics: const BouncingScrollPhysics(
+                        parent: AlwaysScrollableScrollPhysics(),
                       ),
-                      itemCount: controller.messages.length,
+                      padding: EdgeInsets.symmetric(
+                        vertical: size.height * 0.01,
+                      ),
+                      itemCount: controller.messages.length +
+                          (controller.isLoadingMore.value ? 1 : 0),
                       itemBuilder: (_, i) {
+                        if (i == controller.messages.length) {
+                          return const Padding(
+                            padding: EdgeInsets.symmetric(vertical: 12),
+                            child: Center(
+                              child: SizedBox(
+                                width: 20,
+                                height: 20,
+                                child: CircularProgressIndicator(strokeWidth: 2),
+                              ),
+                            ),
+                          );
+                        }
+
                         final msg = controller.messages[i];
                         final isMe =
                             msg.senderId == authController.user.value?.id;
 
-                        // In reversed list, i+1 is OLDER than i
                         final currentDate = msg.createdAt;
                         final olderDate = i < controller.messages.length - 1
                             ? controller.messages[i + 1].createdAt
                             : null;
 
-                        // Show separator if this is the oldest message or if the next (older) message is on a different day
                         final showDateSeparator = olderDate == null ||
                             !_isSameDay(currentDate, olderDate);
 
@@ -187,7 +234,6 @@ class _ChatScreenState extends State<ChatScreen> {
                           children: [
                             if (showDateSeparator)
                               _buildDateSeparator(currentDate),
-
                             ChatBubble(
                               message: msg.content,
                               isMe: isMe,
@@ -202,37 +248,93 @@ class _ChatScreenState extends State<ChatScreen> {
                 ),
               ),
 
-              /// INPUT BAR
-              _inputBar(),
+              /// Failed message retry strip (shown only when a send fails)
+              if (controller.failedMessages.isNotEmpty)
+                Padding(
+                  padding: EdgeInsets.symmetric(
+                    horizontal: size.width * 0.04,
+                    vertical: 4,
+                  ),
+                  child: Column(
+                    children: controller.failedMessages.map((failed) {
+                      return Container(
+                        margin: const EdgeInsets.only(bottom: 4),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 8,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.red.shade50,
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(color: Colors.red.shade200),
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.error_outline,
+                              size: 16,
+                              color: Colors.red.shade600,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                failed.content,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: GoogleFonts.nunito(
+                                  fontSize: 13,
+                                  color: Colors.red.shade900,
+                                ),
+                              ),
+                            ),
+                            TextButton(
+                              onPressed: () => controller.retryMessage(failed),
+                              style: TextButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                              ),
+                              child: const Text('Retry'),
+                            ),
+                            IconButton(
+                              icon: const Icon(Icons.close, size: 16),
+                              visualDensity: VisualDensity.compact,
+                              onPressed: () =>
+                                  controller.dismissFailedMessage(failed),
+                            ),
+                          ],
+                        ),
+                      );
+                    }).toList(),
+                  ),
+                ),
+
+              _inputBar(size),
             ],
           );
         }),
       ),
     );
-
   }
 
-  /// INPUT BAR
-  Widget _inputBar() {
+  Widget _inputBar(Size size) {
     return SafeArea(
       child: Padding(
         padding: EdgeInsets.fromLTRB(
-          Get.width * 0.04,
-          Get.height * 0.004,
-          Get.width * 0.04,
-          Get.height * 0.015,
+          size.width * 0.04,
+          size.height * 0.004,
+          size.width * 0.04,
+          size.height * 0.015,
         ),
         child: Material(
           elevation: 10,
-          borderRadius: BorderRadius.circular(Get.width * 0.07),
+          borderRadius: BorderRadius.circular(size.width * 0.07),
           child: Container(
             padding: EdgeInsets.symmetric(
-              horizontal: Get.width * 0.03,
-              vertical: Get.height * 0.006,
+              horizontal: size.width * 0.03,
+              vertical: size.height * 0.006,
             ),
             decoration: BoxDecoration(
               color: Colors.white,
-              borderRadius: BorderRadius.circular(Get.width * 0.07),
+              borderRadius: BorderRadius.circular(size.width * 0.07),
             ),
             child: Row(
               children: [
@@ -244,31 +346,32 @@ class _ChatScreenState extends State<ChatScreen> {
                     decoration: const InputDecoration(
                       hintText: "Type a message…",
                       border: InputBorder.none,
-                      contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                      contentPadding: EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 8,
+                      ),
                     ),
                   ),
                 ),
-
-                SizedBox(width: Get.width * 0.02),
-
+                SizedBox(width: size.width * 0.02),
                 CircleAvatar(
-                  radius: Get.width * 0.055,
+                  radius: size.width * 0.055,
                   backgroundColor: const Color(0xFF7AB7A7),
                   child: IconButton(
                     icon: Icon(
                       Icons.send_rounded,
-                      size: Get.width * 0.05,
+                      size: size.width * 0.05,
                       color: Colors.white,
                     ),
-                    onPressed: () {
+                    onPressed: () async {
                       final text = textController.text.trim();
                       if (text.isEmpty) return;
 
-                      controller.sendMessage(text);
-                      textController.clear();
-                      // No need to manually scroll if 'ever' listener handles it, 
-                      // but calling it here ensures immediate feedback for sender.
-                      _scrollToBottom();
+                      final sent = await controller.sendMessage(text);
+                      if (sent && mounted) {
+                        textController.clear();
+                        _scrollToBottom();
+                      }
                     },
                   ),
                 ),
@@ -294,9 +397,7 @@ Widget _chatBackground() {
 }
 
 bool _isSameDay(DateTime a, DateTime b) {
-  return a.year == b.year &&
-      a.month == b.month &&
-      a.day == b.day;
+  return a.year == b.year && a.month == b.month && a.day == b.day;
 }
 
 Widget _buildDateSeparator(DateTime date) {
@@ -305,8 +406,7 @@ Widget _buildDateSeparator(DateTime date) {
 
   if (_isSameDay(date, now)) {
     label = "Today";
-  } else if (_isSameDay(
-      date, now.subtract(const Duration(days: 1)))) {
+  } else if (_isSameDay(date, now.subtract(const Duration(days: 1)))) {
     label = "Yesterday";
   } else {
     label = "${date.day}/${date.month}/${date.year}";
@@ -316,8 +416,7 @@ Widget _buildDateSeparator(DateTime date) {
     padding: const EdgeInsets.symmetric(vertical: 20),
     child: Center(
       child: Container(
-        padding: const EdgeInsets.symmetric(
-            horizontal: 14, vertical: 6),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
         decoration: BoxDecoration(
           color: Colors.grey.shade200,
           borderRadius: BorderRadius.circular(20),
@@ -325,9 +424,10 @@ Widget _buildDateSeparator(DateTime date) {
         child: Text(
           label,
           style: TextStyle(
-              fontSize: 12,
-              color: Colors.grey.shade600,
-              fontWeight: FontWeight.w600),
+            fontSize: 12,
+            color: Colors.grey.shade600,
+            fontWeight: FontWeight.w600,
+          ),
         ),
       ),
     ),

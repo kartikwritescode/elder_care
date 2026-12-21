@@ -1,19 +1,23 @@
 import 'package:url_launcher/url_launcher.dart';
 
-Future<void> makePhoneCall(String phoneNumber) async {
-  if (phoneNumber.isEmpty) return;
+Future<bool> makePhoneCall(String phoneNumber) async {
+  final trimmed = phoneNumber.trim();
+  if (trimmed.isEmpty) return false;
 
-  final Uri callUri = Uri(
-    scheme: 'tel',
-    path: phoneNumber,
-  );
+  try {
+    final Uri callUri = Uri(
+      scheme: 'tel',
+      path: trimmed,
+    );
 
-  if (!await canLaunchUrl(callUri)) {
-    throw 'Could not launch dialer';
+    final canLaunch = await canLaunchUrl(callUri);
+    if (!canLaunch) return false;
+
+    return await launchUrl(
+      callUri,
+      mode: LaunchMode.externalApplication,
+    );
+  } catch (_) {
+    return false;
   }
-
-  await launchUrl(
-    callUri,
-    mode: LaunchMode.externalApplication,
-  );
 }

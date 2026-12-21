@@ -13,12 +13,13 @@ class HealthStatusSectionWidget extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final controller = Get.find<CaregiverDashboardController>();
+    final width = MediaQuery.sizeOf(context).width;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Padding(
-          padding: EdgeInsets.symmetric(horizontal: Get.width * 0.05),
+          padding: EdgeInsets.symmetric(horizontal: width * 0.05),
           child: Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
@@ -86,59 +87,71 @@ class HealthStatusSectionWidget extends StatelessWidget {
               ? "--"
               : controller.steps.value;
 
-          return SizedBox(
-            height: 115,
-            child: ListView(
-              padding: EdgeInsets.only(left: Get.width * 0.05),
-              scrollDirection: Axis.horizontal,
-              children: [
-                healthCard(
-                  icon: Icons.favorite,
-                  iconColor: Colors.redAccent,
-                  label: "Heart Rate",
-                  value: hr,
-                  gradient: [
-                    Colors.redAccent.withValues(alpha: 0.15),
-                    Colors.redAccent.withValues(alpha: 0.05),
-                  ],
-                ),
-                const SizedBox(width: 12),
-
-                healthCard(
-                  icon: Icons.warning_amber_rounded,
-                  iconColor: isFall ? Colors.orange : Colors.green,
-                  label: "Fall",
-                  value: isFall ? "Fall Detected" : "No Fall",
-                  gradient: [
-                    Colors.orange.withValues(alpha: 0.15),
-                    Colors.orange.withValues(alpha: 0.05),
-                  ],
-                ),
-                const SizedBox(width: 12),
-
-                healthCard(
-                  icon: Icons.directions_walk,
-                  iconColor: Colors.deepPurple,
-                  label: "Steps",
-                  value: stepCount,
-                  gradient: [
-                    Colors.deepPurple.withValues(alpha: 0.15),
-                    Colors.deepPurple.withValues(alpha: 0.05),
-                  ],
-                ),
-                const SizedBox(width: 12),
-
-                healthCard(
-                  icon: Icons.water_drop_rounded,
-                  iconColor: Colors.blueAccent,
-                  label: "Oxygen",
-                  value: oxy,
-                  gradient: [
-                    Colors.blueAccent.withValues(alpha: 0.15),
-                    Colors.blueAccent.withValues(alpha: 0.05),
-                  ],
-                ),
-              ],
+          return SingleChildScrollView(
+            padding: EdgeInsets.only(left: width * 0.05, right: width * 0.05),
+            scrollDirection: Axis.horizontal,
+            child: IntrinsicHeight(
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  healthCard(
+                    width: width * 0.28,
+                    icon: Icons.favorite,
+                    iconColor: Colors.redAccent,
+                    label: "Heart Rate",
+                    value: hr,
+                    gradient: [
+                      Colors.redAccent.withValues(alpha: 0.15),
+                      Colors.redAccent.withValues(alpha: 0.05),
+                    ],
+                  ),
+                  const SizedBox(width: 12),
+                  healthCard(
+                    width: width * 0.28,
+                    icon: isFall
+                        ? Icons.warning_amber_rounded
+                        : Icons.check_circle_outline,
+                    iconColor: isFall ? Colors.orange : Colors.green,
+                    label: "Fall",
+                    value: isFall ? "Fall Detected" : "No Fall",
+                    gradient: isFall
+                        ? [
+                            Colors.orange.withValues(alpha: 0.15),
+                            Colors.orange.withValues(alpha: 0.05),
+                          ]
+                        : [
+                            Colors.green.withValues(alpha: 0.15),
+                            Colors.green.withValues(alpha: 0.05),
+                          ],
+                  ),
+                  const SizedBox(width: 12),
+                  healthCard(
+                    width: width * 0.28,
+                    icon: Icons.directions_walk,
+                    iconColor: Colors.deepPurple,
+                    label: controller.isStepsFromCache.value
+                        ? "Steps (cached)"
+                        : "Steps",
+                    value: stepCount,
+                    gradient: [
+                      Colors.deepPurple.withValues(alpha: 0.15),
+                      Colors.deepPurple.withValues(alpha: 0.05),
+                    ],
+                  ),
+                  const SizedBox(width: 12),
+                  healthCard(
+                    width: width * 0.28,
+                    icon: Icons.water_drop_rounded,
+                    iconColor: Colors.blueAccent,
+                    label: "Oxygen",
+                    value: oxy,
+                    gradient: [
+                      Colors.blueAccent.withValues(alpha: 0.15),
+                      Colors.blueAccent.withValues(alpha: 0.05),
+                    ],
+                  ),
+                ],
+              ),
             ),
           );
         }),
@@ -153,52 +166,60 @@ Widget healthCard({
   required String label,
   required String value,
   required List<Color> gradient,
+  double? width,
 }) {
-  return Container(
-    width: Get.width * 0.28,
-    padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 14),
-    decoration: BoxDecoration(
-      borderRadius: BorderRadius.circular(16),
-      gradient: LinearGradient(
-        colors: gradient,
-        begin: Alignment.topLeft,
-        end: Alignment.bottomRight,
-      ),
-      boxShadow: [
-        BoxShadow(
-          color: Colors.black.withValues(alpha: 0.05),
-          blurRadius: 8,
-          offset: const Offset(0, 4),
-        ),
-      ],
+  return ConstrainedBox(
+    constraints: BoxConstraints(
+      minWidth: width ?? 108,
+      maxWidth: (width ?? 108) * 1.35,
+      minHeight: 115,
     ),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Icon(icon, size: 24, color: iconColor),
-
-        const SizedBox(height: 10),
-
-        Text(
-          value,
-          style: GoogleFonts.nunito(
-            fontSize: 16,
-            fontWeight: FontWeight.w800,
-            color: Colors.black87,
-          ),
+    child: Container(
+      padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 14),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(16),
+        gradient: LinearGradient(
+          colors: gradient,
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
         ),
-
-        const SizedBox(height: 2),
-
-        Text(
-          label,
-          style: GoogleFonts.nunito(
-            fontSize: 13,
-            fontWeight: FontWeight.w600,
-            color: Colors.black54,
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.05),
+            blurRadius: 8,
+            offset: const Offset(0, 4),
           ),
-        ),
-      ],
+        ],
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(icon, size: 24, color: iconColor),
+          const SizedBox(height: 10),
+          Text(
+            value,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: GoogleFonts.nunito(
+              fontSize: 16,
+              fontWeight: FontWeight.w800,
+              color: Colors.black87,
+            ),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: GoogleFonts.nunito(
+              fontSize: 13,
+              fontWeight: FontWeight.w600,
+              color: Colors.black54,
+            ),
+          ),
+        ],
+      ),
     ),
   );
 }

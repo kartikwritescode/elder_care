@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
@@ -6,7 +7,10 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../../core/models/user_model.dart';
 import '../../../core/services/cache_service.dart';
+import '../../../core/services/location_realtime_manager.dart';
+import '../../../core/services/native_geofence_service.dart';
 import '../../auth/controllers/auth_controller.dart';
+import '../../caregiver/controllers/location_controller.dart';
 
 class LinkedUsersController extends GetxController {
   final AuthController auth = Get.find<AuthController>();
@@ -187,7 +191,9 @@ class LinkedUsersController extends GetxController {
         ),
       ),
       barrierColor: Colors.black.withValues(alpha: 0.35),
-    );
+    ).whenComplete(() {
+      careIdController.dispose();
+    });
   }
 
 
@@ -234,7 +240,7 @@ class LinkedUsersController extends GetxController {
       await fetchLinkedUsers();
 
     } catch (e) {
-      print("addLinkedUser error: $e");
+      if (kDebugMode) debugPrint("addLinkedUser error: $e");
       Get.snackbar("Error", "Could not link user.");
     } finally {
       isLoading.value = false;
@@ -285,7 +291,7 @@ class LinkedUsersController extends GetxController {
 
         final receivers = await supabase
             .from('users')
-            .select()
+            .select('id, full_name, role, care_id, profile_image, phone')
             .inFilter('id', receiverIds);
 
         freshList = receivers.map((e) => UserModel.fromJson(e)).toList();
@@ -306,7 +312,7 @@ class LinkedUsersController extends GetxController {
 
         final caregivers = await supabase
             .from('users')
-            .select()
+            .select('id, full_name, role, care_id, profile_image, phone')
             .inFilter('id', caregiverIds);
 
         freshList = caregivers.map((e) => UserModel.fromJson(e)).toList();
@@ -322,36 +328,136 @@ class LinkedUsersController extends GetxController {
   }
 
   // ----------------------------------------------------------
-  // REMOVE LINK
+  // REMOVE LINK (with confirmation, verified delete, cache & tracking teardown)
   // ----------------------------------------------------------
   Future<void> removeLink(UserModel user) async {
-    try {
-      final currentUser = auth.user.value;
-      if (currentUser == null) return;
+    final currentUser = auth.user.value;
+    if (currentUser == null) return;
 
+    final confirmed = await Get.dialog<bool>(
+      Dialog(
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(22),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                "Remove Link?",
+                style: GoogleFonts.nunito(
+                  fontSize: 20,
+                  fontWeight: FontWeight.w800,
+                  color: Colors.black87,
+                ),
+              ),
+              const SizedBox(height: 10),
+              Text(
+                "Are you sure you want to unlink ${user.fullName ?? 'this user'}?",
+                textAlign: TextAlign.center,
+                style: GoogleFonts.nunito(
+                  fontSize: 14,
+                  color: Colors.black54,
+                ),
+              ),
+              const SizedBox(height: 20),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextButton(
+                      onPressed: () => Get.back(result: false),
+                      child: Text(
+                        "Cancel",
+                        style: GoogleFonts.nunito(
+                          color: Colors.black54,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: ElevatedButton(
+                      onPressed: () => Get.back(result: true),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: Colors.redAccent,
+                        padding: const EdgeInsets.symmetric(vertical: 12),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                      ),
+                      child: Text(
+                        "Remove",
+                        style: GoogleFonts.nunito(
+                          color: Colors.white,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+      barrierDismissible: true,
+    );
+
+    if (confirmed != true) return;
+
+    try {
       isLoading.value = true;
 
+      final List<dynamic> deletedRows;
       if (currentUser.role == "caregiver") {
-        await supabase
+        deletedRows = await supabase
             .from('care_links')
             .delete()
             .eq('caregiver_id', currentUser.id)
             .eq('receiver_id', user.id)
-            .select();
+            .select('caregiver_id, receiver_id');
       } else {
-        await supabase
+        deletedRows = await supabase
             .from('care_links')
             .delete()
             .eq('receiver_id', currentUser.id)
             .eq('caregiver_id', user.id)
-            .select();
+            .select('caregiver_id, receiver_id');
       }
 
-      await fetchLinkedUsers();
-      Get.snackbar("Removed", "User unlinked successfully.");
+      if (deletedRows.isEmpty) {
+        Get.snackbar("Error", "Link could not be removed or was already deleted.");
+        return;
+      }
 
+      // Tear down realtime subscriptions / location controller / geofence for unlinked user.
+      if (currentUser.role == "caregiver") {
+        if (Get.isRegistered<LocationController>(tag: user.id)) {
+          Get.delete<LocationController>(tag: user.id, force: true);
+        }
+        LocationRealtimeManager.instance.clearAll();
+      } else {
+        await NativeGeofenceService.removeGeofence();
+      }
+
+      // Invalidate stale link caches and refresh linked list.
+      final linkKey = CacheService.userKey(currentUser.id, 'has_link');
+      final linkedUsersKey = CacheService.userKey(currentUser.id, 'linked_users');
+      await CacheService.instance.remove(linkKey);
+      await CacheService.instance.remove(linkedUsersKey);
+
+      await fetchLinkedUsers();
+      await CacheService.instance.set(linkKey, linkedUsers.isNotEmpty);
+
+      if (currentUser.role != "caregiver" && linkedUsers.isEmpty) {
+        await NativeGeofenceService.clearOnLogout();
+      }
+
+      Get.snackbar("Removed", "User unlinked successfully.");
     } catch (e) {
-      print("removeLink error: $e");
+      debugPrint("removeLink error: $e");
       Get.snackbar("Error", "Could not remove link.");
     } finally {
       isLoading.value = false;
