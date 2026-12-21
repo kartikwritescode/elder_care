@@ -1,14 +1,36 @@
 import '../../auth/controllers/auth_controller.dart';
+import '../../caregiver/controllers/care_link_controller.dart';
 import '../../dashboard/views/main_scaffold.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
 
-class CareIdDisplayScreen extends StatelessWidget {
+class CareIdDisplayScreen extends StatefulWidget {
   final String careId;
 
-  const CareIdDisplayScreen({Key? key, required this.careId}) : super(key: key);
+  const CareIdDisplayScreen({super.key, required this.careId});
+
+  @override
+  State<CareIdDisplayScreen> createState() => _CareIdDisplayScreenState();
+}
+
+class _CareIdDisplayScreenState extends State<CareIdDisplayScreen> {
+  late final CareLinkController _careLinkController;
+
+  @override
+  void initState() {
+    super.initState();
+    _careLinkController = Get.isRegistered<CareLinkController>()
+        ? Get.find<CareLinkController>()
+        : Get.put(CareLinkController(), permanent: true);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_careLinkController.activeInvite.value == null) {
+        _careLinkController.createInvite();
+      }
+      _careLinkController.fetchPendingConsents();
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -74,9 +96,9 @@ class CareIdDisplayScreen extends StatelessWidget {
             SizedBox(height: h * 0.015),
 
             Text(
-              "Your Unique Care ID",
+              "Your One-Time Invite Code",
               style: GoogleFonts.nunito(
-                fontSize: w * 0.07,
+                fontSize: w * 0.068,
                 fontWeight: FontWeight.w800,
                 color: Colors.black87,
               ),
@@ -86,60 +108,129 @@ class CareIdDisplayScreen extends StatelessWidget {
             SizedBox(height: h * 0.01),
 
             Text(
-              "Share this ID with your caregiver to link your account.",
+              "Share this single-use code with your caregiver. It expires in 30 minutes and requires your approval.",
               style: GoogleFonts.nunito(
-                fontSize: w * 0.04,
+                fontSize: w * 0.037,
                 color: Colors.black54,
               ),
               textAlign: TextAlign.center,
             ),
 
-            SizedBox(height: h * 0.05),
+            SizedBox(height: h * 0.035),
 
-            /// CARD — SAME STYLE AS LOGIN CARD
-            GestureDetector(
-              onTap: () {
-                Clipboard.setData(ClipboardData(text: careId));
-                Get.snackbar("Copied!", "Care ID copied to clipboard.",
-                    snackPosition: SnackPosition.BOTTOM);
-              },
-
-              child: Card(
-                elevation: 12,
-                shadowColor: Colors.black26,
-                color: Colors.white.withAlpha(120),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(w * 0.06),
-                ),
-
-                child: Padding(
-                  padding: EdgeInsets.symmetric(
-                    horizontal: w * 0.1,
-                    vertical: h * 0.035,
+            /// INVITE CODE CARD
+            Obx(() {
+              final invite = _careLinkController.activeInvite.value;
+              final displayCode = invite?.formattedCode ?? 'Generating...';
+              return GestureDetector(
+                onTap: invite == null
+                    ? null
+                    : () {
+                        Clipboard.setData(ClipboardData(text: invite.code));
+                        Get.snackbar("Copied!", "Invite code copied to clipboard.",
+                            snackPosition: SnackPosition.BOTTOM);
+                      },
+                child: Card(
+                  elevation: 12,
+                  shadowColor: Colors.black26,
+                  color: Colors.white.withAlpha(120),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(w * 0.06),
                   ),
-
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Text(
-                        careId,
-                        style: GoogleFonts.nunito(
-                          fontSize: w * 0.09,
-                          fontWeight: FontWeight.bold,
-                          color: const Color(0xFF7AB7A7), // MATCH LOGIN THEME
-                          letterSpacing: 4,
+                  child: Padding(
+                    padding: EdgeInsets.symmetric(
+                      horizontal: w * 0.06,
+                      vertical: h * 0.03,
+                    ),
+                    child: Column(
+                      children: [
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Flexible(
+                              child: Text(
+                                displayCode,
+                                style: GoogleFonts.nunito(
+                                  fontSize: w * 0.06,
+                                  fontWeight: FontWeight.bold,
+                                  color: const Color(0xFF7AB7A7),
+                                  letterSpacing: 2,
+                                ),
+                              ),
+                            ),
+                            if (invite != null) ...[
+                              SizedBox(width: w * 0.03),
+                              Icon(Icons.copy,
+                                  color: Colors.grey.shade600, size: w * 0.06),
+                            ],
+                          ],
                         ),
-                      ),
-                      SizedBox(width: w * 0.04),
-                      Icon(Icons.copy,
-                          color: Colors.grey.shade600, size: w * 0.065)
-                    ],
+                        const SizedBox(height: 8),
+                        TextButton.icon(
+                          onPressed: _careLinkController.isLoading.value
+                              ? null
+                              : () => _careLinkController.createInvite(),
+                          icon: const Icon(Icons.refresh, size: 18),
+                          label: const Text("Generate New Code"),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
-              ),
-            ),
+              );
+            }),
 
-            SizedBox(height: h * 0.06),
+            SizedBox(height: h * 0.025),
+
+            Obx(() {
+              final requests = _careLinkController.pendingConsents;
+              if (requests.isEmpty) {
+                return TextButton.icon(
+                  onPressed: () => _careLinkController.fetchPendingConsents(),
+                  icon: const Icon(Icons.sync, size: 18),
+                  label: const Text("Check for caregiver requests"),
+                );
+              }
+              return Column(
+                children: requests.map((req) {
+                  return Card(
+                    margin: const EdgeInsets.only(bottom: 10),
+                    child: ListTile(
+                      title: Text("${req.caregiverName} wants to connect"),
+                      subtitle: const Text("Approve only if you trust this person."),
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          IconButton(
+                            tooltip: 'Reject',
+                            icon: const Icon(Icons.close, color: Colors.redAccent),
+                            onPressed: () => _careLinkController.respondToConsent(
+                              req.consentId,
+                              approve: false,
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: 'Approve',
+                            icon: const Icon(Icons.check_circle, color: Colors.green),
+                            onPressed: () async {
+                              final ok = await _careLinkController.respondToConsent(
+                                req.consentId,
+                                approve: true,
+                              );
+                              if (ok) {
+                                Get.offAll(() => const MainScaffold());
+                              }
+                            },
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                }).toList(),
+              );
+            }),
+
+            SizedBox(height: h * 0.03),
 
             /// BUTTON (SAME STYLE AS LOGIN BUTTON)
             SizedBox(

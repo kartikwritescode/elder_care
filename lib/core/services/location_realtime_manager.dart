@@ -152,7 +152,10 @@ class LocationRealtimeManager {
     entry.isSubscribing = true;
     final channelName = 'tracking:${entry.receiverId}';
     try {
-      final channel = _client.channel(channelName);
+      final channel = _client.channel(
+        channelName,
+        opts: const RealtimeChannelConfig(private: true),
+      );
       entry.channel = channel;
 
       channel

@@ -82,7 +82,7 @@ class CaregiverDashboardController extends GetxController {
 
 
     final uid = supabase.auth.currentUser?.id;
-    debugPrint("🔗 Auth UID used for care_links query: $uid");
+    if (kDebugMode) debugPrint("🔗 Auth UID used for care_links query: $uid");
 
     syncFcmToken();
 
@@ -196,7 +196,7 @@ class CaregiverDashboardController extends GetxController {
     isLoading.value = true;
 
     final uid = supabase.auth.currentUser?.id;
-    debugPrint("👤 Caregiver UID: $uid");
+    if (kDebugMode) debugPrint("👤 Caregiver UID: $uid");
 
     if (uid == null) {
       name.value = "User not logged in";
@@ -267,7 +267,7 @@ class CaregiverDashboardController extends GetxController {
         ? Get.find<UserRepository>()
         : UserRepository();
 
-    final user = await userRepo.getUser(receiverId.value);
+    final user = await userRepo.getLinkedPartnerProfile(receiverId.value);
 
     name.value = user?.fullName ?? "Unknown Receiver";
     profileUrl.value = user?.profileImage ?? "";
@@ -292,7 +292,7 @@ class CaregiverDashboardController extends GetxController {
           .limit(1)
           .maybeSingle();
 
-      debugPrint('fetchLatestLocation raw: $row');
+      if (kDebugMode) debugPrint('fetchLatestLocation raw: $row');
 
       if (row == null) {
         // no location: still allow UI to load
@@ -351,7 +351,9 @@ class CaregiverDashboardController extends GetxController {
     _unsubscribeLocation = LocationRealtimeManager.instance.subscribe(
       receiverId.value,
       (update) {
-        debugPrint("📡 Broadcast location received: ${update.latitude}, ${update.longitude}");
+        if (kDebugMode) {
+          debugPrint("📡 Broadcast location received: ${update.latitude}, ${update.longitude}");
+        }
         lat.value = update.latitude;
         lng.value = update.longitude;
         lastLocationUpdate.value = update.updatedAt;

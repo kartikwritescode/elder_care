@@ -67,21 +67,57 @@ class CareLinkScreen extends StatelessWidget {
                       ),
                       SizedBox(height: h * 0.01),
                       Text(
-                        "Enter the 6-digit Care ID shared with you.",
+                        "Enter the 12-character invite code from your care receiver.",
                         textAlign: TextAlign.center,
                         style: TextStyle(
                           fontSize: w * 0.04,
                           color: Colors.black54,
                         ),
                       ),
-                      SizedBox(height: h * 0.06),
-                      OtpInputRow(
-                        width: w,
-                        onChanged: (value) {
-                          controller.careIdController.text = value;
-                        },
+                      SizedBox(height: h * 0.05),
+                      TextField(
+                        controller: controller.careIdController,
+                        textCapitalization: TextCapitalization.characters,
+                        textAlign: TextAlign.center,
+                        maxLength: 14, // allows XXXX-XXXX-XXXX
+                        style: TextStyle(
+                          fontSize: w * 0.055,
+                          fontWeight: FontWeight.bold,
+                          letterSpacing: 2,
+                          color: Colors.black87,
+                        ),
+                        decoration: InputDecoration(
+                          hintText: "XXXX-XXXX-XXXX",
+                          counterText: "",
+                          filled: true,
+                          fillColor: Colors.white,
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 16,
+                            vertical: 18,
+                          ),
+                          enabledBorder: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(14),
+                            borderSide: BorderSide(color: Colors.grey.shade300),
+                          ),
+                          focusedBorder: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(14),
+                            borderSide: BorderSide(
+                              color: Colors.teal.shade300,
+                              width: 2,
+                            ),
+                          ),
+                        ),
                       ),
-                      SizedBox(height: h * 0.06),
+                      SizedBox(height: h * 0.02),
+                      Text(
+                        "For safety, the care receiver must approve your request before you can connect.",
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontSize: w * 0.033,
+                          color: Colors.black45,
+                        ),
+                      ),
+                      SizedBox(height: h * 0.04),
                       Obx(
                         () => ElevatedButton(
                           onPressed: controller.isLoading.value
@@ -106,13 +142,24 @@ class CareLinkScreen extends StatelessWidget {
                                   ),
                                 )
                               : Text(
-                                  "Link Now",
+                                  "Send Link Request",
                                   style: TextStyle(
                                     fontSize: w * 0.048,
                                     fontWeight: FontWeight.bold,
                                   ),
                                 ),
                         ),
+                      ),
+                      SizedBox(height: h * 0.02),
+                      TextButton(
+                        onPressed: () {
+                          final uid = controller.supabase.auth.currentUser?.id;
+                          if (uid != null && Get.isRegistered<AuthController>()) {
+                            Get.find<AuthController>()
+                                .fetchRoleAndNavigate(uid, forceRemote: true);
+                          }
+                        },
+                        child: const Text("I've been approved — check status"),
                       ),
                     ],
                   ),

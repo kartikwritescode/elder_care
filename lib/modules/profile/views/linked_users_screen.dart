@@ -35,8 +35,21 @@ class LinkedUsersScreen extends StatelessWidget {
         ),
         actions: [
           IconButton(
-            icon: Icon(Icons.add, color: Colors.black, size: 28),
-            onPressed: () => controller.showAddDialog(),
+            tooltip: auth.user.value?.role == 'receiver'
+                ? 'Generate Invite Code'
+                : 'Add Care Receiver',
+            icon: Icon(
+              auth.user.value?.role == 'receiver' ? Icons.qr_code_2 : Icons.add,
+              color: Colors.black,
+              size: 28,
+            ),
+            onPressed: () {
+              if (auth.user.value?.role == 'receiver') {
+                controller.showCreateInviteDialog();
+              } else {
+                controller.showAddDialog();
+              }
+            },
           ),
         ],
       ),
@@ -48,7 +61,7 @@ class LinkedUsersScreen extends StatelessWidget {
           );
         }
 
-        if (controller.linkedUsers.isEmpty) {
+        if (controller.linkedUsers.isEmpty && controller.pendingConsents.isEmpty) {
           return Center(
             child: Text(
               "No linked users found.",
@@ -60,13 +73,50 @@ class LinkedUsersScreen extends StatelessWidget {
           );
         }
 
-        return ListView.builder(
+        return ListView(
           padding: EdgeInsets.symmetric(horizontal: w * 0.05, vertical: h * 0.015),
-          itemCount: controller.linkedUsers.length,
-          itemBuilder: (_, index) {
-            final UserModel user = controller.linkedUsers[index];
-
-            return Container(
+          children: [
+            if (controller.pendingConsents.isNotEmpty) ...[
+              Text(
+                "Pending Requests",
+                style: GoogleFonts.nunito(
+                  fontSize: w * 0.042,
+                  fontWeight: FontWeight.w800,
+                  color: Colors.black87,
+                ),
+              ),
+              const SizedBox(height: 8),
+              ...controller.pendingConsents.map((req) => Card(
+                margin: const EdgeInsets.only(bottom: 12),
+                child: ListTile(
+                  title: Text("${req.caregiverName} wants to connect"),
+                  subtitle: const Text("Approve only if you trust this person."),
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      IconButton(
+                        tooltip: 'Reject',
+                        icon: const Icon(Icons.close, color: Colors.redAccent),
+                        onPressed: () => controller.respondToConsent(
+                          req.consentId,
+                          approve: false,
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: 'Approve',
+                        icon: const Icon(Icons.check_circle, color: Colors.green),
+                        onPressed: () => controller.respondToConsent(
+                          req.consentId,
+                          approve: true,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              )),
+              const SizedBox(height: 12),
+            ],
+            ...controller.linkedUsers.map((UserModel user) => Container(
               margin: EdgeInsets.only(bottom: h * 0.02),
               padding: EdgeInsets.all(w * 0.04),
               decoration: BoxDecoration(
@@ -107,10 +157,11 @@ class LinkedUsersScreen extends StatelessWidget {
                         ),
                         SizedBox(height: 4),
                         Text(
-                          "Care ID: ${user.careId ?? '-'}",
+                          (user.role ?? 'linked').toUpperCase(),
                           style: GoogleFonts.nunito(
                             color: Colors.black54,
-                            fontSize: w * 0.034,
+                            fontSize: w * 0.032,
+                            fontWeight: FontWeight.w600,
                           ),
                         ),
                       ],
@@ -124,8 +175,8 @@ class LinkedUsersScreen extends StatelessWidget {
                   ),
                 ],
               ),
-            );
-          },
+            )),
+          ],
         );
       }),
     );

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import '../../../core/repositories/user_repository.dart';
 import '../../../core/services/cache_service.dart';
 import '../../auth/controllers/auth_controller.dart';
 import '../../dashboard/controllers/nav_controller.dart';
@@ -151,17 +152,16 @@ class DirectChatResolverController extends GetxController {
 
       partnerId.value = resolvedPartnerId;
 
-      // 3. Fetch partner profile safely with maybeSingle()
-      final partner = await supabase
-          .from('users')
-          .select('full_name, profile_image, phone')
-          .eq('id', resolvedPartnerId)
-          .maybeSingle();
+      // 3. Fetch partner profile via safe RPC (never reads email/care_id/fcm_token)
+      final userRepo = Get.isRegistered<UserRepository>()
+          ? Get.find<UserRepository>()
+          : UserRepository(supabase: supabase);
+      final partner = await userRepo.getLinkedPartnerProfile(resolvedPartnerId);
 
       if (partner != null) {
-        partnerName.value = partner['full_name']?.toString() ?? 'Care Partner';
-        partnerImage.value = partner['profile_image']?.toString();
-        partnerPhone.value = partner['phone']?.toString();
+        partnerName.value = partner.fullName ?? 'Care Partner';
+        partnerImage.value = partner.profileImage;
+        partnerPhone.value = partner.phone;
       } else {
         partnerName.value ??= 'Care Partner';
       }

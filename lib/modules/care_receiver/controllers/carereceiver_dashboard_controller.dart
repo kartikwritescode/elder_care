@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:battery_plus/battery_plus.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:health/health.dart';
@@ -792,7 +793,10 @@ class ReceiverDashboardController extends GetxController {
   void _initTrackingChannel(String userId) {
     if (_trackingChannel != null) return;
     try {
-      _trackingChannel = supabase.channel('tracking:$userId');
+      _trackingChannel = supabase.channel(
+        'tracking:$userId',
+        opts: const RealtimeChannelConfig(private: true),
+      );
       _trackingChannel!.subscribe();
       debugPrint("📡 Tracking broadcast channel subscribed: tracking:$userId");
     } catch (e) {
@@ -1235,7 +1239,7 @@ class ReceiverDashboardController extends GetxController {
     _isSendingSOS = true;
     isSendingSOS.value = true;
 
-    debugPrint("🚨 SEND SOS tapped by ${user.id}");
+    if (kDebugMode) debugPrint("🚨 SEND SOS tapped by ${user.id}");
 
     try {
       // Always request a FRESH high-accuracy GPS fix first for SOS (never stale cache first).
@@ -1262,7 +1266,7 @@ class ReceiverDashboardController extends GetxController {
           ? 'Emergency SOS triggered'
           : 'Emergency SOS triggered (Location unavailable)';
 
-      debugPrint("📍 SOS location: $lat, $lng (valid=$hasLocation)");
+      if (kDebugMode) debugPrint("📍 SOS location: $lat, $lng (valid=$hasLocation)");
 
       await supabase.from('sos_alerts').insert({
         'user_id': user.id,

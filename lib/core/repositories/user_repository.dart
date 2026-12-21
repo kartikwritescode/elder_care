@@ -107,6 +107,34 @@ class UserRepository {
     }
   }
 
+  /// Fetches non-sensitive profile metadata for all actively linked partners
+  /// via the `get_linked_partner_profiles` RPC (never exposes email, care_id, or fcm_token).
+  Future<List<UserModel>> getLinkedPartnerProfiles() async {
+    if (_supabase == null) return const [];
+    try {
+      final res = await _supabase.rpc('get_linked_partner_profiles');
+      if (res is! List) return const [];
+      return res
+          .map((e) => UserModel.fromJson(Map<String, dynamic>.from(e as Map)))
+          .toList();
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint('⚠️ [UserRepository] getLinkedPartnerProfiles error: $e');
+      }
+      return const [];
+    }
+  }
+
+  /// Fetches a single linked partner's safe profile metadata by ID.
+  Future<UserModel?> getLinkedPartnerProfile(String partnerId) async {
+    if (partnerId.isEmpty) return null;
+    final partners = await getLinkedPartnerProfiles();
+    for (final p in partners) {
+      if (p.id == partnerId) return p;
+    }
+    return null;
+  }
+
   /// Clears user profile from cache.
   Future<void> clearUser(String userId) async {
     await _cache.clearUserCache(userId);

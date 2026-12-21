@@ -31,6 +31,19 @@ class NativeAlarmService {
     });
   }
 
+  /// Cancels all scheduled native alarms and clears persisted alarm/ack state
+  /// (called on logout/account switch to prevent cross-account alarm leaks, F-002).
+  static Future<void> clearAllAlarms() async {
+    if (!_isAndroid) return;
+    try {
+      await _channel.invokeMethod('clearAllAlarms');
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint('NativeAlarmService.clearAllAlarms error: $e');
+      }
+    }
+  }
+
   static Future<void> checkBatteryOptimizations() async {
     await _channel.invokeMethod('checkBatteryOptimizations');
   }

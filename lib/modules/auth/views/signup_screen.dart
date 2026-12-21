@@ -121,7 +121,7 @@ class _SignUpScreenState extends State<SignUpScreen> {
                           obscureText: !_isPasswordVisible,
                           validator: (value) {
                             if (value == null || value.trim().isEmpty) return 'Please enter your password';
-                            if (value.trim().length < 6) return 'Password must be at least 6 characters';
+                            if (value.trim().length < 8) return 'Password must be at least 8 characters';
                             return null;
                           },
                           decoration: _inputDecoration(

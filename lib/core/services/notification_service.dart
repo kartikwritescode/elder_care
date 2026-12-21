@@ -90,6 +90,38 @@ class NotificationService {
     _tokenRefreshSub = null;
   }
 
+  /// Clears the server-side FCM token for [userId] and rotates/deletes the
+  /// local FCM registration token so logged-out phones stop receiving pushes (F-002).
+  static Future<void> clearTokenOnLogout(String? userId) async {
+    await cancelTokenRefreshListener();
+    if (userId != null && userId.isNotEmpty) {
+      try {
+        await _supabase.from('users').update({
+          'fcm_token': null,
+          'updated_at': DateTime.now().toUtc().toIso8601String(),
+        }).eq('id', userId);
+      } catch (e) {
+        if (kDebugMode) {
+          debugPrint('⚠️ Failed clearing server fcm_token on logout: $e');
+        }
+      }
+      try {
+        await CacheService.instance.remove(
+          CacheService.userKey(userId, 'fcm_token'),
+        );
+      } catch (_) {}
+    }
+    if (!kIsWeb) {
+      try {
+        await _fcm.deleteToken();
+      } catch (e) {
+        if (kDebugMode) {
+          debugPrint('⚠️ Failed deleting local FCM token on logout: $e');
+        }
+      }
+    }
+  }
+
   static Future<void> _showLocalNotification(RemoteMessage message) async {
     if (kIsWeb) return;
 
@@ -134,7 +166,10 @@ class NotificationService {
     String channelId = 'default_channel';
     String channelName = 'General Notifications';
 
-    if (type == 'chat') {
+    if (type == 'sos' || type == 'alarm_trigger' || type == 'alarm_missed') {
+      channelId = 'alarm_channel';
+      channelName = 'Alarms';
+    } else if (type == 'chat') {
       channelId = 'chat_channel';
       channelName = 'Chat Messages';
     } else if (type == 'mood_update' || type == 'location_alert' || type == 'event_update') {

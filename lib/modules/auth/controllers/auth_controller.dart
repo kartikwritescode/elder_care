@@ -8,6 +8,7 @@ import '../../../core/repositories/user_repository.dart';
 import '../../../core/services/app_image_cache_manager.dart';
 import '../../../core/services/cache_service.dart';
 import '../../../core/services/location_realtime_manager.dart';
+import '../../../core/services/native_alarm_service.dart';
 import '../../../core/services/native_geofence_service.dart';
 import '../../../core/services/notification_service.dart';
 import '../../care_receiver/controllers/activity_controller.dart';
@@ -344,12 +345,13 @@ class AuthController extends GetxController {
           : '';
 
       if (!skipPlatformCalls) {
-        // 1. Stop native Android geofencing & clear stored credentials.
+        // 1. Stop native Android geofencing & scheduled alarms, and clear stored credentials.
         await NativeGeofenceService.clearOnLogout();
+        await NativeAlarmService.clearAllAlarms();
 
-        // 2. Close shared Realtime tracking channels & cancel FCM refresh listener.
+        // 2. Close shared Realtime tracking channels & clear server/local FCM token.
         LocationRealtimeManager.instance.clearAll();
-        await NotificationService.cancelTokenRefreshListener();
+        await NotificationService.clearTokenOnLogout(currentUid);
       } else {
         LocationRealtimeManager.instance.clearAll();
       }
@@ -555,10 +557,10 @@ class AuthController extends GetxController {
 
   /// Setting new password
   Future<void> setNewPassword(String newPassword) async {
-    if (newPassword.isEmpty || newPassword.length < 6) {
+    if (newPassword.isEmpty || newPassword.length < 8) {
       Get.snackbar(
         'Error',
-        'Password must be at least 6 characters.',
+        'Password must be at least 8 characters.',
         snackPosition: SnackPosition.BOTTOM,
         backgroundColor: Colors.red,
         colorText: Colors.white,
@@ -619,7 +621,7 @@ class AuthController extends GetxController {
         throw "User not found. Please log in again.";
       }
 
-      await supabase.from('users').update({'role': role}).eq('id', userId);
+      await supabase.rpc('assign_user_role', params: {'p_role': role});
       await userRepo.clearUser(userId);
 
       await fetchRoleAndNavigate(userId, forceRemote: true);

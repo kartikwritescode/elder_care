@@ -51,6 +51,7 @@ class FcmService {
       data: {
         'type': isCancel ? 'cancel_alarm' : 'schedule_alarm',
         'alarm_id': alarmId,
+        'receiver_id': receiverId,
         'alarm_time': time.millisecondsSinceEpoch.toString(),
         'title': title,
         if (instructions != null) 'instructions': instructions,

@@ -38,6 +38,14 @@ class _MainScaffoldState extends State<MainScaffold> {
   late final List<Widget> caregiverScreens;
   late final List<Widget> receiverScreens;
   final Set<int> _activatedTabs = {0};
+  Worker? _receiverWorker;
+
+  @override
+  void dispose() {
+    _receiverWorker?.dispose();
+    _receiverWorker = null;
+    super.dispose();
+  }
 
   @override
   void initState() {
@@ -100,7 +108,8 @@ class _MainScaffoldState extends State<MainScaffold> {
       }
 
       // Load when receiver gets linked later
-      ever<String?>(caregiverController.receiverId, (rid) {
+      _receiverWorker?.dispose();
+      _receiverWorker = ever<String?>(caregiverController.receiverId, (rid) {
         debugPrint("📡 receiverId changed → $rid");
 
         if (rid == null || rid.isEmpty) {

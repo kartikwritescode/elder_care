@@ -189,6 +189,7 @@ class CloudinaryService {
       final folder = signData['folder'];
       final signature = signData['signature'];
       final publicId = signData['public_id'];
+      final allowedFormats = signData['allowed_formats'];
 
       if (cloudName is! String ||
           apiKey is! String ||
@@ -210,6 +211,9 @@ class CloudinaryService {
         ..fields['signature'] = signature
         ..files.add(await http.MultipartFile.fromPath('file', imageFile.path));
 
+      if (allowedFormats is String && allowedFormats.isNotEmpty) {
+        request.fields['allowed_formats'] = allowedFormats;
+      }
       if (publicId is String && publicId.isNotEmpty) {
         request.fields['public_id'] = publicId;
       }

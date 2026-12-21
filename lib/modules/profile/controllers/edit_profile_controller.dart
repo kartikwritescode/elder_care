@@ -1,8 +1,8 @@
 import 'dart:async';
 import 'dart:io';
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../../../core/services/cloudinary_service.dart';
@@ -64,13 +64,19 @@ class EditProfileController extends GetxController {
   }
 
   // ---------------------------------------------------------
-  // PICK IMAGE (FilePicker)
+  // PICK IMAGE (ImagePicker — avoids file_picker CVE-2026-38093)
   // ---------------------------------------------------------
   Future<void> pickImage() async {
-    final result = await FilePicker.platform.pickFiles(type: FileType.image);
+    final picker = ImagePicker();
+    final picked = await picker.pickImage(
+      source: ImageSource.gallery,
+      maxWidth: 1024,
+      maxHeight: 1024,
+      imageQuality: 85,
+    );
 
-    if (result != null && result.files.single.path != null) {
-      final file = File(result.files.single.path!);
+    if (picked != null && picked.path.isNotEmpty) {
+      final file = File(picked.path);
       selectedImage.value = file;
       imagePreview.value = file.path;
     }
