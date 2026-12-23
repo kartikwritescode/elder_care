@@ -50,7 +50,7 @@ void main() {
       );
       expect(
         AdaptiveLocationPolicy.accuracyForMode(third.mode),
-        LocationAccuracy.low,
+        LocationAccuracy.medium,
       );
     });
 

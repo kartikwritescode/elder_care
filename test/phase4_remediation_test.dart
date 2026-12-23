@@ -151,6 +151,59 @@ void main() {
       await tester.pumpAndSettle();
       expect(isSubmitting.value, false);
     });
+
+    testWidgets('auto-closes smoothly on mood tap without waiting for submit', (tester) async {
+      final selectedMood = 'neutral'.obs;
+      final isSubmitting = false.obs;
+      String? submittedMood;
+      String? observedPrevMood;
+      int closeCalls = 0;
+      final completer = Completer<void>();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: MoodDialogContent(
+              showAnimation: false,
+              moodOptions: const [
+                {'key': 'happy', 'emoji': '😃'},
+                {'key': 'neutral', 'emoji': '😐'},
+              ],
+              selectedMood: selectedMood,
+              isSubmitting: isSubmitting,
+              onSubmit: (mood) async {
+                observedPrevMood = selectedMood.value;
+                submittedMood = mood;
+                isSubmitting.value = true;
+                await completer.future;
+                isSubmitting.value = false;
+              },
+              onClose: () {
+                closeCalls++;
+              },
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('😃'));
+      await tester.pump();
+
+      expect(submittedMood, 'happy');
+      // Ensures onSubmit can snapshot the previous mood before optimistic update.
+      expect(observedPrevMood, 'neutral');
+      expect(closeCalls, 0);
+
+      // Advance past the brief visual feedback delay while submit is STILL pending.
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(closeCalls, 1);
+
+      // Complete pending submit and ensure no errors or duplicate close calls.
+      completer.complete();
+      await tester.pumpAndSettle();
+      expect(closeCalls, 1);
+      expect(isSubmitting.value, false);
+    });
   });
 
   group('CareLinkScreen OTP controller disposal', () {

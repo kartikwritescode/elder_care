@@ -126,5 +126,64 @@ void main() {
         true,
       );
     });
+
+    test('shouldPersistTokenForSession heals token once per session and skips duplicate same-session writes', () {
+      // First sync of session writes even when disk cache already matches.
+      expect(
+        NotificationService.shouldPersistTokenForSession(
+          userId: 'u1',
+          incomingToken: 'tok1',
+          cachedToken: 'tok1',
+          sessionSyncedUserId: null,
+          sessionSyncedToken: null,
+        ),
+        true,
+      );
+      // Same session + same token + same cache skips redundant DB write.
+      expect(
+        NotificationService.shouldPersistTokenForSession(
+          userId: 'u1',
+          incomingToken: 'tok1',
+          cachedToken: 'tok1',
+          sessionSyncedUserId: 'u1',
+          sessionSyncedToken: 'tok1',
+        ),
+        false,
+      );
+      // Force always writes (e.g. after permission newly granted or token refresh).
+      expect(
+        NotificationService.shouldPersistTokenForSession(
+          userId: 'u1',
+          incomingToken: 'tok1',
+          cachedToken: 'tok1',
+          sessionSyncedUserId: 'u1',
+          sessionSyncedToken: 'tok1',
+          force: true,
+        ),
+        true,
+      );
+      // Different user on same device writes.
+      expect(
+        NotificationService.shouldPersistTokenForSession(
+          userId: 'u2',
+          incomingToken: 'tok1',
+          cachedToken: 'tok1',
+          sessionSyncedUserId: 'u1',
+          sessionSyncedToken: 'tok1',
+        ),
+        true,
+      );
+      // Rotated token writes.
+      expect(
+        NotificationService.shouldPersistTokenForSession(
+          userId: 'u1',
+          incomingToken: 'tok2',
+          cachedToken: 'tok1',
+          sessionSyncedUserId: 'u1',
+          sessionSyncedToken: 'tok1',
+        ),
+        true,
+      );
+    });
   });
 }
