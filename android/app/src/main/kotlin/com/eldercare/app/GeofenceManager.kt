@@ -1,4 +1,4 @@
-package com.example.elder_care
+package com.eldercare.app
 
 import android.Manifest
 import android.app.PendingIntent
@@ -21,7 +21,7 @@ import com.google.android.gms.location.LocationServices
 object GeofenceManager {
     private const val TAG = "GeofenceManager"
     private const val REQUEST_CODE = 40921
-    private const val GEOFENCE_ACTION = "com.example.elder_care.ACTION_GEOFENCE_TRANSITION"
+    private const val GEOFENCE_ACTION = "com.eldercare.app.ACTION_GEOFENCE_TRANSITION"
     private const val REQUEST_ID_PREFIX = "eldercare_safe_zone_"
     private const val LOITERING_DELAY_MS = 60_000 // 1 minute dwell confirmation
     private const val NOTIFICATION_RESPONSIVENESS_MS = 15_000 // Battery-friendly responsiveness
@@ -123,7 +123,7 @@ object GeofenceManager {
             !radiusMeters.isFinite() ||
             radiusMeters <= 0f
         ) {
-            Log.w(TAG, "Invalid geofence config rejected: lat=$latitude lng=$longitude r=$radiusMeters")
+            Log.w(TAG, "Invalid geofence config rejected: r=$radiusMeters")
             onComplete?.invoke(STATUS_INVALID_CONFIG, "Invalid geofence coordinates or radius")
             return
         }
@@ -131,7 +131,7 @@ object GeofenceManager {
         // Guard against cross-account registration if another user is logged in.
         val activeUserId = GeofencePrefs.getAuthUserId(appContext)
         if (!activeUserId.isNullOrEmpty() && activeUserId != receiverId) {
-            Log.w(TAG, "Ignoring geofence registration for non-active user $receiverId")
+            Log.w(TAG, "Ignoring geofence registration for non-active user")
             onComplete?.invoke(STATUS_INVALID_CONFIG, "Geofence does not match active user")
             return
         }
@@ -251,7 +251,7 @@ object GeofenceManager {
             return
         }
 
-        Log.i(TAG, "Restoring persisted geofence ${config.geofenceId} for receiver ${config.receiverId}")
+        Log.i(TAG, "Restoring persisted geofence config")
         registerOrUpdate(
             context = appContext,
             geofenceId = config.geofenceId,
@@ -270,6 +270,7 @@ object GeofenceManager {
         val client = getClient(appContext)
         val pendingIntent = getPendingIntent(appContext)
 
+        HeartbeatWorker.cancel(appContext)
         GeofencePrefs.clearAllOnLogout(appContext)
 
         client.removeGeofences(pendingIntent)

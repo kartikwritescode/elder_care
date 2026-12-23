@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!-- Location Permissions -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
@@ -97,7 +98,7 @@
             android:turnScreenOn="true"
             android:launchMode="singleInstance"
             android:excludeFromRecents="true"
-            android:taskAffinity="com.example.elder_care.alarm"
+            android:taskAffinity="com.eldercare.app.alarm"
             android:exported="false"
             android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
         </activity>
@@ -141,21 +142,31 @@
             android:enabled="true"
             android:exported="false" />
 
-        <!-- Boot Receiver: System-wide events -->
+        <!-- Boot Receiver: Direct Boot + System-wide alarm recovery events -->
         <receiver
             android:name=".AlarmBootReceiver"
             android:enabled="true"
-            android:exported="true">
+            android:exported="true"
+            android:directBootAware="true">
             <intent-filter>
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
                 <action android:name="android.intent.action.TIME_SET" />
                 <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+                <action android:name="android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED" />
                 <action android:name="android.intent.action.QUICKBOOT_POWERON" />
                 <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </receiver>
+
+        <!-- Remove unused Geolocator foreground location service so merged manifest
+             never declares foregroundServiceType="location" without Play Console approval.
+             Background Safe Zone monitoring uses Play Services GeofencingClient instead. -->
+        <service
+            android:name="com.baseflow.geolocator.GeolocatorLocationService"
+            tools:node="remove" />
 
     </application>
 

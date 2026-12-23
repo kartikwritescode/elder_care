@@ -1,4 +1,4 @@
-package com.example.elder_care
+package com.eldercare.app
 
 import android.content.Context
 import android.content.SharedPreferences
@@ -396,7 +396,22 @@ object GeofencePrefs {
             JSONArray()
         }
 
-        existing.put(eventJson)
+        // Ensure every queued event carries a stable ID so ack-after-upload works cleanly.
+        if (!eventJson.has("event_id") || eventJson.optString("event_id").isBlank()) {
+            eventJson.put("event_id", java.util.UUID.randomUUID().toString())
+        }
+        val newEventId = eventJson.optString("event_id")
+        var alreadyQueued = false
+        for (i in 0 until existing.length()) {
+            val item = existing.optJSONObject(i)
+            if (item != null && item.optString("event_id") == newEventId) {
+                alreadyQueued = true
+                break
+            }
+        }
+        if (!alreadyQueued) {
+            existing.put(eventJson)
+        }
 
         // Keep queue bounded to the newest MAX_PENDING_EVENTS entries.
         val trimmed = JSONArray()
@@ -416,10 +431,58 @@ object GeofencePrefs {
         }
     }
 
-    fun consumePendingEvents(context: Context): String {
+    /**
+     * Non-destructively reads queued events so callers only delete events via
+     * [ackPendingEvents] AFTER remote upload succeeds.
+     */
+    fun peekPendingEvents(context: Context): String {
         val p = prefs(context)
-        val raw = p.getString(KEY_PENDING_EVENTS, "[]") ?: "[]"
-        p.edit().remove(KEY_PENDING_EVENTS).apply()
+        val existing = try {
+            JSONArray(p.getString(KEY_PENDING_EVENTS, "[]"))
+        } catch (_: Exception) {
+            JSONArray()
+        }
+        var mutated = false
+        for (i in 0 until existing.length()) {
+            val obj = existing.optJSONObject(i) ?: continue
+            if (!obj.has("event_id") || obj.optString("event_id").isBlank()) {
+                obj.put("event_id", java.util.UUID.randomUUID().toString())
+                mutated = true
+            }
+        }
+        if (mutated) {
+            p.edit().putString(KEY_PENDING_EVENTS, existing.toString()).apply()
+        }
+        return existing.toString()
+    }
+
+    /** Removes only queued events whose `event_id` is in [ackedIds]. */
+    fun ackPendingEvents(context: Context, ackedIds: Set<String>) {
+        if (ackedIds.isEmpty()) return
+        val p = prefs(context)
+        val existing = try {
+            JSONArray(p.getString(KEY_PENDING_EVENTS, "[]"))
+        } catch (_: Exception) {
+            JSONArray()
+        }
+        val remaining = JSONArray()
+        for (i in 0 until existing.length()) {
+            val obj = existing.optJSONObject(i) ?: continue
+            val id = obj.optString("event_id")
+            if (id.isBlank() || !ackedIds.contains(id)) {
+                remaining.put(obj)
+            }
+        }
+        if (remaining.length() == 0) {
+            p.edit().remove(KEY_PENDING_EVENTS).apply()
+        } else {
+            p.edit().putString(KEY_PENDING_EVENTS, remaining.toString()).apply()
+        }
+    }
+
+    fun consumePendingEvents(context: Context): String {
+        val raw = peekPendingEvents(context)
+        prefs(context).edit().remove(KEY_PENDING_EVENTS).apply()
         return raw
     }
 

@@ -10,4 +10,7 @@
     <string name="alarm_action_take_now">TAKE NOW</string>
     <string name="alarm_action_snooze">SNOOZE</string>
     <string name="alarm_action_dismiss">DISMISS</string>
+    <string name="alarm_emergency_sos_title">EMERGENCY ALERT (SOS)</string>
+    <string name="alarm_default_task_reminder">Task Reminder</string>
+    <string name="alarm_snoozed_prefix">Snoozed: %1$s</string>
 </resources>

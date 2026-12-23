@@ -1,4 +1,4 @@
-package com.example.elder_care
+package com.eldercare.app
 
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -92,7 +92,22 @@ class GeofenceBroadcastReceiver : BroadcastReceiver() {
             return
         }
 
-        // Deduplicate repeated transitions.
+        // Accuracy filter (GEO-04): reject coarse/cell-tower fixes (e.g., 500 m) that cause false transitions.
+        if (triggeringLocation != null && triggeringLocation.hasAccuracy()) {
+            val maxAcc = minOf(
+                MAX_ACCEPTABLE_ACCURACY_METERS,
+                maxOf(50f, config.radiusMeters * 0.5f)
+            )
+            if (triggeringLocation.accuracy > maxAcc) {
+                Log.w(
+                    TAG,
+                    "Ignoring low-accuracy geofence $transitionName (acc=${triggeringLocation.accuracy}m > max=${maxAcc}m)."
+                )
+                return
+            }
+        }
+
+        // Deduplicate repeated transitions & edge bounce storms.
         val lastTransition = GeofencePrefs.getLastTransition(appContext)
         val lastTransitionAt = GeofencePrefs.getLastTransitionAt(appContext)
         val wasOutside = GeofencePrefs.isCurrentlyOutside(appContext)
@@ -105,6 +120,16 @@ class GeofenceBroadcastReceiver : BroadcastReceiver() {
             return
         }
 
+        val isRapidBounce =
+            lastTransition != null &&
+                lastTransition != transitionName &&
+                (nowMs - lastTransitionAt) < BOUNCE_COOLDOWN_MS
+
+        if (isRapidBounce && (transitionName == "EXIT" || transitionName == "ENTER")) {
+            Log.d(TAG, "Ignoring rapid $lastTransition -> $transitionName edge bounce within cooldown.")
+            return
+        }
+
         val shouldAlertCaregiver: Boolean
         val isNowOutside: Boolean
         val alertTitle: String
@@ -112,12 +137,8 @@ class GeofenceBroadcastReceiver : BroadcastReceiver() {
 
         when (transitionName) {
             "EXIT" -> {
-                if (wasOutside && (nowMs - GeofencePrefs.getLastAlertSentAt(appContext)) < EXIT_ALERT_COOLDOWN_MS) {
-                    Log.d(TAG, "Receiver already marked outside within cooldown; skipping duplicate EXIT alert.")
-                    shouldAlertCaregiver = false
-                } else {
-                    shouldAlertCaregiver = true
-                }
+                // Strictly ONE exit alert per exit (never re-alert while already marked outside).
+                shouldAlertCaregiver = !wasOutside
                 isNowOutside = true
                 alertTitle = "Safe Zone Alert!"
                 alertBody = "The receiver has left the safe zone."
@@ -147,6 +168,7 @@ class GeofenceBroadcastReceiver : BroadcastReceiver() {
 
         val isoTimestamp = formatUtcIso(eventTimeMs)
         val eventPayload = JSONObject().apply {
+            put("event_id", java.util.UUID.randomUUID().toString())
             put("geofence_id", config.geofenceId)
             put("receiver_id", config.receiverId)
             put("transition", transitionName)
@@ -156,6 +178,9 @@ class GeofenceBroadcastReceiver : BroadcastReceiver() {
             if (triggeringLocation != null) {
                 put("latitude", triggeringLocation.latitude)
                 put("longitude", triggeringLocation.longitude)
+                if (triggeringLocation.hasAccuracy()) {
+                    put("accuracy", triggeringLocation.accuracy.toDouble())
+                }
             }
         }
 
@@ -273,43 +298,51 @@ class GeofenceBroadcastReceiver : BroadcastReceiver() {
 
         var alertSynced = true
         if (shouldAlertCaregiver) {
-            val caregiverId = auth.caregiverId ?: config.caregiverId ?: fetchCaregiverId(auth)
-            if (caregiverId.isNullOrBlank()) {
-                Log.w(TAG, "No linked caregiverId found; queuing alert event.")
+            val caregiverIds = fetchCaregiverIds(auth).ifEmpty {
+                listOfNotNull(auth.caregiverId ?: config.caregiverId).filter { it.isNotBlank() }
+            }
+            if (caregiverIds.isEmpty()) {
+                Log.w(TAG, "No linked caregiverIds found; queuing alert event.")
                 alertSynced = false
             } else {
-                val fcmBody = JSONObject().apply {
-                    put("receiverId", caregiverId)
-                    put(
-                        "data",
-                        JSONObject().apply {
-                            put("type", "location_alert")
-                            put("title", alertTitle)
-                            put("body", alertBody)
-                            put("transition", transitionName)
-                            put("is_outside", isNowOutside.toString())
-                            put("geofence_id", config.geofenceId)
-                        }
+                var allSent = true
+                for (caregiverId in caregiverIds) {
+                    val fcmBody = JSONObject().apply {
+                        put("receiverId", caregiverId)
+                        put(
+                            "data",
+                            JSONObject().apply {
+                                put("type", "location_alert")
+                                put("title", alertTitle)
+                                put("body", alertBody)
+                                put("transition", transitionName)
+                                put("is_outside", isNowOutside.toString())
+                                put("geofence_id", config.geofenceId)
+                            }
+                        )
+                        put(
+                            "notification",
+                            JSONObject().apply {
+                                put("title", alertTitle)
+                                put("body", alertBody)
+                            }
+                        )
+                    }
+                    val code = executeJsonRequest(
+                        urlStr = "${auth.supabaseUrl}/functions/v1/send-fcm",
+                        method = "POST",
+                        body = fcmBody.toString(),
+                        headers = mapOf(
+                            "apikey" to auth.supabaseAnonKey,
+                            "Authorization" to "Bearer ${auth.accessToken}"
+                        )
                     )
-                    put(
-                        "notification",
-                        JSONObject().apply {
-                            put("title", alertTitle)
-                            put("body", alertBody)
-                        }
-                    )
+                    if (code !in 200..299) {
+                        allSent = false
+                    }
+                    Log.d(TAG, "Headless send-fcm to $caregiverId HTTP $code")
                 }
-                val code = executeJsonRequest(
-                    urlStr = "${auth.supabaseUrl}/functions/v1/send-fcm",
-                    method = "POST",
-                    body = fcmBody.toString(),
-                    headers = mapOf(
-                        "apikey" to auth.supabaseAnonKey,
-                        "Authorization" to "Bearer ${auth.accessToken}"
-                    )
-                )
-                alertSynced = code in 200..299
-                Log.d(TAG, "Headless send-fcm HTTP $code")
+                alertSynced = allSent
             }
         }
 
@@ -354,10 +387,10 @@ class GeofenceBroadcastReceiver : BroadcastReceiver() {
         }
     }
 
-    private fun fetchCaregiverId(auth: SupabaseAuthContext): String? {
+    private fun fetchCaregiverIds(auth: SupabaseAuthContext): List<String> {
         return try {
             val response = executeJsonRequestWithBody(
-                urlStr = "${auth.supabaseUrl}/rest/v1/care_links?receiver_id=eq.${auth.userId}&select=caregiver_id&limit=1",
+                urlStr = "${auth.supabaseUrl}/rest/v1/care_links?receiver_id=eq.${auth.userId}&select=caregiver_id",
                 method = "GET",
                 body = null,
                 headers = mapOf(
@@ -367,14 +400,19 @@ class GeofenceBroadcastReceiver : BroadcastReceiver() {
             )
             if (response.first in 200..299 && response.second != null) {
                 val arr = JSONArray(response.second!!)
-                if (arr.length() > 0) {
-                    return arr.getJSONObject(0).optString("caregiver_id").takeIf { it.isNotBlank() }
+                val ids = mutableListOf<String>()
+                for (i in 0 until arr.length()) {
+                    val cid = arr.optJSONObject(i)?.optString("caregiver_id")
+                    if (!cid.isNullOrBlank() && !ids.contains(cid)) {
+                        ids.add(cid)
+                    }
                 }
+                return ids
             }
-            null
+            emptyList()
         } catch (e: Exception) {
-            Log.w(TAG, "Failed fetching caregiver_id during headless sync", e)
-            null
+            Log.w(TAG, "Failed fetching caregiver_ids during headless sync", e)
+            emptyList()
         }
     }
 
@@ -429,7 +467,8 @@ class GeofenceBroadcastReceiver : BroadcastReceiver() {
         private const val MAX_DELAYED_EVENT_AGE_MS = 30 * 60 * 1000L
         private const val CLOCK_SKEW_MS = 60 * 1000L
         private const val DUPLICATE_WINDOW_MS = 5 * 60 * 1000L
-        private const val EXIT_ALERT_COOLDOWN_MS = 10 * 60 * 1000L
+        private const val BOUNCE_COOLDOWN_MS = 2 * 60 * 1000L
+        private const val MAX_ACCEPTABLE_ACCURACY_METERS = 100f
 
         private val executor = Executors.newSingleThreadExecutor()
     }

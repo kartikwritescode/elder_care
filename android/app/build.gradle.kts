@@ -6,6 +6,7 @@ plugins {
     id("kotlin-android")
     id("dev.flutter.flutter-gradle-plugin")
     id("com.google.gms.google-services")
+    id("com.google.firebase.crashlytics")
 }
 
 // Optional release signing credentials loaded from android/key.properties
@@ -31,7 +32,7 @@ val hasReleaseSigning = !releaseStorePath.isNullOrBlank() &&
     file(releaseStorePath).exists()
 
 android {
-    namespace = "com.example.elder_care"
+    namespace = "com.eldercare.app"
     compileSdk = 36
     ndkVersion = "27.0.12077973"
 
@@ -48,11 +49,14 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.example.elder_care"
+        applicationId = "com.eldercare.app"
         minSdk = 26
-        targetSdk = 35
+        targetSdk = 36
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        ndk {
+            debugSymbolLevel = "FULL"
+        }
     }
 
     signingConfigs {
@@ -85,7 +89,7 @@ android {
                 signingConfigs.getByName("debug")
             }
             isMinifyEnabled = true
-            isShrinkResources = false
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -100,15 +104,19 @@ android {
 
 dependencies {
 
-    // for push notifications
+    // for push notifications & crash reporting
     implementation(platform("com.google.firebase:firebase-bom:34.8.0"))
     implementation("com.google.firebase:firebase-messaging")
+    implementation("com.google.firebase:firebase-crashlytics")
 
     // Native Android GeofencingClient (event-driven background Safe Zone detection)
     implementation("com.google.android.gms:play-services-location:21.3.0")
 
     // EncryptedSharedPreferences for native background auth tokens
     implementation("androidx.security:security-crypto:1.1.0")
+
+    // WorkManager for low-battery Option B periodic heartbeat (battery, last location, offline queue flush)
+    implementation("androidx.work:work-runtime-ktx:2.10.1")
 
     // Existing
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
