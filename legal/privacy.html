@@ -1,24 +1,158 @@
 <!doctype html>
-<html>
+<html lang="en">
 <head>
     <meta charset="utf-8" />
     <title>Privacy Policy — ElderCare</title>
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <style>body{font-family:Arial,Helvetica,sans-serif;line-height:1.6;padding:24px;max-width:900px;margin:auto;color:#222}h1{color:#0b4f4a}</style>
+    <style>
+        body { font-family: Arial, Helvetica, sans-serif; line-height: 1.65; padding: 24px; max-width: 920px; margin: auto; color: #1f2937; }
+        h1 { color: #0b4f4a; }
+        h2 { color: #0b4f4a; margin-top: 28px; border-bottom: 1px solid #e5e7eb; padding-bottom: 6px; }
+        table { border-collapse: collapse; width: 100%; margin: 16px 0; font-size: 14px; }
+        th, td { border: 1px solid #d1d5db; padding: 8px 10px; text-align: left; vertical-align: top; }
+        th { background: #eaf4f2; }
+        .callout { background: #fff7ed; border-left: 4px solid #d97706; padding: 12px 16px; margin: 16px 0; }
+        .muted { color: #6b7280; font-size: 13px; }
+    </style>
 </head>
 <body>
 <h1>Privacy Policy — ElderCare</h1>
-<p>Last updated: 07 December 2025</p>
-<p>ElderCare uses Facebook Login to authenticate users. We only collect the minimum profile information necessary to log you in: your name, email address and profile picture. This information is used solely to create and manage your account within the ElderCare app.</p>
-<h2>What we collect</h2>
+<p class="muted">Effective Date &amp; Last Updated: 21 December 2026 &nbsp;|&nbsp; Notice Version: 2026-12-21-v1</p>
+
+<div class="callout">
+    <strong>Important Non-Medical &amp; Non-Emergency Disclaimer:</strong>
+    ElderCare is a family caregiving coordination app. It is <strong>not a medical device</strong> and does not diagnose, treat, cure, or prevent any medical condition. Always consult a qualified healthcare professional for medical advice. Emergency SOS and Safe Zone alerts rely on mobile internet, GPS, device battery, and third-party push notifications and are <strong>not guaranteed</strong>. For life-threatening emergencies in India, call <strong>112</strong> (or your local emergency services) immediately.
+</div>
+
+<p>ElderCare ("we", "us") respects your privacy and processes personal data only as described in this Notice. This policy explains what data we collect, why we collect it, which service providers process it, how long we keep it, and how you can pause, withdraw consent, or delete your account.</p>
+
+<h2>1. Data We Collect, Purpose &amp; Sharing</h2>
+<table>
+    <thead>
+        <tr>
+            <th>Category</th>
+            <th>Specific Data</th>
+            <th>Purpose</th>
+            <th>Shared With / Processors</th>
+            <th>Retention</th>
+        </tr>
+    </thead>
+    <tbody>
+        <tr>
+            <td>Account &amp; Profile</td>
+            <td>User ID, full name, email address, phone number, role (caregiver / care receiver), Care ID, password hash (email signup), or OAuth profile info (Google / Facebook Login).</td>
+            <td>Authentication, account management, linking families.</td>
+            <td>Supabase (Auth &amp; Database); Google / Meta during OAuth sign-in; linked family members.</td>
+            <td>Until you delete your account.</td>
+        </tr>
+        <tr>
+            <td>Profile Image</td>
+            <td>Uploaded avatar photo or generated pixel-art avatar URL seeded with your opaque user ID (never your name or email).</td>
+            <td>Display profile avatar inside the app.</td>
+            <td>Cloudinary (uploaded images); DiceBear (generated default avatar); Supabase; linked family members.</td>
+            <td>Until replaced or account deletion.</td>
+        </tr>
+        <tr>
+            <td>Precise &amp; Background Location</td>
+            <td>GPS latitude/longitude, accuracy, timestamps, Safe Zone geofence coordinates &amp; enter/exit transitions — including when the app is closed or not in use (only after explicit consent &amp; permission).</td>
+            <td>Share live location and Safe Zone alerts with your linked caregiver(s).</td>
+            <td>Supabase (DB &amp; Realtime); Google Maps Platform (map rendering); Firebase Cloud Messaging (alert delivery); linked caregiver(s).</td>
+            <td>Latest location overwritten on update; deleted on account deletion.</td>
+        </tr>
+        <tr>
+            <td>SOS Alerts</td>
+            <td>SOS timestamp, best available GPS coordinates (if permitted), alert message, handled status.</td>
+            <td>Notify linked caregiver(s) when you press SOS.</td>
+            <td>Supabase; Firebase Cloud Messaging; linked caregiver(s).</td>
+            <td>Until deleted via account deletion or support request.</td>
+        </tr>
+        <tr>
+            <td>Health Connect Data (Steps)</td>
+            <td>Daily step count read via Android Health Connect (<code>READ_STEPS</code>) only after affirmative permission.</td>
+            <td>Show daily activity progress to you and your linked caregiver(s). <strong>Never</strong> used for advertising, marketing, credit, insurance, or employment decisions.</td>
+            <td>Supabase; linked caregiver(s).</td>
+            <td>Until account deletion.</td>
+        </tr>
+        <tr>
+            <td>Mood &amp; Wellness</td>
+            <td>Self-reported daily mood check-ins and (if enabled) optional vitals records.</td>
+            <td>Daily check-in updates for linked caregiver(s).</td>
+            <td>Supabase; Firebase Cloud Messaging (mood notification); linked caregiver(s).</td>
+            <td>Until account deletion.</td>
+        </tr>
+        <tr>
+            <td>Tasks, Medication Reminders &amp; Events</td>
+            <td>Reminder titles, schedules, optional dosage/instructions, completion status, calendar events, and alarm acknowledgements.</td>
+            <td>Schedule alarms and coordinate caregiving reminders.</td>
+            <td>Supabase; Firebase Cloud Messaging (alarm reminders); linked family members.</td>
+            <td>Until deleted or account deletion.</td>
+        </tr>
+        <tr>
+            <td>Chat Messages</td>
+            <td>1:1 text messages and read status between linked users.</td>
+            <td>Caregiver–receiver messaging.</td>
+            <td>Supabase; Firebase Cloud Messaging (push preview); chat partner.</td>
+            <td>Until account deletion.</td>
+        </tr>
+        <tr>
+            <td>Device Status &amp; Push Token</td>
+            <td>Battery percentage, charging state, last activity time, Firebase Cloud Messaging (FCM) device token.</td>
+            <td>Show battery/online status to caregiver(s) and deliver push alerts.</td>
+            <td>Supabase; Firebase Cloud Messaging (Google).</td>
+            <td>Cleared on logout / account deletion.</td>
+        </tr>
+        <tr>
+            <td>Crash &amp; Security Logs</td>
+            <td>App crash stack traces, OS/device model, opaque user ID (no emails, phone numbers, names, or GPS coordinates).</td>
+            <td>Fix bugs, prevent abuse, and investigate security incidents.</td>
+            <td>Firebase Crashlytics (Google); Supabase Logs.</td>
+            <td>Crashlytics: 90 days. Security logs: up to 1 year as applicable under law.</td>
+        </tr>
+    </tbody>
+</table>
+
+<p>We <strong>do not sell</strong> personal data and do not display third-party advertising.</p>
+
+<h2>2. Third-Party Service Providers &amp; Cross-Border Transfers</h2>
+<p>Data may be processed on cloud servers located in India and other jurisdictions operated by:</p>
 <ul>
-    <li>Name (public_profile)</li>
-    <li>Email address (email)</li>
-    <li>Profile picture (picture)</li>
+    <li><strong>Supabase</strong> (Authentication, PostgreSQL database, Realtime, Edge Functions)</li>
+    <li><strong>Google Firebase</strong> (Firebase Cloud Messaging &amp; Firebase Crashlytics)</li>
+    <li><strong>Google Maps Platform</strong> (Interactive map rendering)</li>
+    <li><strong>Cloudinary</strong> (Signed profile image hosting and deletion)</li>
+    <li><strong>DiceBear</strong> (Default avatar generation using an opaque ID seed)</li>
+    <li><strong>Google / Meta OAuth</strong> (Only if you choose Google or Facebook Login)</li>
 </ul>
-<h2>How we use your data</h2>
-<p>Your data is used to provide authentication and personalize the app. We do not sell or share your personal data with third parties except where required for app functionality (for example Supabase as our backend).</p>
-<h2>Contact</h2>
-<p>If you have questions or want your data deleted, email <a href="mailto:kartikkumarofficial07@gmail.com">kartikkumarofficial07@gmail.com</a>.</p>
+
+<h2>3. Informed Consent, Pause &amp; Revocation</h2>
+<ul>
+    <li>Care receivers must explicitly accept our in-app Tracking &amp; Sharing Consent Notice before location sharing begins.</li>
+    <li>A visible sharing indicator on the Care Receiver dashboard shows when sharing is active or paused.</li>
+    <li>You may <strong>pause or resume sharing</strong> at any time directly from the dashboard, revoke OS permissions (Location, Health Connect, Notifications) in Android Settings, or <strong>unlink any caregiver</strong> under <em>Profile → Linked Users</em> to stop sharing immediately.</li>
+</ul>
+
+<h2>4. Security Safeguards</h2>
+<p>We protect data using HTTPS/TLS encryption in transit, encrypted on-device storage for background authentication tokens, row-level database access controls (RLS), short-lived server-signed image uploads, and restricted server credentials.</p>
+
+<h2>5. Account &amp; Data Deletion</h2>
+<p>You can delete your account and associated data at any time:</p>
+<ul>
+    <li><strong>In-app:</strong> Open <em>Profile → Delete Account</em>.</li>
+    <li><strong>Web:</strong> Visit our <a href="data-deletion.html">Account &amp; Data Deletion page</a>.</li>
+</ul>
+<p>Account deletion removes your authentication record, profile row, care links, locations, geofences, tasks, events, mood/step logs, SOS alerts, messages, FCM token, and hosted Cloudinary profile image. Residual backups expire automatically according to backup retention schedules.</p>
+
+<h2>6. Your Rights &amp; Grievance Officer (India DPDP Act, 2023)</h2>
+<p>You have the right to access a summary of your personal data, correct or update inaccurate information, withdraw consent, erase your data, nominate a representative (where applicable), and seek grievance redressal. For persons with disabilities who have a lawful guardian, verifiable consent of the lawful guardian is required under applicable law.</p>
+<p><strong>Grievance Officer / Privacy Contact:</strong><br />
+Kartik Kumar<br />
+Email: <a href="mailto:work.kartikkumar@gmail.com">work.kartikkumar@gmail.com</a><br />
+We acknowledge and aim to resolve privacy requests and grievances within 30 days (and never later than 90 days, or any shorter period required by law). If your grievance remains unresolved, you may lodge a complaint with the Data Protection Board of India under the Digital Personal Data Protection Act, 2023.</p>
+
+<h2>7. Children</h2>
+<p>ElderCare is intended for adults (18+) coordinating elder care. We do not knowingly collect personal data from children under 18 without verifiable parental/guardian consent.</p>
+
+<h2>8. Changes to This Policy</h2>
+<p>We will update the Notice Version and effective date above when our data practices change and request renewed consent in-app where required.</p>
 </body>
 </html>

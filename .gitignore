@@ -50,6 +50,11 @@ app.*.map.json
 
 android/app/src/main/res/values/secrets.xml
 android/app/google-services.json
+android/key.properties
+*.jks
+*.keystore
+env/*.json
+!env/*.example.json
 
 lib/firebase_options.dart
 

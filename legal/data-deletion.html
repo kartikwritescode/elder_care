@@ -1,14 +1,129 @@
 <!doctype html>
-<html>
+<html lang="en">
 <head>
     <meta charset="utf-8" />
-    <title>Data Deletion — ElderCare</title>
+    <title>Account &amp; Data Deletion — ElderCare</title>
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <style>body{font-family:Arial,Helvetica,sans-serif;line-height:1.6;padding:24px;max-width:900px;margin:auto;color:#222}h1{color:#0b4f4a}</style>
+    <style>
+        body { font-family: Arial, Helvetica, sans-serif; line-height: 1.65; padding: 24px; max-width: 780px; margin: auto; color: #1f2937; }
+        h1, h2 { color: #0b4f4a; }
+        .card { border: 1px solid #d1d5db; border-radius: 12px; padding: 20px; background: #f9fafb; margin: 18px 0; }
+        label { display: block; font-weight: 700; margin-top: 10px; font-size: 14px; }
+        input { width: 100%; box-sizing: border-box; padding: 10px; margin-top: 4px; border: 1px solid #9ca3af; border-radius: 8px; font-size: 14px; }
+        button { margin-top: 14px; background: #dc2626; color: #fff; border: 0; border-radius: 8px; padding: 10px 16px; font-weight: 700; cursor: pointer; font-size: 14px; }
+        button:disabled { opacity: 0.6; cursor: not-allowed; }
+        #status { margin-top: 12px; font-size: 14px; font-weight: 600; }
+        .ok { color: #065f46; }
+        .err { color: #991b1b; }
+        .muted { color: #6b7280; font-size: 13px; }
+    </style>
 </head>
 <body>
-<h1>Data Deletion — ElderCare</h1>
-<p>To request deletion of your account and personal data from ElderCare, please email <a href="mailto:kartikkumarofficial07@gmail.com">kartikkumarofficial07@gmail.com</a> with the subject "Delete My Data". Provide the email you used to sign up and we will remove your data from our systems within 48 hours.</p>
-<p>If you used Facebook Login, you can also remove app permissions from your Facebook account (Settings → Apps and Websites).</p>
+<h1>Account &amp; Data Deletion — ElderCare</h1>
+<p class="muted">Last updated: 21 December 2026 &nbsp;|&nbsp; App: ElderCare (<code>com.eldercare.app</code>)</p>
+
+<h2>Option 1: Delete Directly Inside the App (Fastest)</h2>
+<ol>
+    <li>Open the <strong>ElderCare</strong> app and sign in.</li>
+    <li>Go to <strong>Profile → Delete Account</strong>.</li>
+    <li>Confirm deletion. Your account and associated data are removed immediately.</li>
+</ol>
+
+<h2>Option 2: Self-Service Web Deletion (No App Required)</h2>
+<div class="card">
+    <p>Sign in with your ElderCare email and password to verify ownership and permanently delete your account immediately. Your credentials are sent directly over HTTPS to our authentication server and are never stored by this page.</p>
+    <form id="deleteForm">
+        <label for="email">Account Email</label>
+        <input id="email" type="email" required autocomplete="email" placeholder="you@example.com" />
+        <label for="password">Account Password</label>
+        <input id="password" type="password" required autocomplete="current-password" placeholder="Enter your password" />
+        <label>
+            <input id="confirmCheck" type="checkbox" required style="width:auto;margin-right:6px;" />
+            I understand this permanently deletes my ElderCare account and associated data and cannot be undone.
+        </label>
+        <button id="submitBtn" type="submit">Permanently Delete My Account</button>
+    </form>
+    <div id="status" role="status" aria-live="polite"></div>
+</div>
+
+<h2>Option 3: Email Request (Google / Facebook Sign-In or Assisted Deletion)</h2>
+<p>If you signed up with Google or Facebook Login, or cannot access your password, email <a href="mailto:work.kartikkumar@gmail.com?subject=Delete%20My%20ElderCare%20Account">work.kartikkumar@gmail.com</a> with the subject <strong>"Delete My ElderCare Account"</strong> from the email address associated with your account. We verify ownership and complete deletion within <strong>48 hours</strong>.</p>
+<p>If you used Facebook Login, you can also remove app permissions from your Facebook account (<em>Settings → Apps and Websites</em>).</p>
+
+<h2>What Gets Deleted &amp; What May Be Retained</h2>
+<ul>
+    <li><strong>Deleted immediately:</strong> Auth user record, profile (name, email, phone, Care ID, role), FCM push token, care links &amp; invites/consents, GPS location history, geofences, device battery status, step counts, mood records, tasks/events/alarm instances, SOS alerts, chat messages, and uploaded Cloudinary profile images.</li>
+    <li><strong>Temporary retention:</strong> Encrypted database backups expire automatically according to our backup retention schedule (7–30 days), and anonymized security/crash logs are retained for up to 90 days (Crashlytics) or up to 1 year (security logs where required by law).</li>
+</ul>
+
+<p>For full details, read our <a href="privacy.html">Privacy Policy</a>.</p>
+
+<script>
+// Production Supabase public URL & anon key (safe public client config — never put service role key here).
+const SUPABASE_URL = "https://vcjztyllikszcdmhthvy.supabase.co";
+const SUPABASE_ANON_KEY = "REPLACE_WITH_PUBLIC_ANON_KEY_WHEN_HOSTING";
+
+const form = document.getElementById("deleteForm");
+const statusEl = document.getElementById("status");
+const btn = document.getElementById("submitBtn");
+
+form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    statusEl.textContent = "";
+    statusEl.className = "";
+
+    if (!SUPABASE_ANON_KEY || SUPABASE_ANON_KEY.startsWith("REPLACE_")) {
+        statusEl.className = "err";
+        statusEl.textContent = "Self-service web deletion is not configured yet. Please email work.kartikkumar@gmail.com to complete deletion within 48 hours.";
+        return;
+    }
+
+    btn.disabled = true;
+    statusEl.textContent = "Verifying your account…";
+    try {
+        const email = document.getElementById("email").value.trim();
+        const password = document.getElementById("password").value;
+
+        const authRes = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "apikey": SUPABASE_ANON_KEY
+            },
+            body: JSON.stringify({ email, password })
+        });
+        if (!authRes.ok) {
+            throw new Error("Invalid email or password. If you used Google/Facebook Login, please use Option 3.");
+        }
+        const authData = await authRes.json();
+        const accessToken = authData.access_token;
+        if (!accessToken) {
+            throw new Error("Could not verify session.");
+        }
+
+        statusEl.textContent = "Deleting your account and associated data…";
+        const delRes = await fetch(`${SUPABASE_URL}/functions/v1/delete-account`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "apikey": SUPABASE_ANON_KEY,
+                "Authorization": `Bearer ${accessToken}`
+            }
+        });
+        if (!delRes.ok) {
+            throw new Error("Deletion could not be completed automatically. Please email work.kartikkumar@gmail.com.");
+        }
+
+        form.reset();
+        statusEl.className = "ok";
+        statusEl.textContent = "Your ElderCare account and associated data have been permanently deleted.";
+    } catch (err) {
+        statusEl.className = "err";
+        statusEl.textContent = err.message || "Unexpected error. Please email work.kartikkumar@gmail.com.";
+    } finally {
+        btn.disabled = false;
+    }
+});
+</script>
 </body>
 </html>
