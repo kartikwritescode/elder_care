@@ -51,39 +51,56 @@ class CareGiverBottomNavBar extends StatelessWidget {
   Widget _navItem(IconData icon, String label, int index) {
     final isSelected = nav.selectedIndex.value == index;
 
-    return GestureDetector(
-      onTap: () => nav.selectedIndex.value = index,
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 250),
-        padding: EdgeInsets.symmetric(
-          horizontal: isSelected ? 22 : 16,
-          vertical: isSelected ? 14 : 10,
-        ),
-        decoration: BoxDecoration(
-          color: isSelected
-              ? const Color(0xFFE8EDFF)
-              : const Color(0xFFF2F3F7),
-          borderRadius: BorderRadius.circular(20),
-        ),
-        child: Row(
-          children: [
-            Icon(
-              icon,
-              size: isSelected ? 28 : 24,
-              color: isSelected ? const Color(0xFF1E2A78) : Colors.black54,
+    return Flexible(
+      flex: isSelected ? 2 : 0,
+      child: Semantics(
+        button: true,
+        selected: isSelected,
+        label: label,
+        excludeSemantics: true,
+        onTap: () => nav.selectedIndex.value = index,
+        child: GestureDetector(
+          onTap: () => nav.selectedIndex.value = index,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 250),
+            padding: EdgeInsets.symmetric(
+              horizontal: isSelected ? 22 : 16,
+              vertical: isSelected ? 14 : 10,
             ),
-            if (isSelected) ...[
-              const SizedBox(width: 8),
-              Text(
-                label,
-                style: const TextStyle(
-                  fontSize: 16,
-                  fontWeight: FontWeight.w600,
-                  color: Color(0xFF1E2A78),
+            decoration: BoxDecoration(
+              color: isSelected
+                  ? const Color(0xFFE8EDFF)
+                  : const Color(0xFFF2F3F7),
+              borderRadius: BorderRadius.circular(20),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  icon,
+                  size: isSelected ? 28 : 24,
+                  color: isSelected ? const Color(0xFF1E2A78) : Colors.black54,
                 ),
-              ),
-            ],
-          ],
+                if (isSelected) ...[
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        label,
+                        maxLines: 1,
+                        style: const TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w600,
+                          color: Color(0xFF1E2A78),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
         ),
       ),
     );
@@ -140,39 +157,56 @@ class CareReceiverBottomNavBar extends StatelessWidget {
   Widget _navItem(IconData icon, String label, int index) {
     final isSelected = nav.selectedIndex.value == index;
 
-    return GestureDetector(
-      onTap: () => nav.selectedIndex.value = index,
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 250),
-        padding: EdgeInsets.symmetric(
-          horizontal: isSelected ? 22 : 16,
-          vertical: isSelected ? 14 : 10,
-        ),
-        decoration: BoxDecoration(
-          color: isSelected
-              ? const Color(0xFFE8EDFF)
-              : const Color(0xFFF2F3F7),
-          borderRadius: BorderRadius.circular(20),
-        ),
-        child: Row(
-          children: [
-            Icon(
-              icon,
-              size: isSelected ? 28 : 24,
-              color: isSelected ? const Color(0xFF1E2A78) : Colors.black54,
+    return Flexible(
+      flex: isSelected ? 2 : 0,
+      child: Semantics(
+        button: true,
+        selected: isSelected,
+        label: label,
+        excludeSemantics: true,
+        onTap: () => nav.selectedIndex.value = index,
+        child: GestureDetector(
+          onTap: () => nav.selectedIndex.value = index,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 250),
+            padding: EdgeInsets.symmetric(
+              horizontal: isSelected ? 22 : 16,
+              vertical: isSelected ? 14 : 10,
             ),
-            if (isSelected) ...[
-              const SizedBox(width: 8),
-              Text(
-                label,
-                style: const TextStyle(
-                  fontSize: 16,
-                  fontWeight: FontWeight.w600,
-                  color: Color(0xFF1E2A78),
+            decoration: BoxDecoration(
+              color: isSelected
+                  ? const Color(0xFFE8EDFF)
+                  : const Color(0xFFF2F3F7),
+              borderRadius: BorderRadius.circular(20),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  icon,
+                  size: isSelected ? 28 : 24,
+                  color: isSelected ? const Color(0xFF1E2A78) : Colors.black54,
                 ),
-              ),
-            ],
-          ],
+                if (isSelected) ...[
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        label,
+                        maxLines: 1,
+                        style: const TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w600,
+                          color: Color(0xFF1E2A78),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
         ),
       ),
     );

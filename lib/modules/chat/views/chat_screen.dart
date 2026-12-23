@@ -1,6 +1,7 @@
 import 'package:elder_care/app/utils/phone_call.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
+import '../../../app/widgets/eldercare_loaders.dart';
 import 'package:google_fonts/google_fonts.dart';
 import '../../../app/widgets/app_cached_image.dart';
 
@@ -158,6 +159,7 @@ class _ChatScreenState extends State<ChatScreen> {
         ),
         actions: [
           IconButton(
+            tooltip: 'Call contact',
             icon: const Icon(Icons.call),
             onPressed: () {
               if (widget.partnerPhone != null &&
@@ -171,7 +173,11 @@ class _ChatScreenState extends State<ChatScreen> {
               }
             },
           ),
-          IconButton(icon: const Icon(Icons.more_vert), onPressed: () {}),
+          IconButton(
+            tooltip: 'More options',
+            icon: const Icon(Icons.more_vert),
+            onPressed: () {},
+          ),
         ],
       ),
       body: Container(
@@ -184,7 +190,7 @@ class _ChatScreenState extends State<ChatScreen> {
         ),
         child: Obx(() {
           if (controller.loading.value) {
-            return const Center(child: CircularProgressIndicator());
+            return const Center(child: ShieldSilkDrawLoader(size: 76));
           }
 
           return Column(
@@ -209,11 +215,7 @@ class _ChatScreenState extends State<ChatScreen> {
                           return const Padding(
                             padding: EdgeInsets.symmetric(vertical: 12),
                             child: Center(
-                              child: SizedBox(
-                                width: 20,
-                                height: 20,
-                                child: CircularProgressIndicator(strokeWidth: 2),
-                              ),
+                              child: ShieldSilkDrawLoader(size: 32),
                             ),
                           );
                         }
@@ -295,8 +297,12 @@ class _ChatScreenState extends State<ChatScreen> {
                               child: const Text('Retry'),
                             ),
                             IconButton(
-                              icon: const Icon(Icons.close, size: 16),
-                              visualDensity: VisualDensity.compact,
+                              tooltip: 'Dismiss failed message',
+                              icon: const Icon(Icons.close, size: 18),
+                              constraints: const BoxConstraints(
+                                minWidth: 48,
+                                minHeight: 48,
+                              ),
                               onPressed: () =>
                                   controller.dismissFailedMessage(failed),
                             ),
@@ -354,25 +360,29 @@ class _ChatScreenState extends State<ChatScreen> {
                   ),
                 ),
                 SizedBox(width: size.width * 0.02),
-                CircleAvatar(
-                  radius: size.width * 0.055,
-                  backgroundColor: const Color(0xFF7AB7A7),
-                  child: IconButton(
-                    icon: Icon(
-                      Icons.send_rounded,
-                      size: size.width * 0.05,
-                      color: Colors.white,
-                    ),
-                    onPressed: () async {
-                      final text = textController.text.trim();
-                      if (text.isEmpty) return;
+                ConstrainedBox(
+                  constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+                  child: CircleAvatar(
+                    radius: (size.width * 0.055).clamp(24.0, 28.0),
+                    backgroundColor: const Color(0xFF7AB7A7),
+                    child: IconButton(
+                      tooltip: 'Send message',
+                      icon: Icon(
+                        Icons.send_rounded,
+                        size: (size.width * 0.05).clamp(20.0, 24.0),
+                        color: Colors.white,
+                      ),
+                      onPressed: () async {
+                        final text = textController.text.trim();
+                        if (text.isEmpty) return;
 
-                      final sent = await controller.sendMessage(text);
-                      if (sent && mounted) {
-                        textController.clear();
-                        _scrollToBottom();
-                      }
-                    },
+                        final sent = await controller.sendMessage(text);
+                        if (sent && mounted) {
+                          textController.clear();
+                          _scrollToBottom();
+                        }
+                      },
+                    ),
                   ),
                 ),
               ],

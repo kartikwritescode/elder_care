@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:elder_care/modules/auth/controllers/auth_controller.dart';
@@ -43,14 +44,33 @@ class ProfileController extends GetxController {
 
   /// Pick + Upload to Cloudinary + Update Supabase user table
   Future<void> pickAndUploadImage() async {
+    if (isUploading.value) return;
+    isUploading.value = true;
+    String? newlyUploadedUrl;
+    bool dbUpdateSucceeded = false;
+
     try {
-      final XFile? picked =
-          await _picker.pickImage(source: ImageSource.gallery, imageQuality: 85);
+      final XFile? picked = await _picker.pickImage(
+        source: ImageSource.gallery,
+        maxWidth: 1024,
+        maxHeight: 1024,
+        imageQuality: 85,
+      );
       if (picked == null) return;
 
       final File imageFile = File(picked.path);
-      isUploading.value = true;
+      final validationError = CloudinaryService.validateImageFile(imageFile);
+      if (validationError != null) {
+        Get.snackbar(
+          "Invalid Image",
+          validationError,
+          snackPosition: SnackPosition.BOTTOM,
+          backgroundColor: Colors.white,
+        );
+        return;
+      }
 
+      final oldProfileUrl = authController.user.value?.profileImage;
       final url = await CloudinaryService.uploadImage(imageFile);
 
       if (url == null) {
@@ -62,10 +82,25 @@ class ProfileController extends GetxController {
         );
         return;
       }
+      newlyUploadedUrl = url;
+
+      // Request old avatar delete signature before overwriting DB URL so
+      // server-side ownership checks succeed for legacy URLs.
+      CloudinaryDeleteSignature? pendingOldDelete;
+      final oldPublicId = CloudinaryService.extractPublicId(oldProfileUrl);
+      if (oldPublicId != null && oldProfileUrl != url) {
+        pendingOldDelete =
+            await CloudinaryService.requestDeleteSignature(oldPublicId);
+      }
 
       final success = await authController.updateUserData({"profile_image": url});
 
       if (!success) {
+        // Best-effort cleanup of the newly uploaded asset to prevent orphans.
+        final newPublicId = CloudinaryService.extractPublicId(url);
+        if (newPublicId != null) {
+          unawaited(CloudinaryService.deleteImage(newPublicId));
+        }
         Get.snackbar(
           "Error",
           "Failed to update profile image",
@@ -73,6 +108,11 @@ class ProfileController extends GetxController {
           backgroundColor: Colors.white,
         );
         return;
+      }
+      dbUpdateSucceeded = true;
+
+      if (pendingOldDelete != null) {
+        unawaited(CloudinaryService.deleteWithSignature(pendingOldDelete));
       }
 
       final localUser = authController.user.value;
@@ -89,9 +129,15 @@ class ProfileController extends GetxController {
       );
     } catch (e) {
       debugPrint("pickAndUploadImage error: $e");
+      if (!dbUpdateSucceeded && newlyUploadedUrl != null) {
+        final newPublicId = CloudinaryService.extractPublicId(newlyUploadedUrl);
+        if (newPublicId != null) {
+          unawaited(CloudinaryService.deleteImage(newPublicId));
+        }
+      }
       Get.snackbar(
-        "Error",
-        "Something went wrong",
+        "Could Not Update Photo",
+        "Please check your internet connection and try picking your photo again.",
         snackPosition: SnackPosition.BOTTOM,
         backgroundColor: Colors.white,
       );

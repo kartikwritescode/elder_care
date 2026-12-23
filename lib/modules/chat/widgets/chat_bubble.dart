@@ -75,8 +75,7 @@ class ChatBubble extends StatelessWidget {
                   _formatTime(time),
                   style: GoogleFonts.nunito(
                     fontSize: 10.5,
-                    color:
-                    isMe ? Colors.white70 : Colors.black45,
+                    color: isMe ? Colors.white70 : Colors.black45,
                   ),
                 ),
                 if (isMe) ...[

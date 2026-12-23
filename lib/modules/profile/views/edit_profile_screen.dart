@@ -1,5 +1,7 @@
 import 'package:country_picker/country_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import '../../../app/widgets/eldercare_loaders.dart';
 import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
 import '../../../app/widgets/app_cached_image.dart';
@@ -15,7 +17,9 @@ class EditProfileScreen extends StatelessWidget {
     final h = Get.height;
     final w = Get.width;
 
-    return Scaffold(
+    return Obx(() => PopScope(
+          canPop: !controller.isLoading.value,
+          child: Scaffold(
       resizeToAvoidBottomInset: true,
       backgroundColor: Colors.white,
       extendBodyBehindAppBar: true,
@@ -31,8 +35,12 @@ class EditProfileScreen extends StatelessWidget {
           ),
         ),
         leading: IconButton(
-          onPressed: () => Navigator.of(context).pop(),
-          icon: Icon(Icons.arrow_back, color: Colors.black87),
+          tooltip: 'Back',
+          constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+          onPressed: controller.isLoading.value
+              ? null
+              : () => Navigator.of(context).pop(),
+          icon: const Icon(Icons.arrow_back, color: Colors.black87),
         ),
       ),
       body: Container(
@@ -74,25 +82,29 @@ class EditProfileScreen extends StatelessWidget {
                     Positioned(
                       bottom: 4,
                       right: 4,
-                      child: GestureDetector(
-                        onTap: controller.pickImage,
-                        child: Container(
-                          width: w * 0.12,
-                          height: w * 0.12,
-                          decoration: BoxDecoration(
-                            color: Colors.white,
-                            shape: BoxShape.circle,
-                            boxShadow: [
-                              BoxShadow(
-                                color: Colors.black26,
-                                blurRadius: 6,
-                                offset: Offset(0, 3),
-                              )
-                            ],
-                          ),
-                          child: CircleAvatar(
-                            backgroundColor: const Color(0xFF7AB7A7),
-                            child: Icon(Icons.edit, color: Colors.white, size: w * 0.06),
+                      child: Semantics(
+                        button: true,
+                        label: 'Change profile picture',
+                        child: GestureDetector(
+                          onTap: controller.pickImage,
+                          child: Container(
+                            width: (w * 0.12).clamp(48.0, 56.0),
+                            height: (w * 0.12).clamp(48.0, 56.0),
+                            decoration: BoxDecoration(
+                              color: Colors.white,
+                              shape: BoxShape.circle,
+                              boxShadow: [
+                                BoxShadow(
+                                  color: Colors.black26,
+                                  blurRadius: 6,
+                                  offset: Offset(0, 3),
+                                )
+                              ],
+                            ),
+                            child: CircleAvatar(
+                              backgroundColor: const Color(0xFF7AB7A7),
+                              child: Icon(Icons.edit, color: Colors.white, size: (w * 0.06).clamp(22.0, 26.0)),
+                            ),
                           ),
                         ),
                       ),
@@ -103,10 +115,21 @@ class EditProfileScreen extends StatelessWidget {
 
               SizedBox(height: h * 0.03),
 
-              buildField("Full Name", controller.nameController, w),
+              buildField(
+                "Full Name",
+                controller.nameController,
+                w,
+                maxLength: EditProfileController.maxNameLength,
+              ),
               SizedBox(height: h * 0.02),
 
-              buildField("Email", controller.emailController, w, email: true),
+              buildField(
+                "Email",
+                controller.emailController,
+                w,
+                email: true,
+                maxLength: EditProfileController.maxEmailLength,
+              ),
 
               SizedBox(height: h * 0.02),
               buildPhoneField(w),
@@ -127,14 +150,11 @@ class EditProfileScreen extends StatelessWidget {
                     ),
                   ),
                   child: controller.isLoading.value
-                      ? const SizedBox(
-                    width: 22,
-                    height: 22,
-                    child: CircularProgressIndicator(
-                      color: Colors.white,
-                      strokeWidth: 2.5,
-                    ),
-                  )
+                      ? const ShieldSilkDrawLoader(
+                          size: 26,
+                          color: Colors.white,
+                          checkColor: Colors.white,
+                        )
                       : Text(
                     'Save Changes',
                     style: GoogleFonts.nunito(
@@ -151,7 +171,8 @@ class EditProfileScreen extends StatelessWidget {
           ),
         ),
       ),
-    );
+    ),
+        ));
   }
 
   Widget buildPhoneField(double w) {
@@ -167,7 +188,7 @@ class EditProfileScreen extends StatelessWidget {
         ),
         const SizedBox(height: 6),
         Container(
-          height: w * 0.14,
+          constraints: const BoxConstraints(minHeight: 52),
           decoration: BoxDecoration(
             color: Colors.grey.shade200,
             borderRadius: BorderRadius.circular(w * 0.04),
@@ -211,8 +232,11 @@ class EditProfileScreen extends StatelessWidget {
                 child: TextField(
                   controller: controller.phoneController,
                   keyboardType: TextInputType.phone,
+                  maxLength: EditProfileController.maxPhoneLength,
+                  inputFormatters: [FilteringTextInputFormatter.digitsOnly],
                   decoration: const InputDecoration(
                     hintText: "Enter phone number",
+                    counterText: '',
                     border: InputBorder.none,
                     contentPadding:
                     EdgeInsets.symmetric(vertical: 14, horizontal: 12),
@@ -252,7 +276,7 @@ class EditProfileScreen extends StatelessWidget {
 
 
   Widget buildField(String label, TextEditingController controller, double w,
-      {bool email = false}) {
+      {bool email = false, int? maxLength}) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -262,8 +286,10 @@ class EditProfileScreen extends StatelessWidget {
         SizedBox(height: 6),
         TextField(
           controller: controller,
+          maxLength: maxLength,
           keyboardType: email ? TextInputType.emailAddress : TextInputType.text,
           decoration: InputDecoration(
+            counterText: '',
             filled: true,
             fillColor: Colors.grey.shade200,
             border: OutlineInputBorder(

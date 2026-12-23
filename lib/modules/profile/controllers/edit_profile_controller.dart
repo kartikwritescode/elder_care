@@ -16,6 +16,24 @@ class EditProfileController extends GetxController {
   final emailController = TextEditingController();
   final phoneController = TextEditingController();
 
+  static const int maxNameLength = 100;
+  static const int maxEmailLength = 254;
+  static const int maxPhoneLength = 15;
+  static const Duration _timeout = Duration(seconds: 15);
+
+  /// Longest-match list of common 3-digit country codes to avoid greedy 2-digit splits.
+  static const List<String> _threeDigitCodes = [
+    '+971', '+972', '+973', '+974', '+975', '+976', '+977',
+    '+960', '+961', '+962', '+963', '+964', '+965', '+966', '+967', '+968',
+    '+880', '+886', '+855', '+856', '+852', '+853',
+    '+351', '+352', '+353', '+354', '+355', '+356', '+357', '+358', '+359',
+    '+370', '+371', '+372', '+373', '+374', '+375', '+376', '+377', '+378', '+380',
+    '+420', '+421', '+423',
+    '+211', '+212', '+213', '+216', '+218',
+    '+234', '+254', '+255', '+256', '+260', '+263',
+    '+502', '+503', '+504', '+505', '+506', '+507', '+591', '+593', '+595', '+598',
+  ];
+
   // Country code (default India)
   final selectedCountryCode = "+91".obs;
 
@@ -25,6 +43,27 @@ class EditProfileController extends GetxController {
   // Image handling
   final selectedImage = Rxn<File>();
   final imagePreview = "".obs;
+
+  /// Splits an E.164 phone string into `(countryCode, nationalDigits)` without
+  /// corrupting 3-digit dialing codes like `+971` or `+880`.
+  @visibleForTesting
+  static ({String code, String number}) parsePhone(String rawPhone) {
+    final phone = rawPhone.trim();
+    if (!phone.startsWith('+')) {
+      return (code: '+91', number: phone);
+    }
+    for (final code in _threeDigitCodes) {
+      if (phone.startsWith(code) && phone.length > code.length) {
+        return (code: code, number: phone.substring(code.length));
+      }
+    }
+    final match = RegExp(r'^(\+(?:1|7|\d{2}))(\d{7,})$').firstMatch(phone) ??
+        RegExp(r'^(\+\d{1,3})(\d+)$').firstMatch(phone);
+    if (match != null) {
+      return (code: match.group(1)!, number: match.group(2)!);
+    }
+    return (code: '+91', number: phone.replaceFirst('+', ''));
+  }
 
   @override
   void onInit() {
@@ -38,20 +77,9 @@ class EditProfileController extends GetxController {
 
     // Load phone number if exists (avoid greedy country-code corruption).
     if (user?.phone != null && user!.phone!.isNotEmpty) {
-      final phone = user.phone!.trim();
-      if (phone.startsWith('+')) {
-        // Common 1/2/3-digit prefixes: prefer exact known match for +1/+7, then 2-digit (+91,+44,...).
-        final match = RegExp(r'^(\+(?:1|7|\d{2}))(\d{7,})$').firstMatch(phone) ??
-            RegExp(r'^(\+\d{1,3})(\d+)$').firstMatch(phone);
-        if (match != null) {
-          selectedCountryCode.value = match.group(1)!;
-          phoneController.text = match.group(2)!;
-        } else {
-          phoneController.text = phone.replaceFirst('+', '');
-        }
-      } else {
-        phoneController.text = phone;
-      }
+      final parsed = parsePhone(user.phone!);
+      selectedCountryCode.value = parsed.code;
+      phoneController.text = parsed.number;
     }
   }
 
@@ -77,6 +105,15 @@ class EditProfileController extends GetxController {
 
     if (picked != null && picked.path.isNotEmpty) {
       final file = File(picked.path);
+      final validationError = CloudinaryService.validateImageFile(file);
+      if (validationError != null) {
+        Get.snackbar(
+          "Invalid Image",
+          validationError,
+          snackPosition: SnackPosition.BOTTOM,
+        );
+        return;
+      }
       selectedImage.value = file;
       imagePreview.value = file.path;
     }
@@ -89,6 +126,9 @@ class EditProfileController extends GetxController {
     if (isLoading.value) return;
     isLoading.value = true;
 
+    String? newlyUploadedUrl;
+    bool dbUpdateSucceeded = false;
+
     try {
       final uid = authController.user.value?.id;
       if (uid == null) {
@@ -100,11 +140,39 @@ class EditProfileController extends GetxController {
       final newEmail = emailController.text.trim();
       final phone = phoneController.text.trim();
 
-      // Phone validation
-      if (phone.isNotEmpty && phone.length < 8) {
+      if (newName.isEmpty) {
+        Get.snackbar(
+          "Invalid name",
+          "Please enter your full name.",
+          snackPosition: SnackPosition.BOTTOM,
+        );
+        return;
+      }
+      if (newName.length > maxNameLength) {
+        Get.snackbar(
+          "Invalid name",
+          "Name must be $maxNameLength characters or fewer.",
+          snackPosition: SnackPosition.BOTTOM,
+        );
+        return;
+      }
+
+      if (newEmail.isEmpty ||
+          newEmail.length > maxEmailLength ||
+          !AuthController.isValidEmail(newEmail)) {
+        Get.snackbar(
+          "Invalid email",
+          "Please enter a valid email address.",
+          snackPosition: SnackPosition.BOTTOM,
+        );
+        return;
+      }
+
+      // Phone validation: digits only, 7–15 digits when provided.
+      if (phone.isNotEmpty && !RegExp(r'^\d{7,15}$').hasMatch(phone)) {
         Get.snackbar(
           "Invalid phone number",
-          "Please enter a valid phone number",
+          "Please enter 7 to 15 digits without spaces or symbols.",
           snackPosition: SnackPosition.BOTTOM,
         );
         return;
@@ -121,6 +189,13 @@ class EditProfileController extends GetxController {
 
       // Upload new image if selected (old image is only deleted AFTER DB update succeeds).
       if (selectedImage.value != null) {
+        final validationError =
+            CloudinaryService.validateImageFile(selectedImage.value!);
+        if (validationError != null) {
+          Get.snackbar("Invalid Image", validationError);
+          return;
+        }
+
         final uploadedUrl = await CloudinaryService.uploadImage(
           selectedImage.value!,
         );
@@ -131,6 +206,7 @@ class EditProfileController extends GetxController {
         }
 
         profileUrl = uploadedUrl;
+        newlyUploadedUrl = uploadedUrl;
         uploadedNewImage = true;
 
         // Authorize old avatar deletion before overwriting profile_image so
@@ -143,25 +219,23 @@ class EditProfileController extends GetxController {
       }
 
       // Update user table
-      await Supabase.instance.client.from("users").update({
-        "full_name": newName,
-        "profile_image": profileUrl,
-        "phone": fullPhone,
-      }).eq("id", uid);
-
-      // Update auth email only if changed and valid (avoid desyncing public.users.email before confirmation).
-      if (newEmail != authController.user.value?.email && newEmail.contains('@')) {
-        await Supabase.instance.client.auth.updateUser(
-          UserAttributes(email: newEmail),
-        );
-      }
+      await Supabase.instance.client
+          .from("users")
+          .update({
+            "full_name": newName,
+            "profile_image": profileUrl,
+            "phone": fullPhone,
+          })
+          .eq("id", uid)
+          .timeout(_timeout);
+      dbUpdateSucceeded = true;
 
       // Delete old Cloudinary avatar ONLY after Supabase persisted the new URL.
       if (uploadedNewImage && pendingOldDelete != null) {
         unawaited(CloudinaryService.deleteWithSignature(pendingOldDelete));
       }
 
-      // Update local user model and persist cache.
+      // Update local user model and persist cache right away.
       final u = authController.user.value;
       if (u != null) {
         u.fullName = newName;
@@ -171,12 +245,43 @@ class EditProfileController extends GetxController {
         await authController.userRepo.cacheUser(u);
       }
 
-      Get.back();
-      Get.snackbar("Success", "Profile updated successfully");
+      // Update auth email separately so a failed/pending email confirmation
+      // never rolls back or desyncs already-saved profile fields.
+      String? emailUpdateError;
+      bool emailChangeRequested = false;
+      if (newEmail != authController.user.value?.email) {
+        try {
+          await Supabase.instance.client.auth
+              .updateUser(UserAttributes(email: newEmail))
+              .timeout(_timeout);
+          emailChangeRequested = true;
+        } catch (e) {
+          debugPrint("auth.updateUser(email) failed: $e");
+          emailUpdateError =
+              "Profile saved, but email change could not be requested.";
+        }
+      }
 
+      Get.back();
+      if (emailUpdateError != null) {
+        Get.snackbar("Partial Update", emailUpdateError);
+      } else if (emailChangeRequested) {
+        Get.snackbar(
+          "Success",
+          "Profile updated. Please confirm your new email from your inbox.",
+        );
+      } else {
+        Get.snackbar("Success", "Profile updated successfully");
+      }
     } catch (e) {
       debugPrint("saveProfileChanges error: $e");
-      Get.snackbar("Error", "Something went wrong");
+      if (!dbUpdateSucceeded && newlyUploadedUrl != null) {
+        final newPublicId = CloudinaryService.extractPublicId(newlyUploadedUrl);
+        if (newPublicId != null) {
+          unawaited(CloudinaryService.deleteImage(newPublicId));
+        }
+      }
+      Get.snackbar("Error", "Could not save profile changes. Please try again.");
     } finally {
       isLoading.value = false;
     }

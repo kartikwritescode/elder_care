@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
+import '../../../app/widgets/eldercare_loaders.dart';
 import '../../../app/widgets/app_cached_image.dart';
 import '../../../core/models/user_model.dart';
 import '../../auth/controllers/auth_controller.dart';
@@ -23,14 +24,18 @@ class LinkedUsersScreen extends StatelessWidget {
         elevation: 0,
         backgroundColor: Colors.transparent,
         title: Text(
-          "Manage Care Receivers",
+          auth.user.value?.role == 'receiver'
+              ? "My Caregivers"
+              : "Manage Care Receivers",
           style: GoogleFonts.nunito(
             color: Colors.black87,
             fontWeight: FontWeight.bold,
           ),
         ),
         leading: IconButton(
-          icon: Icon(Icons.arrow_back, color: Colors.black),
+          tooltip: 'Back',
+          constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+          icon: const Icon(Icons.arrow_back, color: Colors.black),
           onPressed: () => Navigator.of(context).pop(),
         ),
         actions: [
@@ -56,8 +61,8 @@ class LinkedUsersScreen extends StatelessWidget {
 
       body: Obx(() {
         if (controller.isLoading.value) {
-          return Center(
-            child: CircularProgressIndicator(color: Color(0xFF7AB7A7)),
+          return const Center(
+            child: ShieldSilkDrawLoader(size: 76),
           );
         }
 
@@ -169,6 +174,8 @@ class LinkedUsersScreen extends StatelessWidget {
                   ),
 
                   IconButton(
+                    tooltip: 'Remove link with ${user.fullName ?? 'user'}',
+                    constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
                     icon: Icon(Icons.remove_circle_outline,
                         color: Colors.redAccent, size: w * 0.08),
                     onPressed: () => controller.removeLink(user),

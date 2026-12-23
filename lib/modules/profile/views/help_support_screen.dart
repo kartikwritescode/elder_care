@@ -4,6 +4,7 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:flutter/services.dart';
 import '../../../app/utils/mail_utils.dart';
 import '../controllers/help_support_controller.dart';
+import '../controllers/profile_controller.dart';
 import 'about_screen.dart';
 import 'policies_screen.dart';
 
@@ -208,12 +209,36 @@ class HelpSupportScreen extends StatelessWidget {
             ),
           ),
           SizedBox(height: h * 0.015),
-          Text(
-            // 'Version ${controller.appVersion.value}',
-            'Version 2.0.1',
-            style: GoogleFonts.nunito(
-                color: Colors.black54, fontSize: Get.height * 0.015),
+          Center(
+            child: TextButton(
+              style: TextButton.styleFrom(
+                minimumSize: const Size(120, 48),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+              onPressed: () {
+                final profileController = Get.isRegistered<ProfileController>()
+                    ? Get.find<ProfileController>()
+                    : Get.put(ProfileController());
+                profileController.onDeleteAccountTap();
+              },
+              child: Text(
+                'Delete Account',
+                style: GoogleFonts.nunito(
+                  color: Colors.redAccent.withValues(alpha: 0.85),
+                  fontWeight: FontWeight.w700,
+                  fontSize: w * 0.036,
+                ),
+              ),
+            ),
           ),
+          SizedBox(height: h * 0.01),
+          Obx(() => Text(
+                controller.appVersion.value.isNotEmpty
+                    ? 'Version ${controller.appVersion.value}'
+                    : 'Version —',
+                style: GoogleFonts.nunito(
+                    color: Colors.black54, fontSize: Get.height * 0.015),
+              )),
 
 
 

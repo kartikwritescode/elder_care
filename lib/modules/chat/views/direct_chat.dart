@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import '../../../app/widgets/eldercare_loaders.dart';
 import '../../../core/repositories/user_repository.dart';
 import '../../../core/services/cache_service.dart';
 import '../../auth/controllers/auth_controller.dart';
@@ -38,7 +39,7 @@ class _DirectChatScreenState extends State<DirectChatScreen> {
           : Get.put(DirectChatResolverController());
 
       if (controller.isLoading.value) {
-        return const Center(child: CircularProgressIndicator());
+        return const Center(child: ShieldSilkDrawLoader(size: 76));
       }
 
       if (controller.error.value != null) {
@@ -82,24 +83,63 @@ class DirectChatResolverController extends GetxController {
   final partnerPhone = RxnString();
   final chatId = RxnString();
   final partnerId = RxnString();
+  Worker? _receiverWorker;
+  int _resolveGeneration = 0;
 
   @override
   void onInit() {
     super.onInit();
+    if (Get.isRegistered<NavController>()) {
+      _receiverWorker = ever<String>(
+        Get.find<NavController>().linkedReceiverId,
+        (_) {
+          if (!isClosed) resolve();
+        },
+      );
+    }
     resolve();
   }
 
+  @override
+  void onClose() {
+    _receiverWorker?.dispose();
+    _receiverWorker = null;
+    super.onClose();
+  }
+
+  void _clearResolved() {
+    partnerId.value = null;
+    partnerName.value = null;
+    partnerImage.value = null;
+    partnerPhone.value = null;
+    chatId.value = null;
+  }
+
+  String _cacheKeyFor(String myId, String? selectedReceiverId) {
+    if (selectedReceiverId != null && selectedReceiverId.isNotEmpty) {
+      return CacheService.userKey(myId, 'direct_chat_info:$selectedReceiverId');
+    }
+    return CacheService.userKey(myId, 'direct_chat_info');
+  }
+
   Future<void> resolve() async {
+    final gen = ++_resolveGeneration;
     final me = auth?.user.value;
     if (me == null) {
+      _clearResolved();
       error.value = "User not authenticated.";
       isLoading.value = false;
       return;
     }
     final myId = me.id;
-    final cacheKey = CacheService.userKey(myId, 'direct_chat_info');
+    final preferredReceiverId = (me.role == 'caregiver' &&
+            Get.isRegistered<NavController>() &&
+            Get.find<NavController>().linkedReceiverId.value.isNotEmpty)
+        ? Get.find<NavController>().linkedReceiverId.value
+        : null;
+    final cacheKey = _cacheKeyFor(myId, preferredReceiverId);
 
-    // 1. Load cached chat metadata for instant display
+    // 1. Load cached chat metadata scoped to the selected partner for instant display
     final cached = CacheService.instance.get<Map<String, dynamic>>(
       cacheKey,
       fromJson: (json) => Map<String, dynamic>.from(json as Map),
@@ -115,26 +155,44 @@ class DirectChatResolverController extends GetxController {
       if (partnerId.value != null && chatId.value != null) {
         isLoading.value = false;
       }
+    } else {
+      isLoading.value = true;
     }
 
     try {
-      // 2. Fetch linked partner using limit(1) so multi-link accounts never throw PGRST116
+      // 2. Fetch linked partner (respecting caregiver's selected receiver)
       final links = me.role == 'receiver'
           ? await supabase
               .from('care_links')
               .select('caregiver_id')
               .eq('receiver_id', myId)
               .limit(1)
-          : await supabase
-              .from('care_links')
-              .select('receiver_id')
-              .eq('caregiver_id', myId)
-              .limit(1);
+              .timeout(const Duration(seconds: 15))
+          : (preferredReceiverId != null
+              ? await supabase
+                  .from('care_links')
+                  .select('receiver_id')
+                  .eq('caregiver_id', myId)
+                  .eq('receiver_id', preferredReceiverId)
+                  .limit(1)
+                  .timeout(const Duration(seconds: 15))
+              : await supabase
+                  .from('care_links')
+                  .select('receiver_id')
+                  .eq('caregiver_id', myId)
+                  .limit(1)
+                  .timeout(const Duration(seconds: 15)));
+
+      if (gen != _resolveGeneration || isClosed) return;
 
       if (links.isEmpty) {
-        if (partnerId.value == null) {
-          error.value = "No care partner linked yet.";
-        }
+        // Clear stale cached partner/chat so unlinked accounts can never stay open.
+        await CacheService.instance.remove(cacheKey);
+        await CacheService.instance.remove(
+          CacheService.userKey(myId, 'direct_chat_info'),
+        );
+        _clearResolved();
+        error.value = "No care partner linked yet.";
         return;
       }
 
@@ -144,9 +202,9 @@ class DirectChatResolverController extends GetxController {
           ?.toString();
 
       if (resolvedPartnerId == null || resolvedPartnerId.isEmpty) {
-        if (partnerId.value == null) {
-          error.value = "No care partner linked yet.";
-        }
+        await CacheService.instance.remove(cacheKey);
+        _clearResolved();
+        error.value = "No care partner linked yet.";
         return;
       }
 
@@ -157,6 +215,7 @@ class DirectChatResolverController extends GetxController {
           ? Get.find<UserRepository>()
           : UserRepository(supabase: supabase);
       final partner = await userRepo.getLinkedPartnerProfile(resolvedPartnerId);
+      if (gen != _resolveGeneration || isClosed) return;
 
       if (partner != null) {
         partnerName.value = partner.fullName ?? 'Care Partner';
@@ -173,7 +232,8 @@ class DirectChatResolverController extends GetxController {
           'user_a': myId,
           'user_b': resolvedPartnerId,
         },
-      );
+      ).timeout(const Duration(seconds: 15));
+      if (gen != _resolveGeneration || isClosed) return;
 
       String? resolvedChatId;
       if (rpcResult is String && rpcResult.isNotEmpty) {
@@ -199,7 +259,7 @@ class DirectChatResolverController extends GetxController {
       chatId.value = resolvedChatId;
       error.value = null;
 
-      // 5. Persist resolved direct chat info to cache
+      // 5. Persist resolved direct chat info scoped to this receiver/partner
       await CacheService.instance.set(cacheKey, {
         'partnerId': partnerId.value,
         'partnerName': partnerName.value,
@@ -209,11 +269,13 @@ class DirectChatResolverController extends GetxController {
       });
     } catch (e) {
       debugPrint("DirectChatResolverController.resolve error: $e");
-      if (chatId.value == null) {
+      if (gen == _resolveGeneration && chatId.value == null) {
         error.value = "Could not load chat. Please try again.";
       }
     } finally {
-      isLoading.value = false;
+      if (gen == _resolveGeneration && !isClosed) {
+        isLoading.value = false;
+      }
     }
   }
 }

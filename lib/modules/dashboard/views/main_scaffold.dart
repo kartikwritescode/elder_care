@@ -1,4 +1,5 @@
 import 'package:elder_care/modules/care_receiver/views/schedule_screen.dart';
+import '../../../app/widgets/eldercare_loaders.dart';
 import 'package:elder_care/modules/care_receiver/widgets/sos_floating_button.dart';
 import 'package:elder_care/modules/chat/views/direct_chat.dart';
 import 'package:flutter/material.dart';
@@ -19,6 +20,7 @@ import '../controllers/nav_controller.dart';
 import '../../profile/views/profile_screen.dart';
 import '../../care_receiver/views/carereciever_dashboard.dart';
 import '../../caregiver/views/location_screen.dart';
+import '../../../core/services/notification_service.dart';
 
 class MainScaffold extends StatefulWidget {
   const MainScaffold({super.key});
@@ -149,6 +151,12 @@ class _MainScaffoldState extends State<MainScaffold> {
       const ScheduleScreen(),
       ProfileScreen(),
     ];
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        NotificationService.consumePendingNotificationTap();
+      }
+    });
   }
 
 
@@ -159,7 +167,9 @@ class _MainScaffoldState extends State<MainScaffold> {
     if (user == null) {
       return const Scaffold(
         backgroundColor: Color(0xFF121212),
-        body: Center(child: CircularProgressIndicator()),
+        body: Center(
+          child: ShieldSilkDrawLoader(size: 76, darkSurface: true),
+        ),
       );
     }
 
@@ -200,17 +210,18 @@ class _MainScaffoldState extends State<MainScaffold> {
 
         final index = navController.selectedIndex.value;
 
-        // 🏠 Receiver Home → SOS only
+        // Receiver Home -> SOS only
         if (index == 0) {
           return SOSFab(Get.find<ReceiverDashboardController>());
         }
 
-        // 📅 Schedule → Add Task only
+        // Schedule -> Add Task only
         if (index == 2) {
           return FloatingActionButton(
             heroTag: 'addTask',
+            tooltip: 'Add task',
             backgroundColor: kTeal,
-            child: const Icon(Icons.add,color: Colors.white,),
+            child: const Icon(Icons.add, color: Colors.white),
             onPressed: () async {
               final currentIndex = navController.selectedIndex.value;
 
@@ -229,7 +240,6 @@ class _MainScaffoldState extends State<MainScaffold> {
                 );
               }
             },
-
           );
         }
 

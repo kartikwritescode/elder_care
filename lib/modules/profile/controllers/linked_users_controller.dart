@@ -1,10 +1,12 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import '../../../app/widgets/eldercare_loaders.dart';
 import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import '../../../app/utils/user_error_messages.dart';
 import '../../../core/models/user_model.dart';
 import '../../../core/repositories/user_repository.dart';
 import '../../../core/services/cache_service.dart';
@@ -12,15 +14,19 @@ import '../../../core/services/location_realtime_manager.dart';
 import '../../../core/services/native_geofence_service.dart';
 import '../../auth/controllers/auth_controller.dart';
 import '../../caregiver/controllers/care_link_controller.dart';
+import '../../caregiver/controllers/caregiver_dashboard_controller.dart';
 import '../../caregiver/controllers/location_controller.dart';
+import '../../chat/views/direct_chat.dart';
 
 class LinkedUsersController extends GetxController {
   final AuthController auth = Get.find<AuthController>();
   final SupabaseClient supabase = Supabase.instance.client;
 
   RxBool isLoading = false.obs;
+  RxBool isSubmittingInvite = false.obs;
   RxList<UserModel> linkedUsers = <UserModel>[].obs;
   RxList<PendingCareLinkConsent> pendingConsents = <PendingCareLinkConsent>[].obs;
+  final Set<String> _removingIds = <String>{};
 
   @override
   void onInit() {
@@ -87,10 +93,10 @@ class LinkedUsersController extends GetxController {
 
                 SizedBox(height: h * 0.028),
 
-                /// Text field
+                /// Text field (generous maxLength so pasted codes with spaces never truncate)
                 TextField(
                   controller: careIdController,
-                  maxLength: 14,
+                  maxLength: 32,
                   textCapitalization: TextCapitalization.characters,
                   decoration: InputDecoration(
                     labelText: "Invite Code",
@@ -148,39 +154,56 @@ class LinkedUsersController extends GetxController {
                       ),
                     ),
 
-                    ElevatedButton(
-                      onPressed: () {
-                        final enteredId = careIdController.text
-                            .trim()
-                            .toUpperCase()
-                            .replaceAll(RegExp(r'[^A-Z0-9]'), '');
+                    Obx(
+                      () => ElevatedButton(
+                        onPressed: isSubmittingInvite.value
+                            ? null
+                            : () async {
+                                final enteredId = careIdController.text
+                                    .trim()
+                                    .toUpperCase()
+                                    .replaceAll(RegExp(r'[^A-Z0-9]'), '');
 
-                        if (enteredId.length != 12) {
-                          errorText.value = "Invite code must be 12 characters.";
-                          return;
-                        }
+                                if (enteredId.length != 12) {
+                                  errorText.value =
+                                      "Invite code must be 12 characters.";
+                                  return;
+                                }
 
-                        addLinkedUser(enteredId);
-                        Get.back();
-                      },
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: const Color(0xFF7AB7A7),
-                        padding: EdgeInsets.symmetric(
-                          horizontal: w * 0.09,
-                          vertical: h * 0.015,
+                                errorText.value = "";
+                                final ok = await addLinkedUser(enteredId);
+                                if (ok && Get.isDialogOpen == true) {
+                                  Get.back();
+                                } else if (!ok) {
+                                  errorText.value =
+                                      "Could not link with this code. Please check and try again.";
+                                }
+                              },
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: const Color(0xFF7AB7A7),
+                          padding: EdgeInsets.symmetric(
+                            horizontal: w * 0.09,
+                            vertical: h * 0.015,
+                          ),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(w * 0.04),
+                          ),
+                          elevation: 6,
                         ),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(w * 0.04),
-                        ),
-                        elevation: 6,
-                      ),
-                      child: Text(
-                        "Add",
-                        style: GoogleFonts.nunito(
-                          color: Colors.white,
-                          fontSize: w * 0.045,
-                          fontWeight: FontWeight.bold,
-                        ),
+                        child: isSubmittingInvite.value
+                            ? const ShieldSilkDrawLoader(
+                                size: 22,
+                                color: Colors.white,
+                                checkColor: Colors.white,
+                              )
+                            : Text(
+                                "Add",
+                                style: GoogleFonts.nunito(
+                                  color: Colors.white,
+                                  fontSize: w * 0.045,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
                       ),
                     ),
                   ],
@@ -202,37 +225,43 @@ class LinkedUsersController extends GetxController {
   // ----------------------------------------------------------
   // ADD LINKED USER VIA EXPIRING CSPRNG INVITE + RECEIVER CONSENT
   // ----------------------------------------------------------
-  Future<void> addLinkedUser(String inviteCode) async {
+  Future<bool> addLinkedUser(String inviteCode) async {
+    if (isSubmittingInvite.value) return false;
     try {
-      isLoading.value = true;
+      isSubmittingInvite.value = true;
 
       final res = await supabase.rpc(
         'request_care_link_with_invite',
         params: {'p_code': inviteCode},
-      );
+      ).timeout(const Duration(seconds: 15));
       final rows = res is List ? res : (res != null ? [res] : const []);
       if (rows.isEmpty) {
         Get.snackbar("Error", "Could not submit invite request.");
-        return;
+        return false;
       }
       final row = Map<String, dynamic>.from(rows.first as Map);
       if (row['ok'] != true) {
         Get.snackbar(
-          "Error",
-          row['error_message']?.toString() ?? "Invalid or expired invite code.",
+          "Could Not Connect",
+          UserErrorMessages.friendlyError(
+            row['error_message'] ?? 'invalid code',
+            fallback: "Invalid or expired invite code. Ask your care receiver for a new code.",
+          ),
         );
-        return;
+        return false;
       }
 
       Get.snackbar(
         "Request Sent",
         "Waiting for the care receiver to approve the link on their phone.",
       );
+      return true;
     } catch (e) {
       if (kDebugMode) debugPrint("addLinkedUser error: $e");
       Get.snackbar("Error", "Could not send link request.");
+      return false;
     } finally {
-      isLoading.value = false;
+      isSubmittingInvite.value = false;
     }
   }
 
@@ -418,6 +447,8 @@ class LinkedUsersController extends GetxController {
     );
 
     if (confirmed != true) return;
+    if (_removingIds.contains(user.id)) return;
+    _removingIds.add(user.id);
 
     try {
       isLoading.value = true;
@@ -429,14 +460,16 @@ class LinkedUsersController extends GetxController {
             .delete()
             .eq('caregiver_id', currentUser.id)
             .eq('receiver_id', user.id)
-            .select('caregiver_id, receiver_id');
+            .select('caregiver_id, receiver_id')
+            .timeout(const Duration(seconds: 15));
       } else {
         deletedRows = await supabase
             .from('care_links')
             .delete()
             .eq('receiver_id', currentUser.id)
             .eq('caregiver_id', user.id)
-            .select('caregiver_id, receiver_id');
+            .select('caregiver_id, receiver_id')
+            .timeout(const Duration(seconds: 15));
       }
 
       if (deletedRows.isEmpty) {
@@ -444,14 +477,18 @@ class LinkedUsersController extends GetxController {
         return;
       }
 
-      // Tear down realtime subscriptions / location controller / geofence for unlinked user.
+      // Tear down ONLY the unlinked user's realtime stream / location controller.
       if (currentUser.role == "caregiver") {
         if (Get.isRegistered<LocationController>(tag: user.id)) {
           Get.delete<LocationController>(tag: user.id, force: true);
         }
-        LocationRealtimeManager.instance.clearAll();
-      } else {
-        await NativeGeofenceService.removeGeofence();
+        LocationRealtimeManager.instance.clearReceiver(user.id);
+        await CacheService.instance.remove(
+          CacheService.userKey(currentUser.id, 'direct_chat_info:${user.id}'),
+        );
+        await CacheService.instance.remove(
+          CacheService.userKey(currentUser.id, 'direct_chat_info'),
+        );
       }
 
       // Invalidate stale link caches and refresh linked list.
@@ -463,8 +500,20 @@ class LinkedUsersController extends GetxController {
       await fetchLinkedUsers();
       await CacheService.instance.set(linkKey, linkedUsers.isNotEmpty);
 
-      if (currentUser.role != "caregiver" && linkedUsers.isEmpty) {
+      if (currentUser.role == "caregiver") {
+        if (Get.isRegistered<CaregiverDashboardController>()) {
+          await Get.find<CaregiverDashboardController>().loadReceiver();
+        }
+        if (Get.isRegistered<DirectChatResolverController>()) {
+          await Get.find<DirectChatResolverController>().resolve();
+        }
+      } else if (linkedUsers.isEmpty) {
+        // Remove geofence only when NO linked caregivers remain.
+        await NativeGeofenceService.removeGeofence();
         await NativeGeofenceService.clearOnLogout();
+        await CacheService.instance.remove(
+          CacheService.userKey(currentUser.id, 'direct_chat_info'),
+        );
       }
 
       Get.snackbar("Removed", "User unlinked successfully.");
@@ -472,6 +521,7 @@ class LinkedUsersController extends GetxController {
       debugPrint("removeLink error: $e");
       Get.snackbar("Error", "Could not remove link.");
     } finally {
+      _removingIds.remove(user.id);
       isLoading.value = false;
     }
   }

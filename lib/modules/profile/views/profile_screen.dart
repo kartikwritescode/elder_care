@@ -1,9 +1,12 @@
 import 'dart:io';
 import 'package:elder_care/modules/auth/controllers/auth_controller.dart';
+import 'package:elder_care/modules/splash/views/loading_showcase_screen.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
 import '../../../app/widgets/app_cached_image.dart';
+import '../../../app/widgets/eldercare_loaders.dart';
 
 import '../controllers/profile_controller.dart';
 
@@ -71,7 +74,10 @@ class ProfileScreen extends StatelessWidget {
                 return Column(
                   children: [
                     Center(
-                      child: GestureDetector(
+                      child: Semantics(
+                        button: true,
+                        label: 'Edit profile photo',
+                        child: GestureDetector(
                         onTap: controller.onEditProfileTap,
                         child: Stack(
                           clipBehavior: Clip.none,
@@ -118,13 +124,10 @@ class ProfileScreen extends StatelessWidget {
                                     color: Colors.black.withValues(alpha: 0.35),
                                   ),
                                   child: Center(
-                                    child: SizedBox(
-                                      width: w * 0.08,
-                                      height: w * 0.08,
-                                      child: const CircularProgressIndicator(
-                                        color: Colors.white,
-                                        strokeWidth: 3,
-                                      ),
+                                    child: ShieldSilkDrawLoader(
+                                      size: w * 0.14,
+                                      darkSurface: true,
+                                      color: Colors.white,
                                     ),
                                   ),
                                 ),
@@ -165,6 +168,7 @@ class ProfileScreen extends StatelessWidget {
                           ],
                         ),
                       ),
+                      ),
                     ),
 
 
@@ -197,8 +201,11 @@ class ProfileScreen extends StatelessWidget {
                     SizedBox(height: h * 0.01),
 
                     /// Role + Care ID
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
+                    Wrap(
+                      alignment: WrapAlignment.center,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      spacing: w * 0.03,
+                      runSpacing: 6,
                       children: [
                         Container(
                           padding: EdgeInsets.symmetric(
@@ -219,8 +226,7 @@ class ProfileScreen extends StatelessWidget {
                           ),
                         ),
 
-                        if (user?.careId != null) ...[
-                          SizedBox(width: w * 0.03),
+                        if (user?.careId != null)
                           Text(
                             "•  Care ID: ${user!.careId}",
                             style: GoogleFonts.nunito(
@@ -228,7 +234,6 @@ class ProfileScreen extends StatelessWidget {
                               fontWeight: FontWeight.w600,
                             ),
                           ),
-                        ]
                       ],
                     ),
                   ],
@@ -284,6 +289,15 @@ class ProfileScreen extends StatelessWidget {
                         onTap: controller.onHelpTap,
                         w: w,
                       ),
+                      if (kDebugMode) ...[
+                        Divider(color: Colors.grey.shade200),
+                        _menuTile(
+                          icon: Icons.auto_awesome_outlined,
+                          label: "Loading Studio (Preview)",
+                          onTap: () => Get.to(() => const LoadingShowcaseScreen()),
+                          w: w,
+                        ),
+                      ],
                     ],
                   ),
                 ),
@@ -316,23 +330,7 @@ class ProfileScreen extends StatelessWidget {
                 ),
               ),
 
-              SizedBox(height: h * 0.01),
-
-              Center(
-                child: TextButton(
-                  onPressed: controller.onDeleteAccountTap,
-                  child: Text(
-                    "Delete Account",
-                    style: GoogleFonts.nunito(
-                      color: Colors.redAccent.withValues(alpha: 0.85),
-                      fontWeight: FontWeight.w700,
-                      fontSize: w * 0.036,
-                    ),
-                  ),
-                ),
-              ),
-
-              SizedBox(height: h * 0.01),
+              SizedBox(height: h * 0.015),
 
               /// Footer (dynamically read from pubspec.yaml via package_info_plus)
               Center(

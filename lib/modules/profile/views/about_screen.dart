@@ -1,24 +1,28 @@
-// lib/presentation/screens/help_support/about_screen.dart
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
-import 'package:flutter/services.dart';
+
+import '../../../core/config/app_config.dart';
 
 class AboutScreen extends StatelessWidget {
   const AboutScreen({super.key});
 
   static const String aboutText = '''
-ElderCare is designed to make caregiving simpler, safer, and more connected for families and caregivers.
+ElderCare is designed to make caregiving simpler and more connected for families and caregivers.
 The app provides:
- - Easy caregiver / care-receiver linking
- - Task & reminder management
- - Location assistance for safety and check-ins
+ - Consent-based caregiver / care-receiver linking
+ - Task & medication reminder coordination
+ - Location and Safe Zone check-ins (when enabled and permitted)
  - Secure profile and connection management
- - Emergency procedures (SOS) and quick contact options
+ - Best-effort SOS alert notifications and quick emergency dialing
+
+Important Notice:
+ElderCare is NOT a medical device and does not diagnose, treat, cure, or prevent any medical condition. Always consult a qualified healthcare professional for medical advice.
+Emergency alerts depend on internet, GPS, device battery, and push notification delivery and are NOT a replacement for emergency services. For life-threatening emergencies, call 112 (or your local emergency number) immediately.
 
 Developer: Kartik Kumar
-Email: work.kartikkumar@gmail.com
-
+Support & Privacy: work.kartikkumar@gmail.com
 ''';
 
   @override
@@ -33,9 +37,9 @@ Email: work.kartikkumar@gmail.com
         backgroundColor: Colors.transparent,
         elevation: 0,
         foregroundColor: Colors.black87,
-        leading: IconButton(onPressed: () => Get.back(), icon: Icon(Icons.arrow_back)),
+        leading: IconButton(onPressed: () => Get.back(), icon: const Icon(Icons.arrow_back)),
       ),
-      body: Container(
+      body: SingleChildScrollView(
         padding: EdgeInsets.symmetric(horizontal: w * 0.06, vertical: h * 0.02),
         child: Column(
           children: [
@@ -44,8 +48,11 @@ Email: work.kartikkumar@gmail.com
             Text('ElderCare', style: GoogleFonts.nunito(fontSize: w * 0.06, fontWeight: FontWeight.w900)),
             SizedBox(height: h * 0.02),
             Text(aboutText, style: GoogleFonts.nunito(fontSize: w * 0.036, height: 1.5)),
-            Spacer(),
-            Text('Contact: work.kartikkumar@gmail.com', style: GoogleFonts.nunito(color: Colors.black54)),
+            SizedBox(height: h * 0.03),
+            Text(
+              'Contact: ${AppConfig.supportEmail}',
+              style: GoogleFonts.nunito(color: Colors.black54),
+            ),
             SizedBox(height: h * 0.02),
           ],
         ),
