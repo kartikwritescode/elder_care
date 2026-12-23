@@ -5,6 +5,7 @@ import 'package:get/get.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../../core/models/user_model.dart';
 import '../../../core/repositories/user_repository.dart';
+import '../../../core/services/alarm_sync_service.dart';
 import '../../../core/services/app_image_cache_manager.dart';
 import '../../../core/services/cache_service.dart';
 import '../../../core/services/location_realtime_manager.dart';
@@ -70,6 +71,67 @@ class AuthController extends GetxController {
   bool _isCleaningUpLogout = false;
   bool _isLoggingOut = false;
   bool _isSigningUp = false;
+  bool _isLoggingIn = false;
+  bool _isOAuthInFlight = false;
+  bool _isUpdatingRole = false;
+
+  static final RegExp _emailRegex =
+      RegExp(r'^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$');
+
+  /// Validates email addresses including `+` tags and modern TLDs (e.g. `.health`).
+  static bool isValidEmail(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty || trimmed.length > 254) return false;
+    return _emailRegex.hasMatch(trimmed);
+  }
+
+  /// Validates password strength consistently across SignUp and Reset flows.
+  /// Returns an error message string, or `null` when valid.
+  static String? validatePassword(String? raw) {
+    final value = (raw ?? '').trim();
+    if (value.isEmpty) return 'Please enter your password';
+    if (value.length < 8) return 'Password must be at least 8 characters';
+    if (value.length > 128) return 'Password must be 128 characters or fewer';
+    const weakDefaults = {
+      '12345678',
+      '123456789',
+      '1234567890',
+      'password',
+      'password1',
+      'qwerty123',
+      'abcdefgh',
+    };
+    if (weakDefaults.contains(value.toLowerCase()) ||
+        RegExp(r'^(.)\1+$').hasMatch(value)) {
+      return 'Please choose a stronger password';
+    }
+    return null;
+  }
+
+  static String _friendlyAuthError(Object e) {
+    final raw = e.toString().replaceAll('Exception: ', '');
+    final lower = raw.toLowerCase();
+    if (lower.contains('already registered') || lower.contains('user_already_exists')) {
+      return 'An account with this email already exists.';
+    }
+    if (lower.contains('invalid login credentials') ||
+        lower.contains('invalid email or password')) {
+      return 'Invalid email or password.';
+    }
+    if (lower.contains('email not confirmed')) {
+      return 'Please verify your email address before logging in.';
+    }
+    if (lower.contains('otp_expired') || lower.contains('expired')) {
+      return 'This link has expired. Please request a new one.';
+    }
+    if (lower.contains('rate limit') || lower.contains('429')) {
+      return 'Too many attempts. Please wait a moment and try again.';
+    }
+    if (lower.contains('timeout') || lower.contains('socketexception')) {
+      return 'Network error. Please check your connection and try again.';
+    }
+    return 'Authentication failed. Please try again.';
+  }
 
   /// Builds a privacy-safe DiceBear avatar URL seeded with the user's opaque UUID
   /// instead of exposing raw email addresses (EL-024).
@@ -126,6 +188,13 @@ class AuthController extends GetxController {
           await fetchRoleAndNavigate(session.user.id);
         } catch (e) {
           debugPrint("Error handling signedIn event: $e");
+          Get.snackbar(
+            'Sign-In Error',
+            _friendlyAuthError(e),
+            snackPosition: SnackPosition.BOTTOM,
+            backgroundColor: Colors.red,
+            colorText: Colors.white,
+          );
         }
         return;
       }
@@ -198,7 +267,11 @@ class AuthController extends GetxController {
       final careLinkController = Get.isRegistered<CareLinkController>()
           ? Get.find<CareLinkController>()
           : Get.put(CareLinkController(), permanent: true);
-      await careLinkController.generateAndAssignCareId(response.user!.id);
+      try {
+        await careLinkController.generateAndAssignCareId(response.user!.id);
+      } catch (careIdErr) {
+        debugPrint("Initial care_id assignment failed (will retry on navigation): $careIdErr");
+      }
 
       nameController.clear();
       emailController.clear();
@@ -209,7 +282,7 @@ class AuthController extends GetxController {
     } catch (e) {
       Get.snackbar(
         'Error',
-        e.toString().replaceAll('Exception: ', ''),
+        _friendlyAuthError(e),
         snackPosition: SnackPosition.BOTTOM,
         backgroundColor: Colors.red,
         colorText: Colors.white,
@@ -223,14 +296,18 @@ class AuthController extends GetxController {
   // 🔐 LOGIN (EMAIL + PASSWORD)
 
   Future<void> logIn() async {
+    if (_isLoggingIn || isLoading.value) return;
+    _isLoggingIn = true;
     isLoading.value = true;
     wrongPassword.value = false;
 
     try {
-      final response = await supabase.auth.signInWithPassword(
-        email: emailController.text.trim(),
-        password: passwordController.text.trim(),
-      );
+      final response = await supabase.auth
+          .signInWithPassword(
+            email: emailController.text.trim(),
+            password: passwordController.text.trim(),
+          )
+          .timeout(const Duration(seconds: 20));
 
       if (response.user == null) {
         wrongPassword.value = true;
@@ -251,12 +328,13 @@ class AuthController extends GetxController {
 
       Get.snackbar(
         'Error',
-        message.replaceAll('Exception: ', ''),
+        _friendlyAuthError(e),
         snackPosition: SnackPosition.BOTTOM,
         backgroundColor: Colors.red,
         colorText: Colors.white,
       );
     } finally {
+      _isLoggingIn = false;
       isLoading.value = false;
     }
   }
@@ -264,12 +342,22 @@ class AuthController extends GetxController {
   // 🤳 GOOGLE LOGIN
 
   Future<void> signInWithGoogle() async {
+    if (_isOAuthInFlight || isLoading.value) return;
+    _isOAuthInFlight = true;
+    isLoading.value = true;
     try {
-      await supabase.auth.signInWithOAuth(
+      final launched = await supabase.auth.signInWithOAuth(
         OAuthProvider.google,
         redirectTo: 'io.supabase.flutter://login-callback/',
         authScreenLaunchMode: LaunchMode.externalApplication,
       );
+      if (!launched) {
+        Get.snackbar(
+          "Login Cancelled",
+          "Google sign-in was cancelled or could not be opened.",
+          snackPosition: SnackPosition.BOTTOM,
+        );
+      }
     } catch (e) {
       debugPrint("Google Login Error: $e");
       Get.snackbar(
@@ -279,18 +367,31 @@ class AuthController extends GetxController {
         colorText: Colors.white,
         snackPosition: SnackPosition.BOTTOM,
       );
+    } finally {
+      _isOAuthInFlight = false;
+      isLoading.value = false;
     }
   }
 
   // 📘 FACEBOOK LOGIN
 
   Future<void> signInWithFacebook() async {
+    if (_isOAuthInFlight || isLoading.value) return;
+    _isOAuthInFlight = true;
+    isLoading.value = true;
     try {
-      await supabase.auth.signInWithOAuth(
+      final launched = await supabase.auth.signInWithOAuth(
         OAuthProvider.facebook,
         redirectTo: 'io.supabase.flutter://login-callback/',
         authScreenLaunchMode: LaunchMode.externalApplication,
       );
+      if (!launched) {
+        Get.snackbar(
+          "Login Cancelled",
+          "Facebook sign-in was cancelled or could not be opened.",
+          snackPosition: SnackPosition.BOTTOM,
+        );
+      }
     } catch (_) {
       Get.snackbar(
         "Login Error",
@@ -299,6 +400,9 @@ class AuthController extends GetxController {
         colorText: Colors.white,
         snackPosition: SnackPosition.BOTTOM,
       );
+    } finally {
+      _isOAuthInFlight = false;
+      isLoading.value = false;
     }
   }
 
@@ -339,12 +443,34 @@ class AuthController extends GetxController {
     _isCleaningUpLogout = true;
 
     try {
-      final currentUid = userId ?? user.value?.id;
-      final linkedReceiverId = Get.isRegistered<CaregiverDashboardController>()
-          ? Get.find<CaregiverDashboardController>().receiverId.value
-          : '';
+      String? authUid;
+      try {
+        authUid = supabase.auth.currentUser?.id;
+      } catch (_) {}
+      final currentUid = userId ?? user.value?.id ?? authUid;
+      final receiverIdsToClear = <String>{};
+      if (Get.isRegistered<CaregiverDashboardController>()) {
+        final cg = Get.find<CaregiverDashboardController>();
+        if (cg.receiverId.value.isNotEmpty) {
+          receiverIdsToClear.add(cg.receiverId.value);
+        }
+        for (final r in cg.linkedReceivers) {
+          if (r.id.isNotEmpty) receiverIdsToClear.add(r.id);
+        }
+      }
 
       if (!skipPlatformCalls) {
+        // 0. Best-effort flush of any queued dose events before wiping alarm prefs.
+        if (currentUid != null && currentUid.isNotEmpty) {
+          try {
+            await AlarmSyncService.flushPendingDoseEvents(
+              supabase: supabase,
+              userId: currentUid,
+              timeout: const Duration(seconds: 4),
+            );
+          } catch (_) {}
+        }
+
         // 1. Stop native Android geofencing & scheduled alarms, and clear stored credentials.
         await NativeGeofenceService.clearOnLogout();
         await NativeAlarmService.clearAllAlarms();
@@ -362,9 +488,10 @@ class AuthController extends GetxController {
       }
 
       // 4. Cleanly close & delete user-scoped controllers (including tagged instances).
-      if (linkedReceiverId.isNotEmpty &&
-          Get.isRegistered<LocationController>(tag: linkedReceiverId)) {
-        Get.delete<LocationController>(tag: linkedReceiverId, force: true);
+      for (final rid in receiverIdsToClear) {
+        if (Get.isRegistered<LocationController>(tag: rid)) {
+          Get.delete<LocationController>(tag: rid, force: true);
+        }
       }
 
       final chatIds = List<String>.from(ChatController.activeChatIds);
@@ -388,7 +515,10 @@ class AuthController extends GetxController {
         Get.delete<ActivityController>(force: true);
       }
 
-      // Reset permanent task/event controllers and lazy schedule controller.
+      // Reset permanent task/event/link controllers and lazy schedule controller.
+      if (Get.isRegistered<CareLinkController>()) {
+        Get.find<CareLinkController>().resetState();
+      }
       if (Get.isRegistered<TaskController>()) {
         Get.find<TaskController>().resetState();
       }
@@ -416,18 +546,19 @@ class AuthController extends GetxController {
         Get.delete<CaregiverDashboardController>(force: true);
       }
       if (Get.isRegistered<ReceiverDashboardController>()) {
+        Get.find<ReceiverDashboardController>().prepareForLogout();
         Get.delete<ReceiverDashboardController>(force: true);
       }
       if (Get.isRegistered<ProfileController>()) {
         Get.delete<ProfileController>(force: true);
       }
 
-      // 5. Clear both current user AND linked receiver caches.
+      // 5. Clear both current user AND all linked receiver caches.
       if (currentUid != null && currentUid.isNotEmpty) {
         await CacheService.instance.clearUserCache(currentUid);
       }
-      if (linkedReceiverId.isNotEmpty) {
-        await CacheService.instance.clearUserCache(linkedReceiverId);
+      for (final rid in receiverIdsToClear) {
+        await CacheService.instance.clearUserCache(rid);
       }
       if (!skipPlatformCalls) {
         await AppImageCacheManager.emptyCache();
@@ -446,10 +577,14 @@ class AuthController extends GetxController {
     _isLoggingOut = true;
     try {
       isLoading.value = true;
-      final currentUid = user.value?.id;
+      final currentUid = user.value?.id ?? supabase.auth.currentUser?.id;
 
       await performLogoutCleanup(userId: currentUid);
-      await supabase.auth.signOut();
+      try {
+        await supabase.auth.signOut().timeout(const Duration(seconds: 10));
+      } catch (e) {
+        debugPrint("signOut warning: $e");
+      }
       Get.offAll(() => LoginScreen());
     } catch (e) {
       Get.snackbar(
@@ -516,36 +651,40 @@ class AuthController extends GetxController {
 
   // 🔄 RESET PASSWORD (EMAIL)
   Future<void> resetPassword(String email) async {
-    if (email.isEmpty) {
+    final trimmed = email.trim();
+    if (!isValidEmail(trimmed)) {
       Get.snackbar(
         "Error",
-        "Please enter your email.",
+        "Please enter a valid email address.",
         snackPosition: SnackPosition.BOTTOM,
         backgroundColor: Colors.red,
         colorText: Colors.white,
       );
       return;
     }
+    if (isLoading.value) return;
 
     try {
       isLoading.value = true;
 
-      await supabase.auth.resetPasswordForEmail(
-        email,
-        redirectTo: "io.supabase.flutter://reset-callback/",
-      );
+      await supabase.auth
+          .resetPasswordForEmail(
+            trimmed,
+            redirectTo: "io.supabase.flutter://reset-callback/",
+          )
+          .timeout(const Duration(seconds: 20));
 
       Get.snackbar(
         "Success",
-        "A reset link has been sent to your email.",
+        "If an account exists for that email, a reset link has been sent.",
         snackPosition: SnackPosition.BOTTOM,
         backgroundColor: Colors.green,
         colorText: Colors.white,
       );
-    } catch (_) {
+    } catch (e) {
       Get.snackbar(
         "Error",
-        "Could not send reset email. Please check the address and try again.",
+        _friendlyAuthError(e),
         snackPosition: SnackPosition.BOTTOM,
         backgroundColor: Colors.red,
         colorText: Colors.white,
@@ -557,26 +696,28 @@ class AuthController extends GetxController {
 
   /// Setting new password
   Future<void> setNewPassword(String newPassword) async {
-    if (newPassword.isEmpty || newPassword.length < 8) {
+    final validationError = validatePassword(newPassword);
+    if (validationError != null) {
       Get.snackbar(
         'Error',
-        'Password must be at least 8 characters.',
+        validationError,
         snackPosition: SnackPosition.BOTTOM,
         backgroundColor: Colors.red,
         colorText: Colors.white,
       );
       return;
     }
+    if (isLoading.value) return;
 
     try {
       isLoading.value = true;
 
-      final response = await supabase.auth.updateUser(
-        UserAttributes(password: newPassword),
-      );
+      final response = await supabase.auth
+          .updateUser(UserAttributes(password: newPassword.trim()))
+          .timeout(const Duration(seconds: 20));
 
       if (response.user == null) {
-        throw "Session expired. Please try again.";
+        throw "Session expired. Please request a new reset link.";
       }
 
       isPasswordRecovery.value = false;
@@ -600,7 +741,7 @@ class AuthController extends GetxController {
     } catch (e) {
       Get.snackbar(
         "Error",
-        e.toString().replaceAll('Exception: ', ''),
+        _friendlyAuthError(e),
         snackPosition: SnackPosition.BOTTOM,
         backgroundColor: Colors.red,
         colorText: Colors.white,
@@ -612,6 +753,19 @@ class AuthController extends GetxController {
 
   /// Updates user role (caregiver / receiver) and redirects them
   Future<void> updateUserRoleAndNavigate(String role) async {
+    if (_isUpdatingRole || isLoading.value) return;
+    if (role != 'caregiver' && role != 'receiver') {
+      Get.snackbar(
+        'Error',
+        'Please select a valid role.',
+        snackPosition: SnackPosition.BOTTOM,
+        backgroundColor: Colors.red,
+        colorText: Colors.white,
+      );
+      return;
+    }
+
+    _isUpdatingRole = true;
     isLoading.value = true;
 
     try {
@@ -621,19 +775,22 @@ class AuthController extends GetxController {
         throw "User not found. Please log in again.";
       }
 
-      await supabase.rpc('assign_user_role', params: {'p_role': role});
+      await supabase
+          .rpc('assign_user_role', params: {'p_role': role})
+          .timeout(const Duration(seconds: 15));
       await userRepo.clearUser(userId);
 
       await fetchRoleAndNavigate(userId, forceRemote: true);
     } catch (e) {
       Get.snackbar(
         'Error',
-        e.toString().replaceAll("Exception: ", ""),
+        _friendlyAuthError(e),
         snackPosition: SnackPosition.BOTTOM,
         backgroundColor: Colors.red,
         colorText: Colors.white,
       );
     } finally {
+      _isUpdatingRole = false;
       isLoading.value = false;
     }
   }
@@ -659,19 +816,32 @@ class AuthController extends GetxController {
         Get.delete<CaregiverDashboardController>(force: true);
       }
       if (Get.isRegistered<ReceiverDashboardController>()) {
+        Get.find<ReceiverDashboardController>().prepareForLogout();
         Get.delete<ReceiverDashboardController>(force: true);
+      }
+      if (Get.isRegistered<ReceiverLocationController>()) {
+        Get.delete<ReceiverLocationController>(force: true);
+      }
+      if (Get.isRegistered<ActivityController>()) {
+        Get.find<ActivityController>().resetState();
+        Get.delete<ActivityController>(force: true);
       }
       if (Get.isRegistered<ProfileController>()) {
         Get.delete<ProfileController>(force: true);
+      }
+      final prevUid = user.value?.id;
+      if (prevUid != null && prevUid.isNotEmpty && prevUid != userId) {
+        await NativeGeofenceService.clearOnLogout();
+        LocationRealtimeManager.instance.clearAll();
       }
 
       if (Get.isRegistered<NavController>()) {
         Get.find<NavController>().selectedIndex.value = 0;
       }
 
-      final role = user.value?.role;
+      final role = user.value?.role?.trim();
 
-      if (role == null) {
+      if (role == null || role.isEmpty || (role != "caregiver" && role != "receiver")) {
         Get.offAll(() => RoleSelectionView());
         return;
       }

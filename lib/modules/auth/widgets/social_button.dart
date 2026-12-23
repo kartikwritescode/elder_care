@@ -3,8 +3,6 @@ import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
 import '../controllers/auth_controller.dart';
 
-final AuthController authController = Get.find<AuthController>();
-
 Widget socialButton(String label, String assetPath, double w, double h) {
   return Material(
     color: Colors.transparent, // required for InkWell
@@ -20,7 +18,14 @@ Widget socialButton(String label, String assetPath, double w, double h) {
       ),
       child: InkWell(
         borderRadius: BorderRadius.circular(w * 0.035),
-        onTap: label=='Google'? authController.signInWithGoogle:authController.signInWithFacebook,
+        onTap: () {
+          final auth = Get.find<AuthController>();
+          if (label == 'Google') {
+            auth.signInWithGoogle();
+          } else {
+            auth.signInWithFacebook();
+          }
+        },
         child: Padding(
           padding: EdgeInsets.symmetric(horizontal: w * 0.04, vertical: h * 0.012),
           child: Row(

@@ -1,8 +1,10 @@
 // presentation/screens/auth/new_password_screen.dart
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
+import '../../../app/widgets/eldercare_loaders.dart';
 import 'package:google_fonts/google_fonts.dart';
 import '../../../modules/auth/controllers/auth_controller.dart';
+import 'login_screen.dart';
 
 class NewPasswordScreen extends StatefulWidget {
   const NewPasswordScreen({super.key});
@@ -37,7 +39,10 @@ class _NewPasswordScreenState extends State<NewPasswordScreen> {
     final h = size.height;
     final w = size.width;
 
-    return Scaffold(
+    return Obx(
+      () => PopScope(
+        canPop: !authController.isLoading.value,
+        child: Scaffold(
       backgroundColor: Colors.white,
       body: Container(
         height: h,
@@ -81,12 +86,12 @@ class _NewPasswordScreenState extends State<NewPasswordScreen> {
                   SizedBox(height: h * 0.04),
                   TextFormField(
                     controller: newPassController,
+                    maxLength: 128,
                     obscureText: true,
-                    validator: (v) => v == null || v.length < 6
-                        ? 'Use at least 6 characters'
-                        : null,
+                    validator: AuthController.validatePassword,
                     decoration: InputDecoration(
                       hintText: "New Password",
+                      counterText: "",
                       filled: true,
                       fillColor: Colors.white,
                       prefixIcon: Icon(
@@ -107,12 +112,14 @@ class _NewPasswordScreenState extends State<NewPasswordScreen> {
                   SizedBox(height: h * 0.02),
                   TextFormField(
                     controller: confirmPassController,
+                    maxLength: 128,
                     obscureText: true,
                     validator: (v) => v != newPassController.text
                         ? 'Passwords do not match'
                         : null,
                     decoration: InputDecoration(
                       hintText: "Confirm Password",
+                      counterText: "",
                       filled: true,
                       fillColor: Colors.white,
                       prefixIcon: Icon(
@@ -150,9 +157,10 @@ class _NewPasswordScreenState extends State<NewPasswordScreen> {
                         ),
                       ),
                       child: authController.isLoading.value
-                          ? const CircularProgressIndicator(
+                          ? const ShieldSilkDrawLoader(
+                              size: 28,
                               color: Colors.white,
-                              strokeWidth: 2.5,
+                              checkColor: Colors.white,
                             )
                           : Text(
                               "Set Password",
@@ -166,10 +174,16 @@ class _NewPasswordScreenState extends State<NewPasswordScreen> {
                   ),
                   SizedBox(height: h * 0.02),
                   GestureDetector(
-                    onTap: () {
-                      authController.isPasswordRecovery.value = false;
-                      Get.back();
-                    },
+                    onTap: authController.isLoading.value
+                        ? null
+                        : () {
+                            authController.isPasswordRecovery.value = false;
+                            if (Navigator.of(context).canPop()) {
+                              Get.back();
+                            } else {
+                              Get.offAll(() => const LoginScreen());
+                            }
+                          },
                     child: Text(
                       "Back",
                       style: GoogleFonts.nunito(
@@ -184,6 +198,8 @@ class _NewPasswordScreenState extends State<NewPasswordScreen> {
           ),
         ),
       ),
+    ),
+    ),
     );
   }
 }

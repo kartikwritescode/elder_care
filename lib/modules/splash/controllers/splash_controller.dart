@@ -1,7 +1,9 @@
 import 'package:flutter/foundation.dart';
 import 'package:get/get.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import '../../../core/services/app_update_service.dart';
 import '../../../core/services/cache_service.dart';
+import '../../../core/services/crash_reporter.dart';
 import '../../auth/controllers/auth_controller.dart';
 import '../../auth/views/login_screen.dart';
 
@@ -18,6 +20,9 @@ class SplashController extends GetxController {
   Future<void> _initApp() async {
     await Future.delayed(const Duration(seconds: 2)); // Show logo nicely
 
+    final blockedByUpdate = await AppUpdateService.checkAndPromptIfNeeded();
+    if (blockedByUpdate) return;
+
     try {
       debugPrint("[SPLASH] Checking saved session...");
       if (authController.isPasswordRecovery.value) {
@@ -32,17 +37,32 @@ class SplashController extends GetxController {
       }
 
       debugPrint("[SPLASH] Session found for user ${session.user.id}. Validating session…");
+      await CrashReporter.setUserId(session.user.id);
 
       bool isOfflineOrNetworkError = false;
       bool isAuthInvalid = false;
       try {
-        await supabase.auth.refreshSession();
+        await supabase.auth.refreshSession().timeout(const Duration(seconds: 10));
       } on AuthException catch (authErr) {
         debugPrint("[SPLASH] Session revoked/invalid: ${authErr.message}");
-        isAuthInvalid = true;
+        final status = int.tryParse(authErr.statusCode ?? '');
+        if (status != null && status >= 500) {
+          isOfflineOrNetworkError = true;
+        } else {
+          isAuthInvalid = true;
+        }
       } catch (refreshErr) {
-        debugPrint("[SPLASH] Session refresh warning (likely offline): $refreshErr");
-        isOfflineOrNetworkError = true;
+        final msg = refreshErr.toString().toLowerCase();
+        final looksOffline = msg.contains('socketexception') ||
+            msg.contains('timeout') ||
+            msg.contains('failed host lookup') ||
+            msg.contains('network');
+        debugPrint("[SPLASH] Session refresh warning (offline=$looksOffline): $refreshErr");
+        if (looksOffline) {
+          isOfflineOrNetworkError = true;
+        } else {
+          isAuthInvalid = true;
+        }
       }
 
       if (authController.isPasswordRecovery.value) {

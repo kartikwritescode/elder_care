@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
+import '../../../app/widgets/eldercare_loaders.dart';
 import '../controllers/splash_controller.dart';
 
 class SplashScreen extends StatelessWidget {
@@ -16,7 +17,7 @@ class SplashScreen extends StatelessWidget {
           children: [
             Image.asset('assets/images/eldercare_logo.png', width: 150),
             const SizedBox(height: 20),
-            const LoadingDots(),
+            const ShieldSilkDrawLoader(size: 56),
           ],
         ),
       ),

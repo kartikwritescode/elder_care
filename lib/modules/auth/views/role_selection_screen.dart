@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
+import '../../../app/widgets/eldercare_loaders.dart';
 import '../../../modules/auth/controllers/auth_controller.dart';
 import '../../caregiver/controllers/care_link_controller.dart';
 
@@ -20,16 +21,16 @@ class _RoleSelectionViewState extends State<RoleSelectionView> {
     final h = Get.height;
     final w = Get.width;
 
-    return Scaffold(
-      backgroundColor: Colors.white,
-      body: Obx(() {
-        if (authController.isLoading.value) {
-          return const Center(
-            child: CircularProgressIndicator(color: Color(0xFF7AB7A7)),
-          );
-        }
-
-        return Container(
+    return Obx(
+      () => PopScope(
+        canPop: !authController.isLoading.value,
+        child: Scaffold(
+          backgroundColor: Colors.white,
+          body: authController.isLoading.value
+              ? const Center(
+                  child: ShieldSilkDrawLoader(size: 76),
+                )
+              : Container(
           height: h,
           width: w,
           decoration: const BoxDecoration(
@@ -176,8 +177,9 @@ class _RoleSelectionViewState extends State<RoleSelectionView> {
               ],
             ),
           ),
-        );
-      }),
+        ),
+      ),
+    ),
     );
   }
 

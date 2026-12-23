@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
+import '../../../app/widgets/eldercare_loaders.dart';
 import 'package:flutter/services.dart';
 import '../../../modules/auth/controllers/auth_controller.dart';
 import '../widgets/social_button.dart';
@@ -42,7 +43,7 @@ class LoginScreen extends StatefulWidget {
         backgroundColor: Colors.white,
         body: SingleChildScrollView(
           child: Container(
-            height: h,
+            constraints: BoxConstraints(minHeight: h),
             width: w,
             decoration: const BoxDecoration(
               image: DecorationImage(
@@ -56,7 +57,7 @@ class LoginScreen extends StatefulWidget {
                 end: Alignment.bottomCenter,
               ),
             ),
-            padding: EdgeInsets.symmetric(horizontal: w * 0.08),
+            padding: EdgeInsets.symmetric(horizontal: w * 0.08, vertical: h * 0.04),
             child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
@@ -189,11 +190,12 @@ class LoginScreen extends StatefulWidget {
                             ),
                             child: authController.isLoading.value
                                 ? SizedBox(
-                              height: w * 0.05,
-                              width: w * 0.05,
-                              child: const CircularProgressIndicator(
+                              height: w * 0.068,
+                              width: w * 0.068,
+                              child: ShieldSilkDrawLoader(
+                                size: w * 0.068,
                                 color: Colors.white,
-                                strokeWidth: 2.5,
+                                checkColor: Colors.white,
                               ),
                             )
                                 : const Text("Sign In"),
@@ -230,11 +232,12 @@ class LoginScreen extends StatefulWidget {
 
                           SizedBox(height: h * 0.02),
 
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.center,
+                          Wrap(
+                            alignment: WrapAlignment.center,
+                            spacing: w * 0.05,
+                            runSpacing: h * 0.012,
                             children: [
                               socialButton("Google", "assets/auth/google.png", w, h),
-                              SizedBox(width: w * 0.05),
                               socialButton("Facebook", "assets/auth/facebook.png", w, h),
                             ],
                           ),
@@ -246,8 +249,9 @@ class LoginScreen extends StatefulWidget {
 
                 SizedBox(height: h * 0.035),
 
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
+                Wrap(
+                  alignment: WrapAlignment.center,
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
                     Text(
                       "Don’t have an account? ",

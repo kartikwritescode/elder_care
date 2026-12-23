@@ -1,6 +1,7 @@
 import 'package:elder_care/modules/auth/controllers/auth_controller.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
+import '../../../app/widgets/eldercare_loaders.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:flutter/services.dart';
 
@@ -38,7 +39,7 @@ class _SignUpScreenState extends State<SignUpScreen> {
       backgroundColor: Colors.white,
       body: SingleChildScrollView(
         child: Container(
-          height: h,
+          constraints: BoxConstraints(minHeight: h),
           width: w,
           decoration: const BoxDecoration(
             gradient: LinearGradient(
@@ -47,7 +48,7 @@ class _SignUpScreenState extends State<SignUpScreen> {
               end: Alignment.bottomCenter,
             ),
           ),
-          padding: EdgeInsets.symmetric(horizontal: w * 0.08),
+          padding: EdgeInsets.symmetric(horizontal: w * 0.08, vertical: h * 0.03),
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
@@ -92,25 +93,26 @@ class _SignUpScreenState extends State<SignUpScreen> {
                         // Name
                         TextFormField(
                           controller: authController.nameController,
+                          maxLength: 100,
                           validator: (value) {
                             if (value == null || value.trim().isEmpty) return 'Please enter your name';
                             if (value.trim().length < 3) return 'Name must be at least 3 characters';
                             return null;
                           },
-                          decoration: _inputDecoration('Name', Icons.person, w),
+                          decoration: _inputDecoration('Name', Icons.person, w).copyWith(counterText: ''),
                         ),
                         SizedBox(height: h * 0.025),
 
                         // Email
                         TextFormField(
                           controller: authController.emailController,
+                          maxLength: 254,
                           validator: (value) {
                             if (value == null || value.trim().isEmpty) return 'Please enter your email';
-                            final emailRegex = RegExp(r'^[\w-\.]+@([\w-]+\.)+[\w-]{2,4}$');
-                            if (!emailRegex.hasMatch(value.trim())) return 'Enter a valid email';
+                            if (!AuthController.isValidEmail(value)) return 'Enter a valid email';
                             return null;
                           },
-                          decoration: _inputDecoration('Email', Icons.email_outlined, w),
+                          decoration: _inputDecoration('Email', Icons.email_outlined, w).copyWith(counterText: ''),
                           keyboardType: TextInputType.emailAddress,
                         ),
                         SizedBox(height: h * 0.025),
@@ -118,12 +120,9 @@ class _SignUpScreenState extends State<SignUpScreen> {
                         // Password
                         TextFormField(
                           controller: authController.passwordController,
+                          maxLength: 128,
                           obscureText: !_isPasswordVisible,
-                          validator: (value) {
-                            if (value == null || value.trim().isEmpty) return 'Please enter your password';
-                            if (value.trim().length < 8) return 'Password must be at least 8 characters';
-                            return null;
-                          },
+                          validator: AuthController.validatePassword,
                           decoration: _inputDecoration(
                             'Password',
                             Icons.lock_outline,
@@ -135,13 +134,14 @@ class _SignUpScreenState extends State<SignUpScreen> {
                               ),
                               onPressed: () => setState(() => _isPasswordVisible = !_isPasswordVisible),
                             ),
-                          ),
+                          ).copyWith(counterText: ''),
                         ),
                         SizedBox(height: h * 0.025),
 
                         // Confirm Password
                         TextFormField(
                           controller: authController.confirmPasswordController,
+                          maxLength: 128,
                           obscureText: !_isConfirmPasswordVisible,
                           validator: (value) {
                             if (value == null || value.trim().isEmpty) return 'Please confirm your password';
@@ -159,7 +159,7 @@ class _SignUpScreenState extends State<SignUpScreen> {
                               ),
                               onPressed: () => setState(() => _isConfirmPasswordVisible = !_isConfirmPasswordVisible),
                             ),
-                          ),
+                          ).copyWith(counterText: ''),
                         ),
                         SizedBox(height: h * 0.04),
 
@@ -187,11 +187,12 @@ class _SignUpScreenState extends State<SignUpScreen> {
                           ),
                           child: authController.isLoading.value
                               ? SizedBox(
-                            height: w * 0.05,
-                            width: w * 0.05,
-                            child: const CircularProgressIndicator(
+                            height: w * 0.068,
+                            width: w * 0.068,
+                            child: ShieldSilkDrawLoader(
+                              size: w * 0.068,
                               color: Colors.white,
-                              strokeWidth: 2.5,
+                              checkColor: Colors.white,
                             ),
                           )
                               : const Text("Sign Up"),
@@ -220,11 +221,12 @@ class _SignUpScreenState extends State<SignUpScreen> {
                         SizedBox(height: h * 0.02),
 
                         // Social Buttons
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
+                        Wrap(
+                          alignment: WrapAlignment.center,
+                          spacing: w * 0.04,
+                          runSpacing: h * 0.012,
                           children: [
                             socialButton("Google", "assets/auth/google.png", w, h),
-                            SizedBox(width: w * 0.05),
                             socialButton("Facebook", "assets/auth/facebook.png", w, h),
                           ],
                         ),
@@ -237,8 +239,9 @@ class _SignUpScreenState extends State<SignUpScreen> {
               SizedBox(height: h * 0.035),
 
               // Already have account?
-              Row(
-                mainAxisAlignment: MainAxisAlignment.center,
+              Wrap(
+                alignment: WrapAlignment.center,
+                crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
                   Text(
                     "Already have an account? ",
