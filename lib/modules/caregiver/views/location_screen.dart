@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
+import '../../../app/widgets/eldercare_loaders.dart';
 import 'package:google_maps_flutter/google_maps_flutter.dart';
 import '../../dashboard/controllers/nav_controller.dart';
 import '../controllers/caregiver_dashboard_controller.dart';
@@ -250,6 +251,7 @@ class _MemoizedLocationMapState extends State<_MemoizedLocationMap> {
     required bool geofenceActive,
     required LatLng? pendingCenter,
     required bool isOutside,
+    required bool isOutdated,
     required bool markersReady,
   }) {
     final key = Object.hash(
@@ -261,6 +263,7 @@ class _MemoizedLocationMapState extends State<_MemoizedLocationMap> {
       pendingCenter?.latitude,
       pendingCenter?.longitude,
       isOutside,
+      isOutdated,
       markersReady,
     );
 
@@ -297,6 +300,7 @@ class _MemoizedLocationMapState extends State<_MemoizedLocationMap> {
         Marker(
           markerId: const MarkerId("receiver"),
           position: receiver,
+          alpha: isOutdated ? 0.55 : 1.0,
           icon: isOutside
               ? ElderCareMapMarkers.receiverOutside
               : ElderCareMapMarkers.receiverInside,
@@ -396,7 +400,7 @@ class _MemoizedLocationMapState extends State<_MemoizedLocationMap> {
 
       final receiver = c.receiverLocation.value;
       if (c.isLoading.value && receiver == null) {
-        return const Center(child: CircularProgressIndicator());
+        return const Center(child: ShieldSilkDrawLoader(size: 76));
       }
 
       final safeCenter = c.safeCenter.value;
@@ -405,6 +409,7 @@ class _MemoizedLocationMapState extends State<_MemoizedLocationMap> {
       final pendingCenter = c.pendingCenter.value;
       final pendingRadius = c.pendingRadius.value;
       final isOutside = c.safeZoneStatus.value == SafeZoneStatus.outside;
+      final isOutdated = c.locationFreshness.value == LocationFreshness.outdated;
       final markersReady = c.customMarkersReady.value;
 
       final markers = _resolveMarkers(
@@ -413,6 +418,7 @@ class _MemoizedLocationMapState extends State<_MemoizedLocationMap> {
         geofenceActive: geofenceActive,
         pendingCenter: pendingCenter,
         isOutside: isOutside,
+        isOutdated: isOutdated,
         markersReady: markersReady,
       );
 

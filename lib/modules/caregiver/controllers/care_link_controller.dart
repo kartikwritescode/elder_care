@@ -3,6 +3,8 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import '../../../app/utils/user_error_messages.dart';
+
 class CareLinkInvite {
   final String inviteId;
   final String code;
@@ -50,6 +52,14 @@ class CareLinkController extends GetxController {
     super.onClose();
   }
 
+  /// Clears user-scoped invite/consent state on logout (permanent controller).
+  void resetState() {
+    careIdController.clear();
+    activeInvite.value = null;
+    pendingConsents.clear();
+    isLoading.value = false;
+  }
+
   /// Generates and assigns a CSPRNG 6-digit Care ID with bounded retry on
   /// database UNIQUE constraint conflict (23505) for legacy display compatibility.
   Future<String> generateAndAssignCareId(String userId) async {
@@ -76,6 +86,7 @@ class CareLinkController extends GetxController {
     int ttlMinutes = 30,
     int maxUses = 1,
   }) async {
+    if (isLoading.value) return null;
     isLoading.value = true;
     try {
       final res = await supabase.rpc(
@@ -84,23 +95,29 @@ class CareLinkController extends GetxController {
           'p_ttl_minutes': ttlMinutes,
           'p_max_uses': maxUses,
         },
-      );
+      ).timeout(const Duration(seconds: 15));
       final rows = res is List ? res : (res != null ? [res] : const []);
       if (rows.isEmpty) {
         throw 'Could not generate invite code.';
       }
       final row = Map<String, dynamic>.from(rows.first as Map);
+      final parsedExpiry =
+          DateTime.tryParse(row['expires_at']?.toString() ?? '')?.toLocal() ??
+              DateTime.now().add(Duration(minutes: ttlMinutes));
       final invite = CareLinkInvite(
-        inviteId: row['invite_id'].toString(),
-        code: row['code'].toString(),
-        expiresAt: DateTime.parse(row['expires_at'].toString()).toLocal(),
+        inviteId: (row['invite_id'] ?? '').toString(),
+        code: (row['code'] ?? '').toString(),
+        expiresAt: parsedExpiry,
       );
       activeInvite.value = invite;
       return invite;
     } catch (e) {
       Get.snackbar(
         'Error',
-        e.toString().replaceAll('Exception: ', ''),
+        UserErrorMessages.friendlyError(
+          e,
+          fallback: 'Could not generate invite code. Please check your internet and try again.',
+        ),
         backgroundColor: Colors.red,
         colorText: Colors.white,
         snackPosition: SnackPosition.BOTTOM,
@@ -123,10 +140,12 @@ class CareLinkController extends GetxController {
         res.map((raw) {
           final row = Map<String, dynamic>.from(raw as Map);
           return PendingCareLinkConsent(
-            consentId: row['consent_id'].toString(),
-            caregiverId: row['caregiver_id'].toString(),
+            consentId: (row['consent_id'] ?? '').toString(),
+            caregiverId: (row['caregiver_id'] ?? '').toString(),
             caregiverName: row['caregiver_name']?.toString() ?? 'Caregiver',
-            expiresAt: DateTime.parse(row['expires_at'].toString()).toLocal(),
+            expiresAt:
+                DateTime.tryParse(row['expires_at']?.toString() ?? '')?.toLocal() ??
+                    DateTime.now().add(const Duration(hours: 24)),
           );
         }),
       );
@@ -160,7 +179,10 @@ class CareLinkController extends GetxController {
     } catch (e) {
       Get.snackbar(
         'Error',
-        e.toString().replaceAll('Exception: ', ''),
+        UserErrorMessages.friendlyError(
+          e,
+          fallback: 'Could not update this request. Please check your internet and try again.',
+        ),
         backgroundColor: Colors.red,
         colorText: Colors.white,
         snackPosition: SnackPosition.BOTTOM,
@@ -173,7 +195,8 @@ class CareLinkController extends GetxController {
 
   /// Caregiver submits a 12-character invite code via server-enforced RPC.
   /// Linking completes ONLY after the care receiver explicitly approves it.
-  Future<void> linkToReceiver() async {
+  Future<bool> linkToReceiver() async {
+    if (isLoading.value) return false;
     final normalized = careIdController.text
         .trim()
         .toUpperCase()
@@ -186,7 +209,7 @@ class CareLinkController extends GetxController {
         backgroundColor: Colors.red,
         colorText: Colors.white,
       );
-      return;
+      return false;
     }
 
     isLoading.value = true;
@@ -199,7 +222,7 @@ class CareLinkController extends GetxController {
       final res = await supabase.rpc(
         'request_care_link_with_invite',
         params: {'p_code': normalized},
-      );
+      ).timeout(const Duration(seconds: 15));
       final rows = res is List ? res : (res != null ? [res] : const []);
       if (rows.isEmpty) {
         throw 'Could not submit invite request.';
@@ -218,13 +241,18 @@ class CareLinkController extends GetxController {
         colorText: Colors.white,
         duration: const Duration(seconds: 5),
       );
+      return true;
     } catch (e) {
       Get.snackbar(
         'Error',
-        e.toString().replaceAll('Exception: ', ''),
+        UserErrorMessages.friendlyError(
+          e,
+          fallback: 'Could not send link request. Check the 12-character code and try again.',
+        ),
         backgroundColor: Colors.red,
         colorText: Colors.white,
       );
+      return false;
     } finally {
       isLoading.value = false;
     }

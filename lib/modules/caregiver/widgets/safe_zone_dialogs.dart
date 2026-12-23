@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
+import '../../../app/widgets/eldercare_loaders.dart';
 import 'package:google_maps_flutter/google_maps_flutter.dart';
 import '../controllers/location_controller.dart';
 
@@ -349,15 +350,10 @@ class _SafeZoneConfirmSheet extends StatelessWidget {
                                   }
                                 },
                           child: isSaving
-                              ? const SizedBox(
-                                  width: 20,
-                                  height: 20,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2.2,
-                                    valueColor: AlwaysStoppedAnimation<Color>(
-                                      Colors.white,
-                                    ),
-                                  ),
+                              ? const ShieldSilkDrawLoader(
+                                  size: 26,
+                                  color: Colors.white,
+                                  checkColor: Colors.white,
                                 )
                               : Text(
                                   isUpdating
@@ -532,15 +528,10 @@ class _RemoveSafeZoneDialog extends StatelessWidget {
                                   }
                                 },
                           child: isRemoving
-                              ? const SizedBox(
-                                  width: 20,
-                                  height: 20,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2.2,
-                                    valueColor: AlwaysStoppedAnimation<Color>(
-                                      Colors.white,
-                                    ),
-                                  ),
+                              ? const ShieldSilkDrawLoader(
+                                  size: 26,
+                                  color: Colors.white,
+                                  checkColor: Colors.white,
                                 )
                               : FittedBox(
                                   fit: BoxFit.scaleDown,

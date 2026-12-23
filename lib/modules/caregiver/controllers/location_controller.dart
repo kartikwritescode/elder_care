@@ -5,6 +5,7 @@ import 'package:google_maps_flutter/google_maps_flutter.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:url_launcher/url_launcher.dart';
+import '../../../core/services/adaptive_location_policy.dart';
 import '../../../core/services/fcm_service.dart';
 import '../../../core/services/location_realtime_manager.dart';
 import '../../../core/services/location_service.dart';
@@ -25,11 +26,31 @@ enum ReceiverLocationCheckResult {
   outdated,
 }
 
+enum LocationFreshness {
+  unknown,
+  fresh,
+  stale,
+  outdated,
+}
+
 class LocationController extends GetxController {
   static const int minSafeRadius = 100;
   static const int maxSafeRadius = 5000;
   static const int defaultSafeRadius = 300;
+  static const Duration receiverLocationWarningThreshold = Duration(minutes: 15);
   static const Duration receiverLocationStaleThreshold = Duration(minutes: 60);
+
+  /// Classifies point age into fresh (<=15m), stale (15m..60m), or outdated (>=60m).
+  static LocationFreshness computeLocationFreshness(
+    DateTime? updatedAt,
+    DateTime now,
+  ) {
+    if (updatedAt == null) return LocationFreshness.unknown;
+    final age = now.difference(updatedAt);
+    if (age >= receiverLocationStaleThreshold) return LocationFreshness.outdated;
+    if (age > receiverLocationWarningThreshold) return LocationFreshness.stale;
+    return LocationFreshness.fresh;
+  }
 
   final String linkedUserId;
   final SupabaseClient? _supabase;
@@ -50,6 +71,7 @@ class LocationController extends GetxController {
   final Rx<DateTime?> lastUpdatedAt = Rx<DateTime?>(null);
   final isLoading = true.obs;
   final RxString timeAgo = ''.obs;
+  final Rx<LocationFreshness> locationFreshness = LocationFreshness.unknown.obs;
 
   // Geofence properties
   final Rx<LatLng?> safeCenter = Rx<LatLng?>(null);
@@ -186,7 +208,7 @@ class LocationController extends GetxController {
   bool get isReceiverLocationOutdated {
     final updated = lastUpdatedAt.value;
     if (updated == null) return false;
-    return DateTime.now().difference(updated) > receiverLocationStaleThreshold;
+    return DateTime.now().difference(updated) >= receiverLocationStaleThreshold;
   }
 
   ReceiverLocationCheckResult checkReceiverLocationForSafeZone() {
@@ -342,9 +364,12 @@ class LocationController extends GetxController {
   void _updateTimeAgo() {
     if (lastUpdatedAt.value == null) {
       timeAgo.value = '';
+      locationFreshness.value = LocationFreshness.unknown;
       return;
     }
-    final diff = DateTime.now().difference(lastUpdatedAt.value!);
+    final now = DateTime.now();
+    locationFreshness.value = computeLocationFreshness(lastUpdatedAt.value, now);
+    final diff = now.difference(lastUpdatedAt.value!);
     if (diff.inMinutes < 1) {
       timeAgo.value = 'Updated just now';
     } else if (diff.inMinutes < 60) {
@@ -449,9 +474,8 @@ class LocationController extends GetxController {
         if (data['updated_at'] != null) {
           final raw = data['updated_at'] as String;
           debugPrint("🕒 RAW updated_at from DB: $raw");
-          final parsed = DateTime.tryParse(raw);
-          if (parsed != null) {
-            final localTime = parsed.toLocal();
+          final localTime = AdaptiveLocationPolicy.parseServerTimestampToLocal(raw);
+          if (localTime != null) {
             debugPrint("🕒 Parsed local time: $localTime");
             lastUpdatedAt.value = localTime;
             _updateTimeAgo();

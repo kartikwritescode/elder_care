@@ -3,9 +3,11 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
 import '../../../app/widgets/app_cached_image.dart';
+import '../../../app/widgets/eldercare_loaders.dart';
 import '../../dashboard/controllers/nav_controller.dart';
 import '../../events/views/eventssection.dart';
 import '../../tasks/controllers/task_controller.dart';
+import '../widgets/alarm_health_dose_card.dart';
 import '../widgets/caregiver_map.dart';
 import '../widgets/healthstatussection.dart';
 import '../../tasks/views/task_section.dart';
@@ -87,12 +89,12 @@ class _CaregiverDashboardState extends State<CaregiverDashboard> {
             );
           }
           return const Center(
-            child: CircularProgressIndicator(),
+            child: ShieldSilkDrawLoader(size: 76),
           );
         }
 
         if (!controller.isMapReady.value) {
-          return const Center(child: CircularProgressIndicator());
+          return const Center(child: ShieldSilkDrawLoader(size: 76));
         }
 
         final nav = Get.isRegistered<NavController>()
@@ -160,7 +162,14 @@ class _CaregiverDashboardState extends State<CaregiverDashboard> {
                                         "Location refreshed ${controller.lastLocationRefresh.value}",
                                         style: GoogleFonts.nunito(
                                           fontSize: 14,
-                                          color: Colors.grey[600],
+                                          fontWeight: controller.isLocationStale.value
+                                              ? FontWeight.w700
+                                              : FontWeight.normal,
+                                          color: controller.isLocationOutdated.value
+                                              ? const Color(0xFFB91C1C)
+                                              : controller.isLocationStale.value
+                                                  ? const Color(0xFFB45309)
+                                                  : Colors.grey[600],
                                         ),
                                       ),
                                     ],
@@ -207,9 +216,44 @@ class _CaregiverDashboardState extends State<CaregiverDashboard> {
               ),
 
               SizedBox(height: srch * 0.01),
+              // Receiver switcher (shown only when 2+ care receivers are linked).
+              Obx(() {
+                final receivers = controller.linkedReceivers;
+                if (receivers.length <= 1) return const SizedBox.shrink();
+                return SizedBox(
+                  height: 44,
+                  child: ListView.separated(
+                    padding: EdgeInsets.symmetric(horizontal: srcw * 0.05),
+                    scrollDirection: Axis.horizontal,
+                    itemCount: receivers.length,
+                    separatorBuilder: (_, __) => const SizedBox(width: 8),
+                    itemBuilder: (_, i) {
+                      final r = receivers[i];
+                      final selected = controller.receiverId.value == r.id;
+                      return ChoiceChip(
+                        label: Text(
+                          r.fullName?.trim().isNotEmpty == true
+                              ? r.fullName!.trim()
+                              : 'Receiver ${i + 1}',
+                        ),
+                        selected: selected,
+                        selectedColor: const Color(0xFF7AB7A7),
+                        labelStyle: TextStyle(
+                          color: selected ? Colors.white : Colors.black87,
+                          fontWeight: FontWeight.w600,
+                        ),
+                        onSelected: (_) => controller.switchReceiver(r.id),
+                      );
+                    },
+                  ),
+                );
+              }),
+              SizedBox(height: srch * 0.006),
               StatusSection(),
               SizedBox(height: srch * 0.01),
               healthStatusSection(),
+              SizedBox(height: srch * 0.015),
+              Obx(() => AlarmHealthDoseCard(receiverId: controller.receiverId.value)),
               SizedBox(height: srch * 0.015),
               EventSection(),
               SizedBox(height: srch * 0.02),

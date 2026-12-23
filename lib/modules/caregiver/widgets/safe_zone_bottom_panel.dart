@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
+import '../../../app/widgets/eldercare_loaders.dart';
 import '../controllers/location_controller.dart';
 
 const Color _kTeal = Color(0xFF7AB7A7);
@@ -41,6 +42,7 @@ class SafeZoneBottomPanel extends StatelessWidget {
       final radius = controller.safeRadius.value;
       final distance = controller.distanceFromCenterMeters.value;
       final timeAgo = controller.timeAgo.value;
+      final freshness = controller.locationFreshness.value;
 
       return AnimatedContainer(
         duration: const Duration(milliseconds: 280),
@@ -84,16 +86,18 @@ class SafeZoneBottomPanel extends StatelessWidget {
                   key: const ValueKey('state_none'),
                   hasReceiver: hasReceiver,
                   timeAgo: timeAgo,
+                  freshness: freshness,
                   isLaunching: isLaunching,
                   onUseReceiverLocation: onUseReceiverLocation,
                   onDirections: onDirections,
                 )
               : _ActiveSafeZoneContent(
-                  key: ValueKey('state_${status.name}_${distance != null}'),
+                  key: ValueKey('state_${status.name}_${distance != null}_${freshness.name}'),
                   status: status,
                   radiusMeters: radius,
                   distanceMeters: distance,
                   timeAgo: timeAgo,
+                  freshness: freshness,
                   isLaunching: isLaunching,
                   isRemoving: isRemoving,
                   onDirections: onDirections,
@@ -108,6 +112,7 @@ class SafeZoneBottomPanel extends StatelessWidget {
 class _NoSafeZoneContent extends StatelessWidget {
   final bool hasReceiver;
   final String timeAgo;
+  final LocationFreshness freshness;
   final bool isLaunching;
   final VoidCallback onUseReceiverLocation;
   final VoidCallback onDirections;
@@ -116,6 +121,7 @@ class _NoSafeZoneContent extends StatelessWidget {
     super.key,
     required this.hasReceiver,
     required this.timeAgo,
+    required this.freshness,
     required this.isLaunching,
     required this.onUseReceiverLocation,
     required this.onDirections,
@@ -162,7 +168,7 @@ class _NoSafeZoneContent extends StatelessWidget {
                       ),
                       if (timeAgo.isNotEmpty) ...[
                         const SizedBox(width: 8),
-                        _TimeBadge(label: timeAgo),
+                        _TimeBadge(label: timeAgo, freshness: freshness),
                       ],
                     ],
                   ),
@@ -238,6 +244,7 @@ class _ActiveSafeZoneContent extends StatelessWidget {
   final int radiusMeters;
   final double? distanceMeters;
   final String timeAgo;
+  final LocationFreshness freshness;
   final bool isLaunching;
   final bool isRemoving;
   final VoidCallback onDirections;
@@ -249,6 +256,7 @@ class _ActiveSafeZoneContent extends StatelessWidget {
     required this.radiusMeters,
     required this.distanceMeters,
     required this.timeAgo,
+    required this.freshness,
     required this.isLaunching,
     required this.isRemoving,
     required this.onDirections,
@@ -260,6 +268,8 @@ class _ActiveSafeZoneContent extends StatelessWidget {
     final bool isOutside = status == SafeZoneStatus.outside;
     final bool isReturned = status == SafeZoneStatus.returned;
     final bool waitingForLocation = distanceMeters == null;
+    final bool isOutdated = freshness == LocationFreshness.outdated;
+    final bool isStale = freshness == LocationFreshness.stale;
 
     final Color accentColor;
     final Color softBg;
@@ -267,26 +277,39 @@ class _ActiveSafeZoneContent extends StatelessWidget {
     final String heading;
     final String message;
 
-    if (isOutside) {
+    if (isOutdated) {
+      accentColor = _kDanger;
+      softBg = _kDangerSoft;
+      icon = Icons.location_off_outlined;
+      heading = 'Location Outdated';
+      message =
+          'No recent update from the receiver. Safe Zone status may not reflect their current location.';
+    } else if (isOutside) {
       accentColor = _kAmber;
       softBg = _kAmberSoft;
       icon = Icons.warning_amber_rounded;
       heading = 'Receiver Outside Safe Zone';
-      message = 'The receiver has moved beyond the designated safe area.';
+      message = isStale
+          ? 'Last known location was outside the Safe Zone (data is stale).'
+          : 'The receiver has moved beyond the designated safe area.';
     } else if (isReturned) {
-      accentColor = _kPositiveGreen;
-      softBg = _kPositiveSoft;
+      accentColor = isStale ? _kAmber : _kPositiveGreen;
+      softBg = isStale ? _kAmberSoft : _kPositiveSoft;
       icon = Icons.verified_user_outlined;
-      heading = 'Receiver Back Inside';
-      message = 'The receiver has returned to the Safe Zone.';
+      heading = isStale ? 'Last Seen Back Inside' : 'Receiver Back Inside';
+      message = isStale
+          ? 'Last known update showed the receiver inside (data is stale).'
+          : 'The receiver has returned to the Safe Zone.';
     } else {
-      accentColor = _kTealDark;
-      softBg = _kTealSoft;
-      icon = Icons.verified_user_outlined;
-      heading = 'Safe Zone Active';
+      accentColor = isStale ? _kAmber : _kTealDark;
+      softBg = isStale ? _kAmberSoft : _kTealSoft;
+      icon = isStale ? Icons.history : Icons.verified_user_outlined;
+      heading = isStale ? 'Safe Zone Active (Stale)' : 'Safe Zone Active';
       message = waitingForLocation
           ? 'Waiting for receiver\'s current location.'
-          : 'Receiver is inside the Safe Zone';
+          : isStale
+              ? 'Last known location was inside the Safe Zone (update is stale).'
+              : 'Receiver is inside the Safe Zone';
     }
 
     final radiusLabel =
@@ -346,7 +369,7 @@ class _ActiveSafeZoneContent extends StatelessWidget {
                       ),
                       if (timeAgo.isNotEmpty) ...[
                         const SizedBox(width: 6),
-                        _TimeBadge(label: timeAgo),
+                        _TimeBadge(label: timeAgo, freshness: freshness),
                       ],
                     ],
                   ),
@@ -534,13 +557,10 @@ class _DirectionsButton extends StatelessWidget {
                 const SizedBox(width: 6),
                 Flexible(
                   child: isLaunching
-                      ? SizedBox(
-                          width: 16,
-                          height: 16,
-                          child: CircularProgressIndicator(
-                            strokeWidth: 2,
-                            valueColor: AlwaysStoppedAnimation<Color>(fgColor),
-                          ),
+                      ? ShieldSilkDrawLoader(
+                          size: 22,
+                          color: fgColor,
+                          checkColor: fgColor,
                         )
                       : FittedBox(
                           fit: BoxFit.scaleDown,
@@ -566,25 +586,62 @@ class _DirectionsButton extends StatelessWidget {
 
 class _TimeBadge extends StatelessWidget {
   final String label;
+  final LocationFreshness freshness;
 
-  const _TimeBadge({required this.label});
+  const _TimeBadge({
+    required this.label,
+    this.freshness = LocationFreshness.fresh,
+  });
 
   @override
   Widget build(BuildContext context) {
     final compact = label.replaceFirst('Updated ', '');
+    final isOutdated = freshness == LocationFreshness.outdated;
+    final isStale = freshness == LocationFreshness.stale;
+
+    final Color bgColor = isOutdated
+        ? _kDangerSoft
+        : isStale
+            ? _kAmberSoft
+            : const Color(0xFFF1F5F4);
+    final Color fgColor = isOutdated
+        ? _kDanger
+        : isStale
+            ? _kAmber
+            : const Color(0xFF6B7280);
+    final Color borderColor = isOutdated
+        ? _kDanger.withValues(alpha: 0.35)
+        : isStale
+            ? _kAmberBorder
+            : Colors.transparent;
+
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
       decoration: BoxDecoration(
-        color: const Color(0xFFF1F5F4),
+        color: bgColor,
         borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: borderColor),
       ),
-      child: Text(
-        compact,
-        style: GoogleFonts.manrope(
-          fontSize: 10.5,
-          fontWeight: FontWeight.w600,
-          color: const Color(0xFF6B7280),
-        ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (isOutdated || isStale) ...[
+            Icon(
+              isOutdated ? Icons.warning_amber_rounded : Icons.history,
+              size: 11,
+              color: fgColor,
+            ),
+            const SizedBox(width: 3),
+          ],
+          Text(
+            compact,
+            style: GoogleFonts.manrope(
+              fontSize: 10.5,
+              fontWeight: isOutdated || isStale ? FontWeight.w700 : FontWeight.w600,
+              color: fgColor,
+            ),
+          ),
+        ],
       ),
     );
   }

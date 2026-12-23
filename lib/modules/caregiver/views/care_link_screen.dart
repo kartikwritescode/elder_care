@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
+import '../../../app/widgets/eldercare_loaders.dart';
 import '../../auth/controllers/auth_controller.dart';
 import '../controllers/care_link_controller.dart';
 
@@ -134,11 +135,12 @@ class CareLinkScreen extends StatelessWidget {
                           ),
                           child: controller.isLoading.value
                               ? SizedBox(
-                                  height: w * 0.06,
-                                  width: w * 0.06,
-                                  child: const CircularProgressIndicator(
+                                  height: w * 0.072,
+                                  width: w * 0.072,
+                                  child: ShieldSilkDrawLoader(
+                                    size: w * 0.072,
                                     color: Colors.white,
-                                    strokeWidth: 2.5,
+                                    checkColor: Colors.white,
                                   ),
                                 )
                               : Text(

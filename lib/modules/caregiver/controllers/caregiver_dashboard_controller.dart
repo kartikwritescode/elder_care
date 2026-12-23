@@ -7,7 +7,9 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:google_maps_flutter/google_maps_flutter.dart';
 import 'package:intl/intl.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import '../../../core/models/user_model.dart';
 import '../../../core/repositories/user_repository.dart';
+import '../../../core/services/adaptive_location_policy.dart';
 import '../../../core/services/cache_service.dart';
 import '../../../core/services/emergency_alert_service.dart';
 import '../../../core/services/location_realtime_manager.dart';
@@ -29,14 +31,18 @@ class CaregiverDashboardController extends GetxController {
   final RxBool isLoading = false.obs;
 
   // ----------------------------- RECEIVER DATA ---------------------------
+  final RxList<UserModel> linkedReceivers = <UserModel>[].obs;
   final RxString receiverId = "".obs;
   final RxString name = "Loading...".obs;
   final RxString profileUrl = "".obs;
+  int _loadGeneration = 0;
 
   // ----------------------------- LOCATION DATA ---------------------------
   final RxDouble lat = 0.0.obs;
   final RxDouble lng = 0.0.obs;
   final RxString lastLocationRefresh = "Loading...".obs;
+  final RxBool isLocationStale = false.obs;
+  final RxBool isLocationOutdated = false.obs;
 
   final Rxn<DateTime> lastLocationUpdate = Rxn<DateTime>();
 
@@ -53,7 +59,11 @@ class CaregiverDashboardController extends GetxController {
   final RxBool fitbitConnected = false.obs;
   final RxInt battery = 0.obs;
   final RxBool isCharging = false.obs;
+  final Rxn<DateTime> lastDeviceStatusUpdate = Rxn<DateTime>();
+  final RxBool isBatteryStale = false.obs;
+  final RxString batteryAgeText = "".obs;
   String? _activeSosAlertId;
+  bool _promptedNotificationPermission = false;
   // ----------------------------- MOOD DATA -----------------------------
   final RxString receiverMood = "".obs;
   final RxBool moodAvailable = false.obs;
@@ -66,6 +76,7 @@ class CaregiverDashboardController extends GetxController {
   RealtimeChannel? stepsChannel;
   RealtimeChannel? sosChannel;
   RealtimeChannel? moodChannel;
+  RealtimeChannel? deviceStatusChannel;
   Timer? _vitalsFreshnessTimer;
 
   // Clinical alert thresholds are intentionally unconfigured pending clinician
@@ -94,6 +105,52 @@ class CaregiverDashboardController extends GetxController {
     super.onReady();
     loadReceiver();
     debugPrint("🔗 loadReceiver() CALLED");
+    unawaited(_maybePromptNotificationPermission());
+  }
+
+  Future<void> _maybePromptNotificationPermission() async {
+    if (kIsWeb || _promptedNotificationPermission || isClosed) return;
+    _promptedNotificationPermission = true;
+    try {
+      final alreadyGranted = await NotificationService.hasPermission();
+      if (alreadyGranted || isClosed) return;
+      if (Get.context != null && Get.isDialogOpen != true) {
+        final agreed = await Get.dialog<bool>(
+          AlertDialog(
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+            title: const Text('Allow Emergency & Care Alerts'),
+            content: const Text(
+              'ElderCare needs notification permission so SOS emergencies, missed dose alerts, safe zone updates, and messages reach you immediately.',
+            ),
+            actions: [
+              TextButton(
+                style: TextButton.styleFrom(minimumSize: const Size(64, 48)),
+                onPressed: () => Get.back(result: false),
+                child: const Text('Not Now'),
+              ),
+              const SizedBox(width: 12),
+              ElevatedButton(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF7AB7A7),
+                  foregroundColor: Colors.white,
+                  minimumSize: const Size(80, 48),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+                onPressed: () => Get.back(result: true),
+                child: const Text('Allow'),
+              ),
+            ],
+          ),
+          barrierDismissible: false,
+        );
+        if (agreed != true || isClosed) return;
+      }
+      await NotificationService.requestPermissionIfNeeded();
+    } catch (e) {
+      debugPrint('⚠️ Caregiver notification permission setup skipped: $e');
+    }
   }
 
 
@@ -130,6 +187,13 @@ class CaregiverDashboardController extends GetxController {
         moodChannel!.unsubscribe();
         supabase.removeChannel(moodChannel!);
         moodChannel = null;
+      }
+    } catch (_) {}
+    try {
+      if (deviceStatusChannel != null) {
+        deviceStatusChannel!.unsubscribe();
+        supabase.removeChannel(deviceStatusChannel!);
+        deviceStatusChannel = null;
       }
     } catch (_) {}
     super.onClose();
@@ -179,9 +243,52 @@ class CaregiverDashboardController extends GetxController {
       battery.value = (row["battery_level"] as num?)?.toInt() ?? 0;
       fitbitConnected.value = row["fitbit_connected"] == true;
       isCharging.value = row["charging"] == true;
+      lastDeviceStatusUpdate.value = AdaptiveLocationPolicy.parseServerTimestampToLocal(
+        row["updated_at"]?.toString(),
+      );
+      _checkDeviceAndLocationFreshness();
     } catch (e) {
       debugPrint("fetchDeviceStatus error: $e");
     }
+  }
+
+  void subscribeToDeviceStatusRealtime() {
+    if (receiverId.value.isEmpty) return;
+
+    if (deviceStatusChannel != null) {
+      try {
+        deviceStatusChannel!.unsubscribe();
+        supabase.removeChannel(deviceStatusChannel!);
+      } catch (_) {}
+      deviceStatusChannel = null;
+    }
+
+    deviceStatusChannel = supabase.channel("device_status_${receiverId.value}")
+      ..onPostgresChanges(
+        event: PostgresChangeEvent.all,
+        schema: "public",
+        table: "device_status",
+        filter: PostgresChangeFilter(
+          type: PostgresChangeFilterType.eq,
+          column: "user_id",
+          value: receiverId.value,
+        ),
+        callback: (payload) {
+          if (isClosed) return;
+          final row = payload.newRecord;
+          if (row.isEmpty) return;
+          battery.value = (row["battery_level"] as num?)?.toInt() ?? battery.value;
+          fitbitConnected.value = row["fitbit_connected"] == true;
+          isCharging.value = row["charging"] == true;
+          lastDeviceStatusUpdate.value =
+              AdaptiveLocationPolicy.parseServerTimestampToLocal(
+                row["updated_at"]?.toString(),
+              ) ??
+                  DateTime.now();
+          _checkDeviceAndLocationFreshness();
+        },
+      )
+      ..subscribe();
   }
 
 
@@ -189,10 +296,46 @@ class CaregiverDashboardController extends GetxController {
 
 
    
+  void _resetReceiverScopedState() {
+    name.value = "Loading...";
+    profileUrl.value = "";
+    lat.value = 0.0;
+    lng.value = 0.0;
+    lastLocationRefresh.value = "Loading...";
+    lastLocationUpdate.value = null;
+    isLocationStale.value = false;
+    isLocationOutdated.value = false;
+    heartRate.value = "--";
+    oxygen.value = "--";
+    fallDetected.value = false;
+    lastVitalsUpdate.value = null;
+    isVitalsStale.value = false;
+    vitalsStatusMessage.value = "";
+    fitbitConnected.value = false;
+    battery.value = 0;
+    isCharging.value = false;
+    lastDeviceStatusUpdate.value = null;
+    isBatteryStale.value = false;
+    batteryAgeText.value = "";
+    receiverMood.value = "";
+    moodAvailable.value = false;
+    steps.value = "--";
+    heartRateHistory.clear();
+    oxygenHistory.clear();
+    _activeSosAlertId = null;
+  }
+
+  /// Switches the active care receiver (supports 0, 1, or 5+ receivers cleanly).
+  Future<void> switchReceiver(String newReceiverId) async {
+    if (newReceiverId.isEmpty || newReceiverId == receiverId.value) return;
+    await loadReceiver(preferredReceiverId: newReceiverId);
+  }
+
   // LOAD RECEIVER LINK
-   
-  Future<void> loadReceiver() async {
-    debugPrint("🔗 loadReceiver started");
+
+  Future<void> loadReceiver({String? preferredReceiverId}) async {
+    final gen = ++_loadGeneration;
+    debugPrint("🔗 loadReceiver started (gen=$gen)");
     isLoading.value = true;
 
     final uid = supabase.auth.currentUser?.id;
@@ -206,32 +349,78 @@ class CaregiverDashboardController extends GetxController {
     }
 
     try {
-
-      final link = await supabase
+      final links = await supabase
           .from("care_links")
           .select("receiver_id")
           .eq("caregiver_id", uid)
-          .maybeSingle();
+          .timeout(const Duration(seconds: 15));
 
-      if (link == null || link["receiver_id"] == null) {
-        name.value = "No Care Receiver Linked";
+      if (gen != _loadGeneration || isClosed) return;
+
+      final linkIds = links
+          .map((row) => row["receiver_id"]?.toString() ?? '')
+          .where((id) => id.isNotEmpty)
+          .toSet()
+          .toList();
+
+      if (linkIds.isEmpty) {
+        linkedReceivers.clear();
         receiverId.value = "";
+        _resetReceiverScopedState();
+        name.value = "No Care Receiver Linked";
+        if (Get.isRegistered<NavController>()) {
+          Get.find<NavController>().clearReceiver();
+        }
+        if (Get.isRegistered<TaskController>()) {
+          Get.find<TaskController>().resetState();
+        }
+        if (Get.isRegistered<EventsController>()) {
+          Get.find<EventsController>().resetState();
+        }
         isMapReady.value = true;
         isLoading.value = false;
         return;
       }
 
-      receiverId.value = link["receiver_id"];
+      // Populate receiver directory for switcher UI (safe RPC, never exposes PII).
+      final userRepo = Get.isRegistered<UserRepository>()
+          ? Get.find<UserRepository>()
+          : UserRepository();
+      final partners = await userRepo.getLinkedPartnerProfiles();
+      if (gen != _loadGeneration || isClosed) return;
 
+      final partnerMap = {for (final p in partners) p.id: p};
+      linkedReceivers.assignAll(
+        linkIds.map(
+          (id) =>
+              partnerMap[id] ??
+              UserModel(id: id, fullName: 'Care Receiver', role: 'receiver'),
+        ),
+      );
 
-      Get.find<NavController>().linkedReceiverId.value = receiverId.value;
-      await Get.find<EventsController>()
-          .loadEventsForReceiver(receiverId.value);
+      final selectedId = (preferredReceiverId != null &&
+              linkIds.contains(preferredReceiverId))
+          ? preferredReceiverId
+          : (linkIds.contains(receiverId.value)
+              ? receiverId.value
+              : linkIds.first);
 
-      debugPrint("🧑‍🦳 Receiver ID linked: ${receiverId.value}");
+      final changedReceiver = receiverId.value != selectedId;
+      receiverId.value = selectedId;
+      if (changedReceiver) {
+        _resetReceiverScopedState();
+        _cleanupLocationChannel();
+      }
 
+      if (Get.isRegistered<NavController>()) {
+        Get.find<NavController>().setReceiver(selectedId);
+      }
 
       await Future.wait([
+        if (Get.isRegistered<EventsController>())
+          Get.find<EventsController>().loadEventsForReceiver(selectedId),
+        if (Get.isRegistered<TaskController>())
+          Get.find<TaskController>().loadTasksForReceiver(selectedId),
         fetchReceiverProfile(),
         fetchReceiverMood(),
         fetchDeviceStatus(),
@@ -241,20 +430,28 @@ class CaregiverDashboardController extends GetxController {
         fetchUnhandledSOS(),
       ]);
 
+      if (gen != _loadGeneration || isClosed) return;
+
+      debugPrint("🧑‍🦳 Receiver ID linked: $selectedId");
+
       // Always attach realtime subscriptions even if a non-critical fetch had an error.
       subscribeToSOS();
       subscribeToStepsRealtime();
       subscribeToLocationRealtime();
       subscribeToVitalsRealtime();
       subscribeToMoodRealtime();
+      subscribeToDeviceStatusRealtime();
       _startVitalsFreshnessTimer();
     } catch (e) {
+      if (gen != _loadGeneration || isClosed) return;
       name.value = "Error loading receiver";
       debugPrint("ERROR: $e");
     }
 
-    isMapReady.value = true;
-    isLoading.value = false;
+    if (gen == _loadGeneration && !isClosed) {
+      isMapReady.value = true;
+      isLoading.value = false;
+    }
   }
 
    
@@ -322,8 +519,13 @@ class CaregiverDashboardController extends GetxController {
 
       final updated = row['updated_at']?.toString();
       if (updated != null) {
-        lastLocationUpdate.value = DateTime.parse(updated).toLocal();
-        lastLocationRefresh.value = _formatTimeAgo(updated);
+        final parsed = AdaptiveLocationPolicy.parseServerTimestampToLocal(updated);
+        if (parsed != null) {
+          lastLocationUpdate.value = parsed;
+          _checkDeviceAndLocationFreshness();
+        } else {
+          lastLocationRefresh.value = updated;
+        }
       }
       if (kDebugMode) debugPrint('fetchLatestLocation raw: $row');
       // make UI visible
@@ -357,7 +559,7 @@ class CaregiverDashboardController extends GetxController {
         lat.value = update.latitude;
         lng.value = update.longitude;
         lastLocationUpdate.value = update.updatedAt;
-        lastLocationRefresh.value = _formatTimeAgo(update.rawUpdatedAt);
+        _checkDeviceAndLocationFreshness();
 
         if (!isMapReady.value) isMapReady.value = true;
         _animateMap();
@@ -492,9 +694,47 @@ class CaregiverDashboardController extends GetxController {
       (_) {
         if (!isClosed) {
           _checkVitalsFreshness();
+          _checkDeviceAndLocationFreshness();
         }
       },
     );
+  }
+
+  /// Pure compact age formatter shared across caregiver UI (`Now`, `1m`, `10m`, `1h`, `1d`).
+  static String formatCompactAge(DateTime? last, DateTime now) {
+    if (last == null) return "Sync";
+    final diff = now.difference(last);
+    if (diff.inMinutes < 1) return "Now";
+    if (diff.inMinutes < 60) return "${diff.inMinutes}m";
+    if (diff.inHours < 24) return "${diff.inHours}h";
+    return "${diff.inDays}d";
+  }
+
+  void _checkDeviceAndLocationFreshness() {
+    final now = DateTime.now();
+
+    final locTs = lastLocationUpdate.value;
+    if (locTs != null) {
+      final locDiff = now.difference(locTs);
+      isLocationOutdated.value = locDiff >= const Duration(minutes: 60);
+      isLocationStale.value = locDiff > const Duration(minutes: 15);
+      final ageStr = _formatDateTimeAgo(locTs, now);
+      lastLocationRefresh.value =
+          isLocationStale.value ? "Stale • $ageStr" : ageStr;
+    } else {
+      isLocationStale.value = false;
+      isLocationOutdated.value = false;
+    }
+
+    final batTs = lastDeviceStatusUpdate.value;
+    if (batTs != null) {
+      final batDiff = now.difference(batTs);
+      isBatteryStale.value = batDiff > const Duration(minutes: 30);
+      batteryAgeText.value = formatCompactAge(batTs, now);
+    } else {
+      isBatteryStale.value = true;
+      batteryAgeText.value = "";
+    }
   }
 
   void subscribeToMoodRealtime() {
@@ -522,10 +762,14 @@ class CaregiverDashboardController extends GetxController {
           if (isClosed) return;
           final record = payload.newRecord;
           final today = DateFormat('yyyy-MM-dd').format(DateTime.now());
-          if (record['mood_date']?.toString() == today &&
-              record['mood'] != null) {
+          final recDate = record['mood_date']?.toString();
+          if (recDate == today && record['mood'] != null) {
             receiverMood.value = record['mood'].toString();
             moodAvailable.value = true;
+          } else if (recDate != null && recDate != today) {
+            // Clear stale previous-day mood when date rolls over.
+            receiverMood.value = "";
+            moodAvailable.value = false;
           }
         },
       )
@@ -679,18 +923,12 @@ class CaregiverDashboardController extends GetxController {
    
 // UTILS
  
-  String _formatTimeAgo(String timestamp) {
-    try {
-      final local = DateTime.parse(timestamp).toLocal();
-      final diff = DateTime.now().difference(local);
-
-      if (diff.inMinutes < 1) return "Just now";
-      if (diff.inHours < 1) return "${diff.inMinutes}m ago";
-      if (diff.inDays < 1) return "${diff.inHours}h ago";
-      return "${diff.inDays}d ago";
-    } catch (e) {
-      return timestamp;
-    }
+  String _formatDateTimeAgo(DateTime local, DateTime now) {
+    final diff = now.difference(local);
+    if (diff.inMinutes < 1) return "Just now";
+    if (diff.inHours < 1) return "${diff.inMinutes}m ago";
+    if (diff.inDays < 1) return "${diff.inHours}h ago";
+    return "${diff.inDays}d ago";
   }
 
 

@@ -68,9 +68,28 @@ class _StatusSectionState extends State<StatusSection>
       final battery = controller.battery.value;
       final charging = controller.isCharging.value;
       final connected = controller.fitbitConnected.value;
+      final batteryStale = controller.isBatteryStale.value;
+      final batteryAge = controller.batteryAgeText.value;
+      final locStale = controller.isLocationStale.value;
+      final locOutdated = controller.isLocationOutdated.value;
 
       final syncing = controller.isRefreshing.value;
       final lastSync = controller.lastLocationUpdate.value;
+      final syncBorderColor = locOutdated
+          ? Colors.red.shade400
+          : locStale
+              ? Colors.amber.shade600
+              : Colors.blue.shade300;
+      final syncTextColor = locOutdated
+          ? Colors.red.shade800
+          : locStale
+              ? Colors.amber.shade900
+              : Colors.blueGrey;
+      final syncBgColor = locOutdated
+          ? Colors.red.shade50
+          : locStale
+              ? Colors.amber.shade50
+              : Colors.white;
 
       return Padding(
         padding: EdgeInsets.symmetric(horizontal: Get.width * 0.05),
@@ -120,18 +139,23 @@ class _StatusSectionState extends State<StatusSection>
 
               const SizedBox(width: 8),
 
-              // Battery status
+              // Battery status (muted amber when reading is >30m old so stale % isn't shown as live)
               Semantics(
                 label: charging
-                    ? "Receiver battery $battery percent, charging"
-                    : "Receiver battery $battery percent",
+                    ? "Receiver battery $battery percent, charging${batteryStale && batteryAge.isNotEmpty ? ', updated $batteryAge ago (stale)' : ''}"
+                    : "Receiver battery $battery percent${batteryStale && batteryAge.isNotEmpty ? ', updated $batteryAge ago (stale)' : ''}",
                 child: _statusChip(
                   icon: BatteryStyle.iconForState(
                     battery,
                     isCharging: charging,
                   ),
-                  label: "$battery%",
-                  iconColor: BatteryStyle.colorForLevel(battery),
+                  label: batteryStale && batteryAge.isNotEmpty
+                      ? "$battery%?"
+                      : "$battery%",
+                  bg: batteryStale ? Colors.amber.shade50 : Colors.white,
+                  iconColor: batteryStale
+                      ? Colors.amber.shade800
+                      : BatteryStyle.colorForLevel(battery),
                 ),
               ),
 
@@ -145,10 +169,10 @@ class _StatusSectionState extends State<StatusSection>
                   padding:
                   const EdgeInsets.symmetric(horizontal: 12),
                   decoration: BoxDecoration(
-                    color: Colors.white,
+                    color: syncBgColor,
                     borderRadius: BorderRadius.circular(20),
                     border:
-                    Border.all(color: Colors.blue.shade300),
+                    Border.all(color: syncBorderColor),
                   ),
                   child: Row(
                     children: [
@@ -157,7 +181,7 @@ class _StatusSectionState extends State<StatusSection>
                         style: GoogleFonts.manrope(
                           fontSize: 13,
                           fontWeight: FontWeight.w600,
-                          color: Colors.blueGrey,
+                          color: syncTextColor,
                         ),
                       ),
                       const SizedBox(width: 6),
@@ -170,10 +194,10 @@ class _StatusSectionState extends State<StatusSection>
                             child: child,
                           );
                         },
-                        child: const Icon(
+                        child: Icon(
                           Icons.sync,
                           size: 14,
-                          color: Colors.blueGrey,
+                          color: syncTextColor,
                         ),
                       ),
                     ],
@@ -189,13 +213,7 @@ class _StatusSectionState extends State<StatusSection>
   }
 }
 String _adaptiveSyncLabel(DateTime? last, DateTime now) {
-  if (last == null) return "Sync";
-
-  final diff = now.difference(last);
-
-  if (diff.inMinutes < 1) return "Now";
-  if (diff.inMinutes < 60) return "${diff.inMinutes}m";
-  return "${diff.inHours}h";
+  return CaregiverDashboardController.formatCompactAge(last, now);
 }
 String _labelForMood(String mood, bool hasMood) {
   if (!hasMood) return "Mood not updated";
@@ -212,7 +230,7 @@ String _labelForMood(String mood, bool hasMood) {
     case "very_sad":
       return "Feeling very low";
     default:
-      return "Feeling okay";
+      return "Mood unavailable";
   }
 }
 
@@ -231,7 +249,7 @@ String _emojiOnlyForMood(String mood, bool hasMood) {
     case "very_sad":
       return "😢";
     default:
-      return "😐";
+      return "❓";
   }
 }
 Widget _statusChip({
