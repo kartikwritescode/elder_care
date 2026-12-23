@@ -234,7 +234,7 @@ void main() {
   });
 
   group('MOOD-01 — StatusSection unknown mood fallback', () {
-    testWidgets('unknown mood string renders as "Mood unavailable"', (tester) async {
+    testWidgets('unknown mood string renders as "No mood"', (tester) async {
       tester.view.physicalSize = const Size(412 * 2, 915 * 2);
       tester.view.devicePixelRatio = 2.0;
       addTearDown(tester.view.resetPhysicalSize);
@@ -251,8 +251,8 @@ void main() {
       );
       await tester.pump();
 
-      expect(find.text('Mood unavailable'), findsOneWidget);
-      expect(find.text('Feeling okay'), findsNothing);
+      expect(find.text('No mood'), findsOneWidget);
+      expect(find.text('Okay'), findsNothing);
       cgCtrl.onClose();
     });
   });

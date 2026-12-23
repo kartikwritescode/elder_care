@@ -3,7 +3,13 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:elder_care/core/services/cache_service.dart';
+import 'package:elder_care/core/services/emergency_alert_service.dart';
 import 'package:elder_care/modules/care_receiver/controllers/carereceiver_dashboard_controller.dart';
+import 'package:elder_care/modules/caregiver/controllers/caregiver_dashboard_controller.dart';
+import 'package:elder_care/modules/caregiver/views/caregiver_dashboard.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:get/get.dart';
@@ -45,9 +51,11 @@ class FakeSupabaseHttpClient extends http.BaseClient {
 
   List<Map<String, dynamic>> careLinks = [];
   int sosInsertStatus = 201;
+  String sosInsertedId = 'sos-alert-001';
   String? sosInsertErrorBody;
   Object? sosInsertException;
   Duration sosInsertDelay = Duration.zero;
+  List<Map<String, dynamic>> unhandledSosRows = [];
 
   int sendFcmStatus = 200;
   String sendFcmBody = '{"success":true}';
@@ -58,9 +66,11 @@ class FakeSupabaseHttpClient extends http.BaseClient {
     requests.clear();
     careLinks = [];
     sosInsertStatus = 201;
+    sosInsertedId = 'sos-alert-001';
     sosInsertErrorBody = null;
     sosInsertException = null;
     sosInsertDelay = Duration.zero;
+    unhandledSosRows = [];
     sendFcmStatus = 200;
     sendFcmBody = '{"success":true}';
     sendFcmException = null;
@@ -69,6 +79,10 @@ class FakeSupabaseHttpClient extends http.BaseClient {
 
   List<RecordedRequest> get sosInserts => requests
       .where((r) => r.method.toUpperCase() == 'POST' && r.uri.path.endsWith('/rest/v1/sos_alerts'))
+      .toList();
+
+  List<RecordedRequest> get sosPatches => requests
+      .where((r) => r.method.toUpperCase() == 'PATCH' && r.uri.path.endsWith('/rest/v1/sos_alerts'))
       .toList();
 
   List<RecordedRequest> get careLinkQueries => requests
@@ -136,7 +150,26 @@ class FakeSupabaseHttpClient extends http.BaseClient {
           request: request,
         );
       }
-      return _json(201, '', request: request);
+      final accept = request.headers['accept'] ?? '';
+      if (accept.contains('application/vnd.pgrst.object+json')) {
+        return _json(201, jsonEncode({'id': sosInsertedId}), request: request);
+      }
+      return _json(201, jsonEncode([{'id': sosInsertedId}]), request: request);
+    }
+
+    if (path.endsWith('/rest/v1/sos_alerts') && method == 'PATCH') {
+      return _json(204, '', request: request);
+    }
+
+    if (path.endsWith('/rest/v1/sos_alerts') && method == 'GET') {
+      final accept = request.headers['accept'] ?? '';
+      if (accept.contains('application/vnd.pgrst.object+json')) {
+        if (unhandledSosRows.isEmpty) {
+          return _json(200, 'null', request: request);
+        }
+        return _json(200, jsonEncode(unhandledSosRows.first), request: request);
+      }
+      return _json(200, jsonEncode(unhandledSosRows), request: request);
     }
 
     if (path.endsWith('/rest/v1/care_links') && request.method == 'GET') {
@@ -400,7 +433,7 @@ void main() {
       expect(fcmBody['receiverId'], _caregiver1);
       expect(fcmBody['data']['type'], 'sos');
       expect(fcmBody['notification'], isNotNull);
-      expect(fcmBody['data'].containsKey('alert_id'), false);
+      expect(fcmBody['data']['sos_alert_id'], 'sos-alert-001');
       expect(fcmBody['data'].containsKey('lat'), false);
       expect(ctrl.isSendingSOS.value, false);
     });
@@ -695,6 +728,171 @@ void main() {
       await ctrl.onAppResumed();
 
       expect(fakeHttp.fcmCalls.length, 0);
+    });
+  });
+
+  group('SOS lifecycle bug fixes (BUG-01, BUG-02, BUG-03)', () {
+    const alarmChannel = MethodChannel('eldercare/alarm');
+    late List<MethodCall> alarmCalls;
+    late bool mockIsAlarmActive;
+    late List<String> mockPendingHandledSosIds;
+
+    setUp(() {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      alarmCalls = [];
+      mockIsAlarmActive = false;
+      mockPendingHandledSosIds = [];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(alarmChannel, (MethodCall call) async {
+        alarmCalls.add(call);
+        switch (call.method) {
+          case 'isAlarmActive':
+            return mockIsAlarmActive;
+          case 'getPendingHandledSosIds':
+            return List<String>.from(mockPendingHandledSosIds);
+          case 'clearPendingHandledSosIds':
+            final ids = (call.arguments as Map?)?['ids'] as List<dynamic>? ?? [];
+            mockPendingHandledSosIds.removeWhere((id) => ids.contains(id));
+            return null;
+          case 'stopActiveAlarm':
+          case 'setForegroundSosActive':
+          case 'openNotificationSettings':
+            return null;
+          default:
+            return null;
+        }
+      });
+    });
+
+    tearDown(() async {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(alarmChannel, null);
+      await EmergencyAlertService.stop();
+      debugDefaultTargetPlatformOverride = null;
+    });
+
+    test('BUG-01: acknowledgeSOS stops native AlarmService("SOS") and marks sos_alerts handled=true', () async {
+      final caregiverCtrl = CaregiverDashboardController();
+      mockPendingHandledSosIds = ['sos-alert-001'];
+
+      await caregiverCtrl.acknowledgeSOS('sos-alert-001');
+
+      final stopCalls = alarmCalls
+          .where((c) => c.method == 'stopActiveAlarm')
+          .toList();
+      expect(stopCalls.length, 1);
+      expect((stopCalls.single.arguments as Map)['alarmId'], 'SOS');
+
+      final fgCalls = alarmCalls
+          .where((c) => c.method == 'setForegroundSosActive')
+          .toList();
+      expect(fgCalls.isNotEmpty, true);
+      expect((fgCalls.last.arguments as Map)['active'], false);
+
+      expect(fakeHttp.sosPatches.length, 1);
+      expect(fakeHttp.sosPatches.single.uri.query, contains('id=eq.sos-alert-001'));
+      expect(fakeHttp.sosPatches.single.jsonBody, {'handled': true});
+      expect(mockPendingHandledSosIds, isEmpty);
+    });
+
+    test('BUG-01: EmergencyAlertService.trigger yields to active native AlarmService instead of dual siren', () async {
+      mockIsAlarmActive = true;
+
+      await EmergencyAlertService.trigger();
+
+      expect(EmergencyAlertService.isPlaying, true);
+      expect(
+        alarmCalls.any((c) => c.method == 'isAlarmActive' && (c.arguments as Map)['alarmId'] == 'SOS'),
+        true,
+      );
+      expect(
+        alarmCalls.any((c) => c.method == 'setForegroundSosActive' && (c.arguments as Map)['active'] == true),
+        false,
+      );
+
+      await EmergencyAlertService.stop();
+      expect(EmergencyAlertService.isPlaying, false);
+      expect(
+        alarmCalls.any((c) => c.method == 'stopActiveAlarm' && (c.arguments as Map)['alarmId'] == 'SOS'),
+        true,
+      );
+    });
+
+    test('BUG-02: sendSOS propagates sos_alert_id, receiver_name, and location status in FCM payload', () async {
+      fakeHttp.careLinks = [
+        {'caregiver_id': _caregiver1},
+      ];
+      fakeHttp.sosInsertedId = 'sos-uuid-42';
+      fakeGeo.currentPosition = _makePosition(
+        lat: 12.9716,
+        lng: 77.5946,
+        timestamp: DateTime.now(),
+      );
+
+      final ctrl = ReceiverDashboardController();
+      ctrl.userName.value = 'Alice';
+      await _invokeSendSOS(ctrl);
+
+      expect(fakeHttp.sosInserts.length, 1);
+      expect(fakeHttp.sosInserts.single.uri.queryParameters['select'], 'id');
+
+      expect(fakeHttp.fcmCalls.length, 1);
+      final fcmData = (fakeHttp.fcmCalls.single.jsonBody as Map<String, dynamic>)['data']
+          as Map<String, dynamic>;
+      expect(fcmData['type'], 'sos');
+      expect(fcmData['sos_alert_id'], 'sos-uuid-42');
+      expect(fcmData['receiver_name'], 'Alice');
+      expect(fcmData['has_location'], 'true');
+      expect(fcmData['title'], 'SOS from Alice');
+      expect(fcmData['body'], contains('Alice'));
+    });
+
+    test('BUG-02: fetchUnhandledSOS flushes pending handled SOS IDs before checking unhandled alerts', () async {
+      mockPendingHandledSosIds = ['sos-offline-99'];
+      fakeHttp.unhandledSosRows = [];
+
+      final caregiverCtrl = CaregiverDashboardController();
+      caregiverCtrl.receiverId.value = _receiverId;
+
+      await caregiverCtrl.fetchUnhandledSOS();
+
+      expect(fakeHttp.sosPatches.length, 1);
+      expect(fakeHttp.sosPatches.single.uri.query, contains('id=eq.sos-offline-99'));
+      expect(fakeHttp.sosPatches.single.jsonBody, {'handled': true});
+      expect(mockPendingHandledSosIds, isEmpty);
+      expect(EmergencyAlertService.isPlaying, false);
+    });
+
+    testWidgets('BUG-03: Caregiver notification-off banner renders when disabled and opens notification settings', (tester) async {
+      final caregiverCtrl = CaregiverDashboardController();
+      caregiverCtrl.notificationsGranted.value = false;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Obx(() {
+              if (caregiverCtrl.notificationsGranted.value) {
+                return const SizedBox.shrink();
+              }
+              return const CaregiverNotificationsDisabledBanner();
+            }),
+          ),
+        ),
+      );
+
+      expect(find.text('Notifications are off'), findsOneWidget);
+      expect(find.text('Enable'), findsOneWidget);
+
+      await tester.tap(find.text('Enable'));
+      await tester.pump();
+      expect(alarmCalls.any((c) => c.method == 'openNotificationSettings'), true);
+
+      caregiverCtrl.notificationsGranted.value = true;
+      await tester.pump();
+      expect(find.text('Notifications are off'), findsNothing);
+
+      // Restore platform override before testWidgets invariant check runs.
+      debugDefaultTargetPlatformOverride = null;
     });
   });
 }
