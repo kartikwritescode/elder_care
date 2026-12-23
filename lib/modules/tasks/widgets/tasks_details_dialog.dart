@@ -95,6 +95,29 @@ class TaskDetailsDialog extends StatelessWidget {
                     ),
                   ],
 
+                  if (task.dosage != null && task.dosage!.isNotEmpty) ...[
+                    const SizedBox(height: 10),
+                    Text(
+                      'Dosage: ${task.dosage}',
+                      style: GoogleFonts.nunito(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w700,
+                        color: const Color(0xFF2E7D32),
+                      ),
+                    ),
+                  ],
+
+                  if (task.instructions != null && task.instructions!.isNotEmpty) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      'Instructions: ${task.instructions}',
+                      style: GoogleFonts.nunito(
+                        fontSize: 13.5,
+                        color: Colors.black87,
+                      ),
+                    ),
+                  ],
+
                   const SizedBox(height: 14),
 
                   /// META CHIPS
@@ -117,7 +140,7 @@ class TaskDetailsDialog extends StatelessWidget {
                       if (task.repeatType != 'none')
                         _metaChip(
                           icon: Icons.repeat,
-                          label: 'Repeat',
+                          label: _repeatLabel(task),
                         ),
                     ],
                   ),
@@ -144,6 +167,7 @@ class TaskDetailsDialog extends StatelessWidget {
 
                           style: ElevatedButton.styleFrom(
                             backgroundColor: kTeal,
+                            minimumSize: const Size(double.infinity, 48),
                             padding: const EdgeInsets.symmetric(vertical: 14),
                             shape: RoundedRectangleBorder(
                               borderRadius: BorderRadius.circular(14),
@@ -168,6 +192,7 @@ class TaskDetailsDialog extends StatelessWidget {
                           },
                           style: ElevatedButton.styleFrom(
                             backgroundColor: Colors.redAccent,
+                            minimumSize: const Size(double.infinity, 48),
                             padding: const EdgeInsets.symmetric(vertical: 14),
                             shape: RoundedRectangleBorder(
                               borderRadius: BorderRadius.circular(14),
@@ -230,6 +255,21 @@ class TaskDetailsDialog extends StatelessWidget {
         ],
       ),
     );
+  }
+
+  String _repeatLabel(TaskModel t) {
+    switch (t.repeatType) {
+      case 'daily':
+        return 'Daily';
+      case 'weekly':
+        return 'Weekly';
+      case 'tomorrow':
+        return 'Today & Tomorrow';
+      case 'custom':
+        return t.repeatDays.isEmpty ? 'Custom' : t.repeatDays.join(', ');
+      default:
+        return 'Repeat';
+    }
   }
 
   String _friendlyDate(DateTime d) {

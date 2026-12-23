@@ -65,6 +65,11 @@ class EventsController extends GetxController {
   int? editingId;
   DateTime? pickedDate;
   TimeOfDay? pickedTime;
+  int _loadGeneration = 0;
+  bool _isSavingEvent = false;
+  EventModel? _lastDeletedEvent;
+  static const int maxTitleLength = 200;
+  static const int maxNotesLength = 1000;
 
   @override
   void onClose() {
@@ -93,14 +98,18 @@ class EventsController extends GetxController {
   }
 
   Future<void> loadEventsForReceiver(String receiverId) async {
+    final gen = ++_loadGeneration;
     currentReceiverId = receiverId;
     try {
       final list = await SupabaseEventService.fetchEvents(
         receiverId,
         onCacheLoaded: (cachedList) {
-          events.assignAll(cachedList);
+          if (gen == _loadGeneration && !isClosed) {
+            events.assignAll(cachedList);
+          }
         },
       );
+      if (gen != _loadGeneration || isClosed) return;
       events.assignAll(list);
     } catch (e) {
       debugPrint('fetchEvents error: $e');
@@ -115,8 +124,19 @@ class EventsController extends GetxController {
   }
 
   Future<bool> addEvent() async {
-    if (titleController.text.trim().isEmpty) {
+    if (_isSavingEvent) return false;
+    final trimmedTitle = titleController.text.trim();
+    if (trimmedTitle.isEmpty) {
       Get.snackbar('Validation', 'Enter event title');
+      return false;
+    }
+    if (trimmedTitle.length > maxTitleLength) {
+      Get.snackbar('Validation', 'Event title must be $maxTitleLength characters or fewer');
+      return false;
+    }
+    final trimmedNotes = notesController.text.trim();
+    if (trimmedNotes.length > maxNotesLength) {
+      Get.snackbar('Validation', 'Notes must be $maxNotesLength characters or fewer');
       return false;
     }
     final dt = _combinedDateTime();
@@ -126,146 +146,315 @@ class EventsController extends GetxController {
     }
     if (currentReceiverId == null) return false;
 
-    final model = EventModel(
-      receiverId: currentReceiverId!,
-      title: titleController.text.trim(),
-      eventTime: dt,
-      category: category.value,
-      notes: notesController.text.trim(),
-    );
+    _isSavingEvent = true;
+    try {
+      final model = EventModel(
+        receiverId: currentReceiverId!,
+        title: trimmedTitle,
+        eventTime: dt,
+        category: category.value,
+        notes: trimmedNotes,
+      );
 
-    final created = await SupabaseEventService.createEvent(model);
-    if (created != null) {
-      events.add(created);
-      events.sort((a, b) => a.eventTime.compareTo(b.eventTime));
+      final created = await SupabaseEventService.createEvent(model);
+      if (created != null) {
+        events.add(created);
+        events.sort((a, b) => a.eventTime.compareTo(b.eventTime));
 
-      // Native Alarm Scheduling
-      final isReceiver = supabase.auth.currentUser?.id == currentReceiverId;
-      if (isReceiver) {
-        await NativeAlarmService.schedule(
-          alarmId: "event_${created.id}",
-          dateTime: created.eventTime,
-          title: created.title,
-        );
-      } else {
-        await FcmService.sendRemoteAlarm(
-          receiverId: currentReceiverId!,
-          alarmId: "event_${created.id}",
-          time: created.eventTime,
-          title: created.title,
-        );
+        // Native Alarm Scheduling (forward notes as instructions)
+        final notes = created.notes.trim().isNotEmpty ? created.notes.trim() : null;
+        final isReceiver = supabase.auth.currentUser?.id == currentReceiverId;
+        final updatedAtMs = DateTime.now().millisecondsSinceEpoch;
+        if (isReceiver) {
+          await NativeAlarmService.schedule(
+            alarmId: "event_${created.id}",
+            dateTime: created.eventTime,
+            title: created.title,
+            instructions: notes,
+            localHour: created.eventTime.hour,
+            localMinute: created.eventTime.minute,
+            updatedAtMs: updatedAtMs,
+          );
+        } else {
+          final res = await FcmService.sendRemoteAlarm(
+            receiverId: currentReceiverId!,
+            alarmId: "event_${created.id}",
+            time: created.eventTime,
+            title: created.title,
+            instructions: notes,
+            localHour: created.eventTime.hour,
+            localMinute: created.eventTime.minute,
+            updatedAtMs: updatedAtMs,
+          );
+          if (res.isFailure) {
+            Get.snackbar(
+              'Saved Locally',
+              "Event saved — receiver's phone will sync when online.",
+              snackPosition: SnackPosition.BOTTOM,
+            );
+          } else {
+            await FcmService.sendScheduleSync(receiverId: currentReceiverId!);
+          }
+        }
+
+        // Notify ALL linked caregivers if receiver added an event
+        if (isReceiver) {
+          final caregivers = await _getCaregiverIds();
+          for (final cgId in caregivers) {
+            await FcmService.sendNotification(
+              receiverId: cgId,
+              title: "New Event Added",
+              body: "Receiver added: ${created.title}",
+              type: "event_added",
+            );
+          }
+        }
+
+        clearForm();
+        Get.snackbar('Success', 'Event added');
+        return true;
       }
 
-      // Notify caregiver if receiver added an event
+      Get.snackbar(
+        'Error',
+        'Could not add event. Please check your connection and try again.',
+        snackPosition: SnackPosition.BOTTOM,
+      );
+      return false;
+    } catch (e) {
+      debugPrint('addEvent error: $e');
+      Get.snackbar(
+        'Error',
+        'Could not add event. Please check your connection and try again.',
+        snackPosition: SnackPosition.BOTTOM,
+      );
+      return false;
+    } finally {
+      _isSavingEvent = false;
+    }
+  }
+
+  Future<bool> confirmEdit() async {
+    if (_isSavingEvent) return false;
+    final receiverId = currentReceiverId;
+    if (editingId == null || receiverId == null || receiverId.isEmpty) {
+      return false;
+    }
+    final trimmedTitle = titleController.text.trim();
+    if (trimmedTitle.isEmpty) {
+      Get.snackbar('Validation', 'Enter event title');
+      return false;
+    }
+    if (trimmedTitle.length > maxTitleLength) {
+      Get.snackbar('Validation', 'Event title must be $maxTitleLength characters or fewer');
+      return false;
+    }
+    final trimmedNotes = notesController.text.trim();
+    if (trimmedNotes.length > maxNotesLength) {
+      Get.snackbar('Validation', 'Notes must be $maxNotesLength characters or fewer');
+      return false;
+    }
+    final dt = _combinedDateTime();
+    if (dt == null || !dt.isAfter(DateTime.now())) {
+      Get.snackbar('Validation', 'Select future date & time');
+      return false;
+    }
+
+    _isSavingEvent = true;
+    try {
+      final model = EventModel(
+        id: editingId,
+        receiverId: receiverId,
+        title: trimmedTitle,
+        eventTime: dt,
+        category: category.value,
+        notes: trimmedNotes,
+      );
+
+      final updated = await SupabaseEventService.updateEvent(model);
+      if (updated != null) {
+        final idx = events.indexWhere((e) => e.id == updated.id);
+        if (idx != -1) events[idx] = updated;
+        events.sort((a, b) => a.eventTime.compareTo(b.eventTime));
+
+        // Reschedule Native Alarm (AlarmScheduler cancels stale advance notifs automatically)
+        final notes = updated.notes.trim().isNotEmpty ? updated.notes.trim() : null;
+        final isReceiver = supabase.auth.currentUser?.id == receiverId;
+        final updatedAtMs = DateTime.now().millisecondsSinceEpoch;
+        if (isReceiver) {
+          await NativeAlarmService.cancel("event_${updated.id}");
+          await NativeAlarmService.schedule(
+            alarmId: "event_${updated.id}",
+            dateTime: updated.eventTime,
+            title: updated.title,
+            instructions: notes,
+            localHour: updated.eventTime.hour,
+            localMinute: updated.eventTime.minute,
+            updatedAtMs: updatedAtMs,
+          );
+        } else {
+          final res = await FcmService.sendRemoteAlarm(
+            receiverId: receiverId,
+            alarmId: "event_${updated.id}",
+            time: updated.eventTime,
+            title: updated.title,
+            instructions: notes,
+            localHour: updated.eventTime.hour,
+            localMinute: updated.eventTime.minute,
+            updatedAtMs: updatedAtMs,
+          );
+          if (res.isFailure) {
+            Get.snackbar(
+              'Saved Locally',
+              "Event updated — receiver's phone will sync when online.",
+              snackPosition: SnackPosition.BOTTOM,
+            );
+          }
+        }
+
+        clearForm();
+        return true;
+      }
+
+      Get.snackbar(
+        'Error',
+        'Could not update event. Please check your connection and try again.',
+        snackPosition: SnackPosition.BOTTOM,
+      );
+      return false;
+    } catch (e) {
+      debugPrint('confirmEdit event error: $e');
+      Get.snackbar(
+        'Error',
+        'Could not update event. Please check your connection and try again.',
+        snackPosition: SnackPosition.BOTTOM,
+      );
+      return false;
+    } finally {
+      _isSavingEvent = false;
+    }
+  }
+
+  Future<void> deleteEventConfirmed(int id) async {
+    final receiverId = currentReceiverId;
+    if (receiverId == null || receiverId.isEmpty) return;
+    try {
+      final existing = events.firstWhereOrNull((e) => e.id == id);
+      final deleted = await SupabaseEventService.deleteEvent(
+        id,
+        receiverId: receiverId,
+      );
+      if (!deleted) {
+        Get.snackbar(
+          'Delete Failed',
+          'Could not delete event. Please check your connection.',
+          snackPosition: SnackPosition.BOTTOM,
+        );
+        return;
+      }
+
+      _lastDeletedEvent = existing;
+      events.removeWhere((e) => e.id == id);
+      final myUid = supabase.auth.currentUser?.id;
+      final isReceiver = myUid == receiverId;
+
       if (isReceiver) {
-        final caregiver = await _getCaregiverId();
-        if (caregiver != null) {
+        await NativeAlarmService.cancel("event_$id");
+        final caregivers = await _getCaregiverIds();
+        for (final cgId in caregivers) {
           await FcmService.sendNotification(
-            receiverId: caregiver,
-            title: "New Event Added",
-            body: "Receiver added: ${created.title}",
-            type: "event_added"
+            receiverId: cgId,
+            title: "Event Deleted",
+            body: "Receiver deleted an event",
+            type: "event_deleted",
+          );
+        }
+      } else {
+        final res = await FcmService.sendRemoteAlarm(
+          receiverId: receiverId,
+          alarmId: "event_$id",
+          time: DateTime.now(),
+          title: "",
+          updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+          isCancel: true,
+        );
+        if (res.isFailure) {
+          Get.snackbar(
+            'Deleted Locally',
+            "Event removed — receiver's phone will sync when online.",
+            snackPosition: SnackPosition.BOTTOM,
           );
         }
       }
 
-      Get.snackbar('Success', 'Event added');
-      return true;
-    }
-    return false;
-  }
-
-  Future<bool> confirmEdit() async {
-    if (editingId == null) return false;
-    final dt = _combinedDateTime();
-    if (dt == null) return false;
-
-    final model = EventModel(
-      id: editingId,
-      receiverId: currentReceiverId!,
-      title: titleController.text.trim(),
-      eventTime: dt,
-      category: category.value,
-      notes: notesController.text.trim(),
-    );
-
-    final updated = await SupabaseEventService.updateEvent(model);
-    if (updated != null) {
-      final idx = events.indexWhere((e) => e.id == updated.id);
-      if (idx != -1) events[idx] = updated;
-      events.sort((a, b) => a.eventTime.compareTo(b.eventTime));
-
-      // Reschedule Native Alarm
-      final isReceiver = supabase.auth.currentUser?.id == currentReceiverId;
-      if (isReceiver) {
-        await NativeAlarmService.cancel("event_${updated.id}");
-        await NativeAlarmService.schedule(
-          alarmId: "event_${updated.id}",
-          dateTime: updated.eventTime,
-          title: updated.title,
-        );
-      } else {
-        await FcmService.sendRemoteAlarm(
-          receiverId: currentReceiverId!,
-          alarmId: "event_${updated.id}",
-          time: updated.eventTime,
-          title: updated.title,
-        );
-      }
-
-      return true;
-    }
-    return false;
-  }
-
-  Future<void> deleteEventConfirmed(int id) async {
-    if (currentReceiverId == null) return;
-    final deleted = await SupabaseEventService.deleteEvent(
-      id,
-      receiverId: currentReceiverId,
-    );
-    if (!deleted) {
+      Get.snackbar(
+        'Deleted',
+        existing?.title ?? 'Event removed',
+        snackPosition: SnackPosition.BOTTOM,
+        duration: const Duration(seconds: 4),
+        mainButton: _lastDeletedEvent != null
+            ? TextButton(
+                onPressed: undoDeleteEvent,
+                child: const Text('UNDO'),
+              )
+            : null,
+      );
+    } catch (e) {
+      debugPrint('deleteEventConfirmed error: $e');
       Get.snackbar(
         'Delete Failed',
         'Could not delete event. Please check your connection.',
         snackPosition: SnackPosition.BOTTOM,
       );
-      return;
     }
-
-    events.removeWhere((e) => e.id == id);
-    final myUid = supabase.auth.currentUser?.id;
-    final isReceiver = myUid == currentReceiverId;
-
-    if (isReceiver) {
-      await NativeAlarmService.cancel("event_$id");
-      final caregiver = await _getCaregiverId();
-      if (caregiver != null) {
-        await FcmService.sendNotification(
-          receiverId: caregiver,
-          title: "Event Deleted",
-          body: "Receiver deleted an event",
-          type: "event_deleted",
-        );
-      }
-    } else {
-      await FcmService.sendRemoteAlarm(
-        receiverId: currentReceiverId!,
-        alarmId: "event_$id",
-        time: DateTime.now(),
-        title: "",
-        isCancel: true,
-      );
-    }
-
-    Get.snackbar('Deleted', 'Event removed');
   }
 
-  Future<String?> _getCaregiverId() async {
+  /// Restores the last deleted event when the user taps UNDO.
+  Future<void> undoDeleteEvent() async {
+    final deleted = _lastDeletedEvent;
+    _lastDeletedEvent = null;
+    if (deleted == null) return;
+    try {
+      final recreated = await SupabaseEventService.createEvent(
+        EventModel(
+          receiverId: deleted.receiverId,
+          title: deleted.title,
+          eventTime: deleted.eventTime,
+          category: deleted.category,
+          notes: deleted.notes,
+        ),
+      );
+      if (recreated != null) {
+        events.add(recreated);
+        events.sort((a, b) => a.eventTime.compareTo(b.eventTime));
+      } else {
+        Get.snackbar('Undo Failed', 'Could not restore event.');
+      }
+    } catch (e) {
+      debugPrint('undoDeleteEvent error: $e');
+      Get.snackbar('Undo Failed', 'Could not restore event.');
+    }
+  }
+
+  /// Returns all linked caregiver IDs (avoids `.maybeSingle()` PGRST116 crash on 2+ caregivers).
+  Future<List<String>> _getCaregiverIds() async {
     final uid = supabase.auth.currentUser?.id;
-    if (uid == null) return null;
-    final res = await supabase.from('care_links').select('caregiver_id').eq('receiver_id', uid).maybeSingle();
-    return res?['caregiver_id'];
+    if (uid == null) return const [];
+    try {
+      final res = await supabase
+          .from('care_links')
+          .select('caregiver_id')
+          .eq('receiver_id', uid)
+          .timeout(const Duration(seconds: 10));
+      return res
+          .map((row) => row['caregiver_id']?.toString() ?? '')
+          .where((id) => id.isNotEmpty)
+          .toSet()
+          .toList();
+    } catch (e) {
+      debugPrint('EventsController._getCaregiverIds error: $e');
+      return const [];
+    }
   }
 
   void startEdit(EventModel event) {

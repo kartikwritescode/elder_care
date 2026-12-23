@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
+import '../../../app/widgets/eldercare_loaders.dart';
 
 import '../../../core/models/event_model.dart';
 import '../controllers/events_controller.dart';
@@ -138,6 +139,7 @@ class EventDetailsDialog extends StatelessWidget {
                         },
                         style: ElevatedButton.styleFrom(
                           backgroundColor: kTeal,
+                          minimumSize: const Size(double.infinity, 48),
                           padding: const EdgeInsets.symmetric(vertical: 14),
                           shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(14),
@@ -246,6 +248,7 @@ class _DeleteEventButtonState extends State<_DeleteEventButton> {
             },
       style: ElevatedButton.styleFrom(
         backgroundColor: Colors.redAccent,
+        minimumSize: const Size(double.infinity, 48),
         padding: const EdgeInsets.symmetric(vertical: 14),
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(14),
@@ -253,13 +256,10 @@ class _DeleteEventButtonState extends State<_DeleteEventButton> {
         elevation: 0,
       ),
       child: _deleting
-          ? const SizedBox(
-              width: 20,
-              height: 20,
-              child: CircularProgressIndicator(
-                color: Colors.white,
-                strokeWidth: 2,
-              ),
+          ? const ShieldSilkDrawLoader(
+              size: 24,
+              color: Colors.white,
+              checkColor: Colors.white,
             )
           : Text(
               'Delete',

@@ -37,6 +37,15 @@ class RepeatOptions extends StatelessWidget {
         ),
 
         RepeatCard(
+          label: 'Weekly',
+          selected: controller.repeatType.value == 'weekly',
+          onTap: () {
+            controller.repeatType.value = 'weekly';
+            controller.repeatDays.clear();
+          },
+        ),
+
+        RepeatCard(
           label: 'Custom',
           selected: controller.repeatType.value == 'custom',
           onTap: () {

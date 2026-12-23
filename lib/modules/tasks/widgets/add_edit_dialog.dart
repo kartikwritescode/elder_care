@@ -1,4 +1,5 @@
 import 'package:date_picker_timeline/date_picker_widget.dart';
+import '../../../app/widgets/eldercare_loaders.dart';
 import 'package:day_night_time_picker/lib/daynight_timepicker.dart';
 import 'package:day_night_time_picker/lib/state/time.dart';
 import 'package:flutter/material.dart';
@@ -90,7 +91,9 @@ class _AddEditTaskDialogState extends State<AddEditTaskDialog> {
   Widget build(BuildContext context) {
     final w = Get.width;
 
-    return Dialog(
+    return PopScope(
+      canPop: !loading,
+      child: Dialog(
       insetPadding: const EdgeInsets.symmetric(horizontal: 20),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
       child: SingleChildScrollView(
@@ -107,7 +110,8 @@ class _AddEditTaskDialogState extends State<AddEditTaskDialog> {
 
               TextFormField(
                 controller: widget.controller.titleController,
-                decoration: _inputDecor('Task name', Icons.edit, w),
+                maxLength: TaskController.maxTitleLength,
+                decoration: _inputDecor('Task name', Icons.edit, w).copyWith(counterText: ''),
                 validator: (v) => (v == null || v.trim().isEmpty) ? 'Please enter a task name' : null,
               ),
               const SizedBox(height: 12),
@@ -178,7 +182,7 @@ class _AddEditTaskDialogState extends State<AddEditTaskDialog> {
                       ],
                     ),
 
-                    ///  MEDICINE (TAG ONLY)
+                    ///  MEDICINE (TAG + OPTIONAL DOSAGE/INSTRUCTIONS)
                     Row(
                       children: [
                         Checkbox(
@@ -192,6 +196,20 @@ class _AddEditTaskDialogState extends State<AddEditTaskDialog> {
                           style: GoogleFonts.nunito(fontWeight: FontWeight.w600),
                         ),
                       ],
+                    ),
+
+                    if (widget.controller.isMedicine.value) ...[
+                      const SizedBox(height: 8),
+                      TextFormField(
+                        controller: widget.controller.dosageController,
+                        decoration: _inputDecor('Dosage (e.g. 500mg, 1 tablet)', Icons.medication_outlined, w),
+                      ),
+                    ],
+                    const SizedBox(height: 8),
+                    TextFormField(
+                      controller: widget.controller.instructionsController,
+                      maxLines: 2,
+                      decoration: _inputDecor('Instructions (e.g. After breakfast)', Icons.notes_outlined, w),
                     ),
                   ],
                 )),
@@ -312,10 +330,9 @@ class _AddEditTaskDialogState extends State<AddEditTaskDialog> {
                           return;
                         }
 
-                        // if date is today + time picked ensure future
+                        // Ensure non-repeating (and one-shot today) start times are in the future
                         if (widget.controller.pickedDate != null &&
-                            widget.controller.pickedTime != null &&
-                            widget.controller.repeatType.value == 'none') {
+                            widget.controller.pickedTime != null) {
                           final combined = DateTime(
                             widget.controller.pickedDate!.year,
                             widget.controller.pickedDate!.month,
@@ -323,7 +340,9 @@ class _AddEditTaskDialogState extends State<AddEditTaskDialog> {
                             widget.controller.pickedTime!.hour,
                             widget.controller.pickedTime!.minute,
                           );
-                          if (!combined.isAfter(DateTime.now())) {
+                          final rt = widget.controller.repeatType.value;
+                          if ((rt == 'none' || rt == 'tomorrow') &&
+                              !combined.isAfter(DateTime.now())) {
                             setState(() {
                               _errorText = "Please choose a future time";
                             });
@@ -354,12 +373,19 @@ class _AddEditTaskDialogState extends State<AddEditTaskDialog> {
                   shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(w * 0.05)),
                 ),
                 child: loading
-                    ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2.2))
+                    ? const ShieldSilkDrawLoader(
+                        size: 26,
+                        color: Colors.white,
+                        checkColor: Colors.white,
+                      )
                     : Text(widget.isEdit ? 'Save Changes' : 'Add Task', style: GoogleFonts.nunito(color: Colors.white)),
               ),
 
               const SizedBox(height: 8),
               TextButton(
+                style: TextButton.styleFrom(
+                  minimumSize: const Size(120, 48),
+                ),
                 onPressed: () {
                   widget.controller.clearForm();
                   Navigator.pop(context);
@@ -370,6 +396,7 @@ class _AddEditTaskDialogState extends State<AddEditTaskDialog> {
           ),
         ),
       ),
+    ),
     );
   }
 
@@ -386,7 +413,8 @@ class _AddEditTaskDialogState extends State<AddEditTaskDialog> {
   String _repeatLabel(TaskController c) {
     switch (c.repeatType.value) {
       case 'daily': return 'Repeat: Daily';
-      case 'tomorrow': return 'Repeat: Tomorrow';
+      case 'weekly': return 'Repeat: Weekly';
+      case 'tomorrow': return 'Repeat: Today & Tomorrow';
       case 'custom': return 'Repeat: ${c.repeatDays.join(', ')}';
       default: return 'Repeat: Never';
     }

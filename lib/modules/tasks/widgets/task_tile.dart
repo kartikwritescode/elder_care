@@ -7,30 +7,27 @@ import '../../../core/models/task_model.dart';
 class TaskTile extends StatelessWidget {
   final TaskModel task;
   final VoidCallback onDone;
+  final bool isCompletedToday;
 
   const TaskTile({
+    super.key,
     required this.task,
     required this.onDone,
+    this.isCompletedToday = false,
   });
 
   @override
   Widget build(BuildContext context) {
-    final isMedicine = task.taskType == 'medicine';
-
     return Material(
       color: Colors.transparent,
       child: Container(
-        height: Get.height*0.1,
+        constraints: BoxConstraints(minHeight: Get.height * 0.1),
         padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
         decoration: BoxDecoration(
-          color: isMedicine
-              ? const Color(0xFFF3F6F7) // might change later
-              : const Color(0xFFF3F6F7),
+          color: const Color(0xFFF3F6F7),
           borderRadius: BorderRadius.circular(22),
           border: Border.all(
-            color: isMedicine
-                ? const Color(0xFFE1E6E8)
-                : const Color(0xFFE1E6E8),
+            color: const Color(0xFFE1E6E8),
           ),
           boxShadow: [
             BoxShadow(
@@ -44,54 +41,53 @@ class TaskTile extends StatelessWidget {
           children: [
 
             // LEFT ICON
-            Image.asset(
-              'assets/images/task3.png',
-              width: Get.width * 0.1,
-              height: Get.width * 0.12,
-              fit: BoxFit.contain,
+            ExcludeSemantics(
+              child: Image.asset(
+                'assets/images/task3.png',
+                width: Get.width * 0.1,
+                height: Get.width * 0.12,
+                fit: BoxFit.contain,
+              ),
             ),
-
-
 
             const SizedBox(width: 14),
 
             // TEXT
             Expanded(
               child: Column(
+                mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    task.title,
-                    maxLines: 1,
+                    task.dosage != null && task.dosage!.isNotEmpty
+                        ? '${task.title} • ${task.dosage}'
+                        : task.title,
+                    maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                     style: GoogleFonts.nunito(
                       fontSize: 16,
                       fontWeight: FontWeight.w800,
+                      decoration: isCompletedToday ? TextDecoration.lineThrough : null,
+                      color: isCompletedToday ? Colors.black45 : Colors.black87,
                     ),
                   ),
                   const SizedBox(height: 6),
                   if (task.datetime != null)
-                    Row(
+                    Wrap(
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      spacing: 6,
+                      runSpacing: 4,
                       children: [
-                        Flexible(
-                          child: Text(
-                            _friendlyDate(task.datetime!),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: GoogleFonts.nunito(
-                              fontSize: 13,
-                              color: Colors.black54,
-                            ),
+                        Text(
+                          _friendlyDate(task.datetime!),
+                          style: GoogleFonts.nunito(
+                            fontSize: 13,
+                            color: Colors.black54,
                           ),
                         ),
-
-                        if (task.alarmEnabled) ...[
-                          const SizedBox(width: 6),
+                        if (task.alarmEnabled)
                           const Icon(Icons.alarm, size: 16, color: Colors.black54),
-                        ],
-
-                        if (task.taskType == 'medicine') ...[
-                          const SizedBox(width: 6),
+                        if (task.taskType == 'medicine')
                           Image.asset(
                             'assets/images/pill.png',
                             width: 16,
@@ -99,37 +95,40 @@ class TaskTile extends StatelessWidget {
                             fit: BoxFit.contain,
                             color: Colors.black54,
                           ),
-                        ],
-
-
-                        if (task.repeatType != 'none') ...[
-                          const SizedBox(width: 6),
+                        if (task.repeatType != 'none')
                           const Icon(Icons.repeat, size: 16, color: Colors.black54),
-                        ],
                       ],
                     ),
-
                 ],
               ),
             ),
 
-            // Task completed button right
+            const SizedBox(width: 8),
+
+            // Task completed button right (>= 48x48dp touch target)
             Semantics(
               button: true,
-              label: 'Mark ${task.title} as completed',
-              child: GestureDetector(
-                onTap: onDone,
+              label: isCompletedToday
+                  ? '${task.title} completed today'
+                  : 'Mark ${task.title} as completed',
+              excludeSemantics: true,
+              onTap: isCompletedToday ? null : onDone,
+              child: InkWell(
+                customBorder: const CircleBorder(),
+                onTap: isCompletedToday ? null : onDone,
                 child: Container(
-                  height: 42,
-                  width: 42,
+                  height: 48,
+                  width: 48,
                   decoration: BoxDecoration(
-                    color: Colors.white,
+                    color: isCompletedToday ? const Color(0xFF7AB7A7) : Colors.white,
                     shape: BoxShape.circle,
-                    border: Border.all(color: Colors.grey.shade300),
+                    border: Border.all(
+                      color: isCompletedToday ? const Color(0xFF7AB7A7) : Colors.grey.shade300,
+                    ),
                   ),
                   child: Icon(
-                    isMedicine ? Icons.task_alt_rounded : Icons.task_alt_rounded,
-                    color: isMedicine ? Colors.black87 : Colors.black87,
+                    Icons.task_alt_rounded,
+                    color: isCompletedToday ? Colors.white : Colors.black87,
                   ),
                 ),
               ),

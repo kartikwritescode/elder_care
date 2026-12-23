@@ -1,4 +1,5 @@
 import 'package:date_picker_timeline/date_picker_widget.dart';
+import '../../../app/widgets/eldercare_loaders.dart';
 import 'package:day_night_time_picker/lib/daynight_timepicker.dart';
 import 'package:day_night_time_picker/lib/state/time.dart';
 import 'package:flutter/material.dart';
@@ -89,7 +90,9 @@ class _AddEditEventDialogState extends State<AddEditEventDialog> {
     final w = size.width;
     final h = size.height;
     final timelineHeight = h * 0.11;
-    return Dialog(
+    return PopScope(
+      canPop: !loading,
+      child: Dialog(
       insetPadding: EdgeInsets.symmetric(
         horizontal: w * 0.05,
         // vertical: h * 0.04,
@@ -113,7 +116,8 @@ class _AddEditEventDialogState extends State<AddEditEventDialog> {
               // Title
               TextFormField(
                 controller: widget.controller.titleController,
-                decoration: _inputDecor('Event Name', Icons.edit, w),
+                maxLength: EventsController.maxTitleLength,
+                decoration: _inputDecor('Event Name', Icons.edit, w).copyWith(counterText: ''),
                 validator: (v) => (v == null || v.trim().isEmpty) ? 'Please enter a title' : null,
               ),
               SizedBox(height: h * 0.015),
@@ -130,15 +134,19 @@ class _AddEditEventDialogState extends State<AddEditEventDialog> {
                   dateTextStyle: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
                   monthTextStyle: TextStyle(fontSize: 10),
                   onDateChange: (date) {
-                    // date selected
-                    widget.controller.pickedDate = date.isBefore(DateTime.now()) ? DateTime.now() : date;
+                    // Compare calendar dates (midnight-to-midnight) instead of DateTime.now() with time.
+                    final now = DateTime.now();
+                    final today = DateTime(now.year, now.month, now.day);
+                    final chosenDate = DateTime(date.year, date.month, date.day);
+                    final safeDate = chosenDate.isBefore(today) ? today : chosenDate;
+                    widget.controller.pickedDate = safeDate;
                     if (widget.controller.pickedTime != null) {
                       final t = widget.controller.pickedTime!;
-                      final combined = DateTime(date.year, date.month, date.day, t.hour, t.minute);
+                      final combined = DateTime(safeDate.year, safeDate.month, safeDate.day, t.hour, t.minute);
                       widget.controller.dateController.text = combined.toIso8601String();
                     }
                     setState(() {
-                      errorMessage=null;
+                      errorMessage = null;
                     });
                   },
                 ),
@@ -232,9 +240,10 @@ class _AddEditEventDialogState extends State<AddEditEventDialog> {
               // Notes (multiline)
               TextFormField(
                 controller: widget.controller.notesController,
+                maxLength: EventsController.maxNotesLength,
                 minLines: 2,
                 maxLines: 4,
-                decoration: _inputDecor('Notes (optional)', Icons.note, w),
+                decoration: _inputDecor('Notes (optional)', Icons.note, w).copyWith(counterText: ''),
               ),
 
               SizedBox(height: 16),
@@ -337,14 +346,11 @@ class _AddEditEventDialogState extends State<AddEditEventDialog> {
                   ),
                 ),
                 child: loading
-                    ? const SizedBox(
-                  width: 20,
-                  height: 20,
-                  child: CircularProgressIndicator(
-                    color: Colors.white,
-                    strokeWidth: 2.2,
-                  ),
-                )
+                    ? const ShieldSilkDrawLoader(
+                        size: 26,
+                        color: Colors.white,
+                        checkColor: Colors.white,
+                      )
                     : Text(
                   widget.isEdit ? 'Save Changes' : 'Add Event',
                   style: GoogleFonts.nunito(
@@ -356,6 +362,9 @@ class _AddEditEventDialogState extends State<AddEditEventDialog> {
 
               SizedBox(height: 8),
               TextButton(
+                style: TextButton.styleFrom(
+                  minimumSize: const Size(120, 48),
+                ),
                 onPressed: () {
                   widget.controller.clearForm();
                   Navigator.pop(context);
@@ -366,6 +375,7 @@ class _AddEditEventDialogState extends State<AddEditEventDialog> {
           ),
         ),
       ),
+    ),
     );
   }
 

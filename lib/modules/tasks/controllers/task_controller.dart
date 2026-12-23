@@ -39,6 +39,8 @@ class TaskController extends GetxController {
 
   final titleController = TextEditingController();
   final dateController = TextEditingController();
+  final dosageController = TextEditingController();
+  final instructionsController = TextEditingController();
 
   DateTime? pickedDate;
   TimeOfDay? pickedTime;
@@ -52,11 +54,16 @@ class TaskController extends GetxController {
 
   int? editingId;
   String? currentReceiverId;
+  int _loadGeneration = 0;
+  bool _isSavingTask = false;
+  static const int maxTitleLength = 200;
 
   @override
   void onClose() {
     titleController.dispose();
     dateController.dispose();
+    dosageController.dispose();
+    instructionsController.dispose();
     super.onClose();
   }
 
@@ -72,6 +79,8 @@ class TaskController extends GetxController {
   void clearForm() {
     titleController.clear();
     dateController.clear();
+    dosageController.clear();
+    instructionsController.clear();
     pickedDate = null;
     pickedTime = null;
     editingId = null;
@@ -86,6 +95,30 @@ class TaskController extends GetxController {
     final d = pickedDate ?? DateTime.now();
     final t = pickedTime ?? const TimeOfDay(hour: 9, minute: 0);
     return DateTime(d.year, d.month, d.day, t.hour, t.minute);
+  }
+
+  String? _formatLocalTime(TimeOfDay? t) {
+    if (t == null) return null;
+    final hh = t.hour.toString().padLeft(2, '0');
+    final mm = t.minute.toString().padLeft(2, '0');
+    return '$hh:$mm:00';
+  }
+
+  String? _nonEmptyText(TextEditingController c) {
+    final trimmed = c.text.trim();
+    return trimmed.isEmpty ? null : trimmed;
+  }
+
+  void _warnIfRemoteSyncFailed(FcmSendResult res, String actionLabel) {
+    if (res.isFailure) {
+      debugPrint('Remote alarm $actionLabel failed: ${res.error}');
+      Get.snackbar(
+        'Saved Locally',
+        "Saved on server — receiver's phone will sync when online.",
+        snackPosition: SnackPosition.BOTTOM,
+        duration: const Duration(seconds: 4),
+      );
+    }
   }
 
   bool showAlarmCheckbox() {
@@ -107,14 +140,18 @@ class TaskController extends GetxController {
   }
 
   Future<void> loadTasksForReceiver(String receiverId) async {
+    final gen = ++_loadGeneration;
     currentReceiverId = receiverId;
     try {
       final list = await taskRepo.getTasks(
         receiverId,
         onCacheLoaded: (cachedList) {
-          tasks.assignAll(cachedList);
+          if (gen == _loadGeneration && !isClosed) {
+            tasks.assignAll(cachedList);
+          }
         },
       );
+      if (gen != _loadGeneration || isClosed) return;
       tasks.assignAll(list);
     } catch (e) {
       debugPrint('loadTasks error: $e');
@@ -122,22 +159,34 @@ class TaskController extends GetxController {
   }
 
   Future<bool> addTask() async {
-    if (titleController.text.trim().isEmpty) {
+    if (_isSavingTask) return false;
+    final trimmedTitle = titleController.text.trim();
+    if (trimmedTitle.isEmpty) {
       Get.snackbar('Validation', 'Enter medicine/task name');
+      return false;
+    }
+    if (trimmedTitle.length > maxTitleLength) {
+      Get.snackbar('Validation', 'Task name must be $maxTitleLength characters or fewer');
       return false;
     }
     if (currentReceiverId == null) return false;
 
+    _isSavingTask = true;
     final dt = _combinedDateTime();
+    final dosage = _nonEmptyText(dosageController);
+    final instructions = _nonEmptyText(instructionsController);
     final model = TaskModel(
       receiverId: currentReceiverId!,
-      title: titleController.text.trim(),
+      title: trimmedTitle,
       datetime: dt?.toUtc().toIso8601String(),
       alarmEnabled: reminderEnabled.value,
       vibrate: reminderEnabled.value,
       taskType: isMedicine.value ? 'medicine' : 'normal',
       repeatType: repeatType.value,
       repeatDays: List<String>.from(repeatDays),
+      dosage: dosage,
+      instructions: instructions,
+      localTime: _formatLocalTime(pickedTime),
     );
 
     try {
@@ -148,6 +197,7 @@ class TaskController extends GetxController {
 
         final myUid = _currentUserId;
         final isReceiver = myUid == currentReceiverId;
+        final updatedAtMs = DateTime.now().millisecondsSinceEpoch;
 
         if (reminderEnabled.value && dt != null) {
           if (isReceiver) {
@@ -155,18 +205,39 @@ class TaskController extends GetxController {
               alarmId: created.id.toString(),
               dateTime: dt,
               title: created.title,
+              dosage: dosage,
+              instructions: instructions,
               repeatType: created.repeatType,
               repeatDays: created.repeatDays,
+              localHour: dt.hour,
+              localMinute: dt.minute,
+              updatedAtMs: updatedAtMs,
+              maxSnoozes: created.maxSnoozes,
+              snoozeMinutes: created.snoozeMinutes,
             );
           } else {
-            await FcmService.sendRemoteAlarm(
+            final res = await FcmService.sendRemoteAlarm(
               receiverId: currentReceiverId!,
               alarmId: created.id.toString(),
               time: dt,
               title: created.title,
+              dosage: dosage,
+              instructions: instructions,
               repeatType: created.repeatType,
               repeatDays: created.repeatDays,
+              localHour: dt.hour,
+              localMinute: dt.minute,
+              updatedAtMs: updatedAtMs,
+              maxSnoozes: created.maxSnoozes,
+              snoozeMinutes: created.snoozeMinutes,
             );
+            _warnIfRemoteSyncFailed(res, 'schedule');
+            if (res.success) {
+              await FcmService.sendScheduleSync(
+                receiverId: currentReceiverId!,
+                taskId: created.id.toString(),
+              );
+            }
           }
         }
 
@@ -197,18 +268,33 @@ class TaskController extends GetxController {
     } catch (e) {
       debugPrint('addTask error: $e');
       return false;
+    } finally {
+      _isSavingTask = false;
     }
   }
 
   Future<bool> confirmEdit() async {
+    if (_isSavingTask) return false;
     if (editingId == null || currentReceiverId == null) return false;
+    final trimmedTitle = titleController.text.trim();
+    if (trimmedTitle.isEmpty) {
+      Get.snackbar('Validation', 'Enter medicine/task name');
+      return false;
+    }
+    if (trimmedTitle.length > maxTitleLength) {
+      Get.snackbar('Validation', 'Task name must be $maxTitleLength characters or fewer');
+      return false;
+    }
 
+    _isSavingTask = true;
     final existing = tasks.firstWhereOrNull((t) => t.id == editingId);
     final dt = _combinedDateTime();
+    final dosage = _nonEmptyText(dosageController);
+    final instructions = _nonEmptyText(instructionsController);
     final model = TaskModel(
       id: editingId,
       receiverId: currentReceiverId!,
-      title: titleController.text.trim(),
+      title: trimmedTitle,
       datetime: dt?.toUtc().toIso8601String(),
       alarmEnabled: reminderEnabled.value,
       vibrate: reminderEnabled.value,
@@ -220,6 +306,12 @@ class TaskController extends GetxController {
           ? List<String>.from(existing.completedDates)
           : const [],
       createdAt: existing?.createdAt,
+      dosage: dosage,
+      instructions: instructions,
+      localTime: _formatLocalTime(pickedTime),
+      timezoneId: existing?.timezoneId,
+      maxSnoozes: existing?.maxSnoozes ?? 3,
+      snoozeMinutes: existing?.snoozeMinutes ?? 10,
     );
 
     try {
@@ -234,39 +326,63 @@ class TaskController extends GetxController {
 
         final myUid = _currentUserId;
         final isReceiver = myUid == currentReceiverId;
+        final updatedAtMs = DateTime.now().millisecondsSinceEpoch;
 
-        // Cancel old alarm
-        if (isReceiver) {
-          await NativeAlarmService.cancel(updated.id.toString());
-        } else {
-          await FcmService.sendRemoteAlarm(
-            receiverId: currentReceiverId!,
-            alarmId: updated.id.toString(),
-            time: DateTime.now(),
-            title: "",
-            isCancel: true,
-          );
-        }
-
-        // Schedule new alarm
+        // Send a SINGLE versioned schedule or cancel command (no cancel+schedule race).
         if (reminderEnabled.value && dt != null) {
           if (isReceiver) {
+            await NativeAlarmService.cancel(updated.id.toString());
             await NativeAlarmService.schedule(
               alarmId: updated.id.toString(),
               dateTime: dt,
               title: updated.title,
+              dosage: dosage,
+              instructions: instructions,
               repeatType: updated.repeatType,
               repeatDays: updated.repeatDays,
+              localHour: dt.hour,
+              localMinute: dt.minute,
+              updatedAtMs: updatedAtMs,
+              maxSnoozes: updated.maxSnoozes,
+              snoozeMinutes: updated.snoozeMinutes,
             );
           } else {
-            await FcmService.sendRemoteAlarm(
+            final res = await FcmService.sendRemoteAlarm(
               receiverId: currentReceiverId!,
               alarmId: updated.id.toString(),
               time: dt,
               title: updated.title,
+              dosage: dosage,
+              instructions: instructions,
               repeatType: updated.repeatType,
               repeatDays: updated.repeatDays,
+              localHour: dt.hour,
+              localMinute: dt.minute,
+              updatedAtMs: updatedAtMs,
+              maxSnoozes: updated.maxSnoozes,
+              snoozeMinutes: updated.snoozeMinutes,
             );
+            _warnIfRemoteSyncFailed(res, 'edit');
+            if (res.success) {
+              await FcmService.sendScheduleSync(
+                receiverId: currentReceiverId!,
+                taskId: updated.id.toString(),
+              );
+            }
+          }
+        } else {
+          if (isReceiver) {
+            await NativeAlarmService.cancel(updated.id.toString());
+          } else {
+            final res = await FcmService.sendRemoteAlarm(
+              receiverId: currentReceiverId!,
+              alarmId: updated.id.toString(),
+              time: DateTime.now(),
+              title: '',
+              updatedAtMs: updatedAtMs,
+              isCancel: true,
+            );
+            _warnIfRemoteSyncFailed(res, 'disable');
           }
         }
         clearForm();
@@ -276,6 +392,8 @@ class TaskController extends GetxController {
     } catch (e) {
       debugPrint('confirmEdit error: $e');
       return false;
+    } finally {
+      _isSavingTask = false;
     }
   }
 
@@ -295,6 +413,7 @@ class TaskController extends GetxController {
 
       final myUid = _currentUserId;
       final isReceiver = myUid == currentReceiverId;
+      final updatedAtMs = DateTime.now().millisecondsSinceEpoch;
 
       if (isReceiver) {
         await NativeAlarmService.cancel(task.id!.toString());
@@ -308,13 +427,15 @@ class TaskController extends GetxController {
           );
         }
       } else if (currentReceiverId != null) {
-        await FcmService.sendRemoteAlarm(
+        final res = await FcmService.sendRemoteAlarm(
           receiverId: currentReceiverId!,
           alarmId: task.id.toString(),
           time: DateTime.now(),
           title: "",
+          updatedAtMs: updatedAtMs,
           isCancel: true,
         );
+        _warnIfRemoteSyncFailed(res, 'delete');
 
         await FcmService.sendNotification(
           receiverId: currentReceiverId!,
@@ -326,6 +447,11 @@ class TaskController extends GetxController {
       Get.snackbar('Deleted', 'Task removed');
     } catch (e) {
       debugPrint('deleteTask error: $e');
+      Get.snackbar(
+        'Delete Failed',
+        'Could not delete task. Please check your connection.',
+        snackPosition: SnackPosition.BOTTOM,
+      );
     }
   }
 
@@ -355,19 +481,21 @@ class TaskController extends GetxController {
         return;
       }
 
-      // Cancel alarms only AFTER DB deletion is confirmed.
       final myUid = _currentUserId;
       final isReceiver = myUid == receiverId;
+      final updatedAtMs = DateTime.now().millisecondsSinceEpoch;
       if (isReceiver) {
         await NativeAlarmService.cancel(task.id!.toString());
       } else {
-        await FcmService.sendRemoteAlarm(
+        final res = await FcmService.sendRemoteAlarm(
           receiverId: receiverId,
           alarmId: task.id.toString(),
           time: DateTime.now(),
           title: "",
+          updatedAtMs: updatedAtMs,
           isCancel: true,
         );
+        _warnIfRemoteSyncFailed(res, 'delete');
       }
 
       Get.snackbar(
@@ -421,6 +549,12 @@ class TaskController extends GetxController {
       completedDates: List<String>.from(restored.completedDates),
       createdAt: restored.createdAt,
       taskType: restored.taskType,
+      dosage: restored.dosage,
+      instructions: restored.instructions,
+      localTime: restored.localTime,
+      timezoneId: restored.timezoneId,
+      maxSnoozes: restored.maxSnoozes,
+      snoozeMinutes: restored.snoozeMinutes,
     );
 
     try {
@@ -432,29 +566,56 @@ class TaskController extends GetxController {
           final dt = DateTime.parse(recreated.datetime!).toLocal();
           final receiverId = currentReceiverId ?? recreated.receiverId;
           final isReceiver = _currentUserId == receiverId;
+          final updatedAtMs = DateTime.now().millisecondsSinceEpoch;
 
           if (isReceiver) {
             await NativeAlarmService.schedule(
               alarmId: recreated.id.toString(),
               dateTime: dt,
               title: recreated.title,
+              dosage: recreated.dosage,
+              instructions: recreated.instructions,
               repeatType: recreated.repeatType,
               repeatDays: recreated.repeatDays,
+              localHour: dt.hour,
+              localMinute: dt.minute,
+              updatedAtMs: updatedAtMs,
+              maxSnoozes: recreated.maxSnoozes,
+              snoozeMinutes: recreated.snoozeMinutes,
             );
           } else {
-            await FcmService.sendRemoteAlarm(
+            final res = await FcmService.sendRemoteAlarm(
               receiverId: receiverId,
               alarmId: recreated.id.toString(),
               time: dt,
               title: recreated.title,
+              dosage: recreated.dosage,
+              instructions: recreated.instructions,
               repeatType: recreated.repeatType,
               repeatDays: recreated.repeatDays,
+              localHour: dt.hour,
+              localMinute: dt.minute,
+              updatedAtMs: updatedAtMs,
+              maxSnoozes: recreated.maxSnoozes,
+              snoozeMinutes: recreated.snoozeMinutes,
             );
+            _warnIfRemoteSyncFailed(res, 'restore');
           }
         }
+      } else {
+        Get.snackbar(
+          'Undo Failed',
+          'Could not restore task. Please check your connection.',
+          snackPosition: SnackPosition.BOTTOM,
+        );
       }
     } catch (e) {
       debugPrint('undoDelete error: $e');
+      Get.snackbar(
+        'Undo Failed',
+        'Could not restore task. Please check your connection.',
+        snackPosition: SnackPosition.BOTTOM,
+      );
     }
   }
 
@@ -507,7 +668,6 @@ class TaskController extends GetxController {
         }
       }
 
-      // Perform alarm cancellation / FCM notification ONLY after DB write succeeds.
       final receiverId = currentReceiverId ?? task.receiverId;
       final myUid = _currentUserId;
       final isReceiver = myUid == receiverId;
@@ -516,12 +676,15 @@ class TaskController extends GetxController {
         if (isReceiver) {
           if (!isRepeating) {
             await NativeAlarmService.cancel(task.id!.toString());
+          } else {
+            // Stop any active ringing alarm / snooze for today without deleting future repeats.
+            await NativeAlarmService.stopActiveAlarm(task.id!.toString());
           }
           final caregiverId = await ReceiverService.getLinkedCaregiverId();
           if (caregiverId != null) {
             await FcmService.sendNotification(
               receiverId: caregiverId,
-              title: "Task Completed",
+              title: "Dose Taken",
               body: "Receiver completed: ${task.title}",
               type: "task_completed",
             );
@@ -538,11 +701,7 @@ class TaskController extends GetxController {
       }
 
       if (showFeedback) {
-        Get.snackbar(
-          'Task completed',
-          task.title,
-          snackPosition: SnackPosition.BOTTOM,
-        );
+        _showSafeSnackbar('Task completed', task.title);
       }
       return true;
     } catch (e) {
@@ -551,19 +710,37 @@ class TaskController extends GetxController {
         tasks.insert(index.clamp(0, tasks.length), task);
       }
       if (showFeedback) {
-        Get.snackbar(
-          'Error',
-          'Failed to complete task',
-          snackPosition: SnackPosition.BOTTOM,
-        );
+        _showSafeSnackbar('Error', 'Failed to complete task');
       }
       return false;
+    }
+  }
+
+  void _showSafeSnackbar(String title, String message) {
+    final ctx = Get.context;
+    final messenger = ctx != null ? ScaffoldMessenger.maybeOf(ctx) : null;
+    if (messenger != null) {
+      messenger
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text('$title: $message')));
+      return;
+    }
+    try {
+      Get.snackbar(
+        title,
+        message,
+        snackPosition: SnackPosition.BOTTOM,
+      );
+    } catch (e) {
+      debugPrint('Snackbar skipped: $e');
     }
   }
 
   void startEdit(TaskModel t) {
     editingId = t.id;
     titleController.text = t.title;
+    dosageController.text = t.dosage ?? '';
+    instructionsController.text = t.instructions ?? '';
     repeatType.value = t.repeatType;
     repeatDays.assignAll(t.repeatDays);
     reminderEnabled.value = t.alarmEnabled;
@@ -580,6 +757,10 @@ class TaskController extends GetxController {
         pickedTime = null;
         dateController.clear();
       }
+    } else {
+      pickedDate = null;
+      pickedTime = null;
+      dateController.clear();
     }
   }
 }

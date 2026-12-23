@@ -1,9 +1,7 @@
 import 'package:flutter/material.dart';
-import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
 
 import '../../../core/models/event_model.dart';
-import '../controllers/events_controller.dart';
 import 'event_details_dialog.dart';
 
 const Color kTeal = Color(0xFF7AB7A7);
@@ -67,95 +65,100 @@ class EventCardCompact extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final ctl = Get.find<EventsController>();
+    final screenW = MediaQuery.sizeOf(context).width;
+    final scale = MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 2.2);
 
-    return GestureDetector(
+    return Semantics(
+      button: true,
+      label: '${event.title}, ${_friendlyDate(event.eventTime)}, ${event.category}. Double tap for details.',
+      excludeSemantics: true,
       onTap: () {
         showDialog(context: context, builder: (_) => EventDetailsDialog(event: event));
       },
-      onLongPress: () {
-        ctl.startEdit(event);
-        showDialog(context: context, builder: (_) => EventDetailsDialog(event: event));
-      },
-      child: Container(
-        width: Get.width * 0.7,
-        height: Get.height * 0.14,
-        margin: EdgeInsets.only(right: 16),
-        decoration: BoxDecoration(
-          color: const Color(0xFFF3F6F7),
-          borderRadius: BorderRadius.circular(22),
-          border: Border.all(color: const Color(0xFFE1E6E8)),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: 0.04),
-              blurRadius: 8,
-              offset: const Offset(0, 3),
-            ),
-          ],
-        ),
-
-        padding: EdgeInsets.all(Get.width * 0.035),
-        child: Row(
-          children: [
-            // Left side Icon bubble
-            Container(
-              width: Get.width * 0.14,
-              height: Get.width * 0.14,
-              decoration: BoxDecoration(
-                color: _colorForCategory(event.category).withValues(alpha: 0.9),
-                borderRadius: BorderRadius.circular(16),
-                boxShadow: [
-                  BoxShadow(
-                    color: _colorForCategory(event.category).withValues(alpha: 0.35),
-                    blurRadius: 10,
-                    offset: const Offset(0, 4),
-                  )
-                ],
+      child: InkWell(
+        borderRadius: BorderRadius.circular(22),
+        onTap: () {
+          showDialog(context: context, builder: (_) => EventDetailsDialog(event: event));
+        },
+        child: Container(
+          width: (screenW * 0.72).clamp(240.0, 340.0),
+          constraints: BoxConstraints(minHeight: 112 * scale.clamp(1.0, 1.8)),
+          margin: const EdgeInsets.only(right: 16),
+          decoration: BoxDecoration(
+            color: const Color(0xFFF3F6F7),
+            borderRadius: BorderRadius.circular(22),
+            border: Border.all(color: const Color(0xFFE1E6E8)),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.04),
+                blurRadius: 8,
+                offset: const Offset(0, 3),
               ),
-          child: Center(
-            child: _iconForCategory(
-              event.category,
-              Get.width * 0.075,
-            ),
+            ],
           ),
-            ),
-
-          const SizedBox(width: 14),
-
-            // Right side text
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    event.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: GoogleFonts.nunito(
-                      fontWeight: FontWeight.w800,
-                      fontSize: Get.width * 0.042,
-                      color: Colors.black87,
-                    ),
+          padding: const EdgeInsets.all(14),
+          child: Row(
+            children: [
+              // Left side Icon bubble
+              Container(
+                width: (screenW * 0.14).clamp(48.0, 62.0),
+                height: (screenW * 0.14).clamp(48.0, 62.0),
+                decoration: BoxDecoration(
+                  color: _colorForCategory(event.category),
+                  borderRadius: BorderRadius.circular(16),
+                  boxShadow: [
+                    BoxShadow(
+                      color: _colorForCategory(event.category).withValues(alpha: 0.3),
+                      blurRadius: 10,
+                      offset: const Offset(0, 4),
+                    )
+                  ],
+                ),
+                child: Center(
+                  child: _iconForCategory(
+                    event.category,
+                    (screenW * 0.075).clamp(24.0, 32.0),
                   ),
+                ),
+              ),
 
-                  const SizedBox(height: 6),
+              const SizedBox(width: 14),
 
-                  Text(
-                    _friendlyDate(event.eventTime),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: GoogleFonts.nunito(
-                      color: Colors.black54,
-                      fontSize: Get.width * 0.0335,
+              // Right side text
+              Expanded(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Text(
+                      event.title,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: GoogleFonts.nunito(
+                        fontWeight: FontWeight.w800,
+                        fontSize: (screenW * 0.042).clamp(14.0, 18.0),
+                        color: Colors.black87,
+                      ),
                     ),
-                  ),
 
-                  const Spacer(),
+                    const SizedBox(height: 6),
 
-                  // Category chip
-                  Row(
-                    children: [
-                      Container(
+                    Text(
+                      _friendlyDate(event.eventTime),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: GoogleFonts.nunito(
+                        color: Colors.black54,
+                        fontSize: (screenW * 0.0335).clamp(12.0, 15.0),
+                      ),
+                    ),
+
+                    const SizedBox(height: 8),
+
+                    // Category chip
+                    Flexible(
+                      child: Container(
                         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                         decoration: BoxDecoration(
                           color: Colors.white.withAlpha(65),
@@ -164,19 +167,21 @@ class EventCardCompact extends StatelessWidget {
                         ),
                         child: Text(
                           event.category,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: GoogleFonts.nunito(
-                            fontSize: Get.width * 0.0335,
+                            fontSize: (screenW * 0.0335).clamp(12.0, 15.0),
                             color: kTeal,
                             fontWeight: FontWeight.w700,
                           ),
                         ),
                       ),
-                    ],
-                  )
-                ],
+                    ),
+                  ],
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
