@@ -5,93 +5,257 @@ import '../../../app/widgets/eldercare_loaders.dart';
 import 'package:intl/intl.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import '../../../core/models/task_model.dart';
+import '../../../core/services/notification_service.dart';
 import '../../tasks/controllers/task_controller.dart';
+
+/// Pure summary counts for Today's Dose Summary card.
+class TodayDoseCounts {
+  final int taken;
+  final int snoozed;
+  final int missed;
+  final int pending;
+
+  const TodayDoseCounts({
+    required this.taken,
+    required this.snoozed,
+    required this.missed,
+    required this.pending,
+  });
+}
 
 /// Compact caregiver dashboard card displaying:
 ///  1. Today's Dose Outcomes (`taken`, `snoozed`, `missed`, `pending`) from `dose_logs`
-///     (with automatic fallback to `tasks.completed_dates` while migration is pending).
+///     combined with today's remaining scheduled alarm-enabled tasks from `TaskController`.
 ///  2. Receiver Phone Alarm Health warning if exact alarms, full-screen alerts,
 ///     notifications, battery optimization, or alarm volume are degraded.
 class AlarmHealthDoseCard extends StatefulWidget {
   final String receiverId;
   const AlarmHealthDoseCard({super.key, required this.receiverId});
 
-  @override
-  State<AlarmHealthDoseCard> createState() => _AlarmHealthDoseCardState();
-}
+  static const List<String> _weekdayKeys = [
+    'mon',
+    'tue',
+    'wed',
+    'thu',
+    'fri',
+    'sat',
+    'sun',
+  ];
 
-class _AlarmHealthDoseCardState extends State<AlarmHealthDoseCard> {
-  final SupabaseClient _supabase = Supabase.instance.client;
-  bool _loading = false;
-  int _taken = 0;
-  int _snoozed = 0;
-  int _missed = 0;
-  int _pending = 0;
-  List<String> _healthIssues = const [];
-  String? _loadedForReceiverId;
+  /// Returns whether [task] has a scheduled occurrence on local calendar day [day].
+  static bool isTaskScheduledForDate(TaskModel task, DateTime day) {
+    if (!task.alarmEnabled || task.deletedAt != null) return false;
+    final targetDay = DateTime(day.year, day.month, day.day);
+    final repeat = task.repeatType.toLowerCase().trim();
 
-  @override
-  void initState() {
-    super.initState();
-    _loadSummary();
-  }
+    DateTime? startDay;
+    if (task.datetime != null && task.datetime!.isNotEmpty) {
+      final parsed = DateTime.tryParse(task.datetime!)?.toLocal();
+      if (parsed != null) {
+        startDay = DateTime(parsed.year, parsed.month, parsed.day);
+      }
+    }
 
-  @override
-  void didUpdateWidget(covariant AlarmHealthDoseCard oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.receiverId != widget.receiverId) {
-      _loadSummary();
+    switch (repeat) {
+      case 'none':
+        return startDay != null && startDay == targetDay;
+      case 'tomorrow':
+        if (startDay == null) return false;
+        final day2 = DateTime(startDay.year, startDay.month, startDay.day + 1);
+        return targetDay == startDay || targetDay == day2;
+      case 'daily':
+        return startDay == null || !targetDay.isBefore(startDay);
+      case 'weekly':
+        if (startDay == null) return false;
+        return !targetDay.isBefore(startDay) && startDay.weekday == targetDay.weekday;
+      case 'custom':
+        if (startDay != null && targetDay.isBefore(startDay)) return false;
+        final todayKey = _weekdayKeys[targetDay.weekday - 1];
+        return task.repeatDays
+            .map((d) => d.toLowerCase().trim())
+            .contains(todayKey);
+      default:
+        return false;
     }
   }
 
-  Future<void> _loadSummary() async {
-    final rid = widget.receiverId;
-    if (rid.isEmpty || (_loading && _loadedForReceiverId == rid)) return;
-    _loadedForReceiverId = rid;
-    setState(() => _loading = true);
-
-    final todayKey = DateFormat('yyyy-MM-dd').format(DateTime.now());
+  /// Combines today's `dose_logs` rows with unacted alarm-enabled tasks scheduled
+  /// for today so newly added reminders immediately appear in `Pending` without
+  /// double-counting tasks that already have a `dose_logs` entry today.
+  static TodayDoseCounts computeTodayDoseCounts({
+    required List<Map<String, dynamic>> doseLogRows,
+    required List<TaskModel> tasks,
+    required String receiverId,
+    required DateTime now,
+    required bool usedDoseLogs,
+  }) {
+    final todayKey = DateFormat('yyyy-MM-dd').format(now);
     int taken = 0;
     int snoozed = 0;
     int missed = 0;
     int pending = 0;
-    bool usedDoseLogs = false;
+    final loggedTaskIds = <int>{};
 
-    try {
-      final rows = await _supabase
-          .from('dose_logs')
-          .select('status')
-          .eq('receiver_id', rid)
-          .eq('local_date', todayKey);
+    if (usedDoseLogs) {
+      for (final raw in doseLogRows) {
+        final rawTaskId = raw['task_id'];
+        final tid = rawTaskId is int
+            ? rawTaskId
+            : (rawTaskId is num
+                ? rawTaskId.toInt()
+                : int.tryParse(rawTaskId?.toString() ?? ''));
+        if (tid != null) loggedTaskIds.add(tid);
 
-      for (final raw in (rows as List)) {
-        final status = (raw['status'] ?? '').toString();
+        final status = (raw['status'] ?? '').toString().toLowerCase().trim();
         if (status == 'taken') {
           taken++;
         } else if (status == 'snoozed') {
           snoozed++;
         } else if (status == 'missed' || status == 'dismissed') {
           missed++;
-        } else {
+        } else if (status != 'skipped') {
           pending++;
         }
       }
+    }
+
+    for (final t in tasks) {
+      if (receiverId.isNotEmpty && t.receiverId != receiverId) continue;
+      if (!t.alarmEnabled || t.deletedAt != null) continue;
+      if (usedDoseLogs && t.id != null && loggedTaskIds.contains(t.id!)) {
+        continue;
+      }
+      if (!isTaskScheduledForDate(t, now)) continue;
+      if (t.isCompletedOnDate(todayKey)) {
+        taken++;
+      } else {
+        pending++;
+      }
+    }
+
+    return TodayDoseCounts(
+      taken: taken,
+      snoozed: snoozed,
+      missed: missed,
+      pending: pending,
+    );
+  }
+
+  @override
+  State<AlarmHealthDoseCard> createState() => _AlarmHealthDoseCardState();
+}
+
+class _AlarmHealthDoseCardState extends State<AlarmHealthDoseCard>
+    with WidgetsBindingObserver {
+  final SupabaseClient _supabase = Supabase.instance.client;
+  bool _loading = false;
+  bool _refreshQueued = false;
+  int _taken = 0;
+  int _snoozed = 0;
+  int _missed = 0;
+  int _pending = 0;
+  List<String> _healthIssues = const [];
+  String? _loadedForReceiverId;
+  Worker? _tasksWorker;
+  Worker? _notifWorker;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _attachWorkers();
+    _loadSummary();
+  }
+
+  void _attachWorkers() {
+    if (_tasksWorker == null && Get.isRegistered<TaskController>()) {
+      _tasksWorker = ever(Get.find<TaskController>().tasks, (_) {
+        _requestRefresh();
+      });
+    }
+    _notifWorker ??= ever(NotificationService.doseSummaryRefreshTick, (_) {
+      _requestRefresh();
+    });
+  }
+
+  void _requestRefresh() {
+    if (!mounted) return;
+    if (_loading) {
+      _refreshQueued = true;
+      return;
+    }
+    _loadSummary();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _attachWorkers();
+      _requestRefresh();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant AlarmHealthDoseCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _attachWorkers();
+    if (oldWidget.receiverId != widget.receiverId) {
+      _loadSummary();
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _tasksWorker?.dispose();
+    _notifWorker?.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadSummary() async {
+    final rid = widget.receiverId;
+    if (rid.isEmpty) return;
+    if (_loading && _loadedForReceiverId == rid) {
+      _refreshQueued = true;
+      return;
+    }
+    _loadedForReceiverId = rid;
+    _refreshQueued = false;
+    setState(() => _loading = true);
+
+    final now = DateTime.now();
+    final todayKey = DateFormat('yyyy-MM-dd').format(now);
+    List<Map<String, dynamic>> doseLogRows = const [];
+    bool usedDoseLogs = false;
+
+    try {
+      final rows = await _supabase
+          .from('dose_logs')
+          .select('task_id, status')
+          .eq('receiver_id', rid)
+          .eq('local_date', todayKey);
+
+      doseLogRows = (rows as List)
+          .whereType<Map>()
+          .map((r) => Map<String, dynamic>.from(r))
+          .toList();
       usedDoseLogs = true;
     } catch (_) {
       // Table not deployed yet — gracefully fall back to TaskController state.
     }
 
-    if (!usedDoseLogs && Get.isRegistered<TaskController>()) {
-      final tasks = Get.find<TaskController>().tasks;
-      for (final t in tasks) {
-        if (!t.alarmEnabled) continue;
-        if (t.isCompletedOnDate(todayKey)) {
-          taken++;
-        } else {
-          pending++;
-        }
-      }
-    }
+    final tasks = Get.isRegistered<TaskController>()
+        ? List<TaskModel>.from(Get.find<TaskController>().tasks)
+        : const <TaskModel>[];
+
+    final counts = AlarmHealthDoseCard.computeTodayDoseCounts(
+      doseLogRows: doseLogRows,
+      tasks: tasks,
+      receiverId: rid,
+      now: now,
+      usedDoseLogs: usedDoseLogs,
+    );
 
     final issues = <String>[];
     try {
@@ -112,13 +276,18 @@ class _AlarmHealthDoseCardState extends State<AlarmHealthDoseCard> {
 
     if (!mounted) return;
     setState(() {
-      _taken = taken;
-      _snoozed = snoozed;
-      _missed = missed;
-      _pending = pending;
+      _taken = counts.taken;
+      _snoozed = counts.snoozed;
+      _missed = counts.missed;
+      _pending = counts.pending;
       _healthIssues = issues;
       _loading = false;
     });
+
+    if (_refreshQueued) {
+      _refreshQueued = false;
+      _loadSummary();
+    }
   }
 
   @override

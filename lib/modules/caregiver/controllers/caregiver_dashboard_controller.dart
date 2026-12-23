@@ -7,12 +7,15 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:google_maps_flutter/google_maps_flutter.dart';
 import 'package:intl/intl.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import '../../../app/utils/constants.dart';
 import '../../../core/models/user_model.dart';
 import '../../../core/repositories/user_repository.dart';
 import '../../../core/services/adaptive_location_policy.dart';
 import '../../../core/services/cache_service.dart';
 import '../../../core/services/emergency_alert_service.dart';
 import '../../../core/services/location_realtime_manager.dart';
+import '../../../core/services/native_alarm_service.dart';
+import '../../../core/services/native_geofence_service.dart';
 import '../../../core/services/notification_service.dart';
 import '../../dashboard/controllers/nav_controller.dart';
 import '../../tasks/controllers/task_controller.dart';
@@ -40,7 +43,7 @@ class CaregiverDashboardController extends GetxController {
   // ----------------------------- LOCATION DATA ---------------------------
   final RxDouble lat = 0.0.obs;
   final RxDouble lng = 0.0.obs;
-  final RxString lastLocationRefresh = "Loading...".obs;
+  final RxString lastLocationRefresh = "Loading location...".obs;
   final RxBool isLocationStale = false.obs;
   final RxBool isLocationOutdated = false.obs;
 
@@ -62,8 +65,10 @@ class CaregiverDashboardController extends GetxController {
   final Rxn<DateTime> lastDeviceStatusUpdate = Rxn<DateTime>();
   final RxBool isBatteryStale = false.obs;
   final RxString batteryAgeText = "".obs;
+  final RxBool notificationsGranted = true.obs;
   String? _activeSosAlertId;
   bool _promptedNotificationPermission = false;
+  StreamSubscription<AuthState>? _authStateSub;
   // ----------------------------- MOOD DATA -----------------------------
   final RxString receiverMood = "".obs;
   final RxBool moodAvailable = false.obs;
@@ -78,6 +83,9 @@ class CaregiverDashboardController extends GetxController {
   RealtimeChannel? moodChannel;
   RealtimeChannel? deviceStatusChannel;
   Timer? _vitalsFreshnessTimer;
+  Timer? _moodReconnectTimer;
+  int _moodChannelGeneration = 0;
+  bool _moodChannelSubscribed = false;
 
   // Clinical alert thresholds are intentionally unconfigured pending clinician
   // sign-off (do NOT invent HR/SpO2 clinical bounds in client code).
@@ -96,9 +104,62 @@ class CaregiverDashboardController extends GetxController {
     if (kDebugMode) debugPrint("🔗 Auth UID used for care_links query: $uid");
 
     syncFcmToken();
+    _setupNativeAuthListener();
+    unawaited(_syncNativeAuthContext());
+    unawaited(refreshNotificationPermissionStatus());
+  }
 
+  void _setupNativeAuthListener() {
+    if (!NativeGeofenceService.isSupported) return;
+    _authStateSub?.cancel();
+    _authStateSub = supabase.auth.onAuthStateChange.listen((data) {
+      if (data.session == null) return;
+      unawaited(_syncNativeAuthContext());
+    });
+  }
 
+  Future<void> _syncNativeAuthContext() async {
+    if (!NativeGeofenceService.isSupported) return;
+    final session = supabase.auth.currentSession;
+    final user = supabase.auth.currentUser;
+    if (session == null || user == null) return;
+    final expiresAtMs = session.expiresAt != null
+        ? session.expiresAt! * 1000
+        : DateTime.now().add(const Duration(hours: 1)).millisecondsSinceEpoch;
+    await NativeGeofenceService.configureAuthContext(
+      supabaseUrl: constants.supabaseUrl,
+      supabaseAnonKey: constants.supabaseKey,
+      userId: user.id,
+      accessToken: session.accessToken,
+      refreshToken: session.refreshToken,
+      tokenExpiresAtMs: expiresAtMs,
+    );
+  }
 
+  Future<void> refreshNotificationPermissionStatus() async {
+    if (kIsWeb || isClosed) return;
+    try {
+      final granted = await NotificationService.hasPermission();
+      if (!isClosed) {
+        notificationsGranted.value = granted;
+      }
+    } catch (e) {
+      debugPrint('⚠️ Notification permission check error: $e');
+    }
+  }
+
+  /// Refreshes caregiver state and ensures mood Realtime is active on app resume.
+  Future<void> onAppResumed() async {
+    if (isClosed) return;
+    unawaited(refreshNotificationPermissionStatus());
+    unawaited(_syncNativeAuthContext());
+    unawaited(fetchLatestLocation());
+    unawaited(fetchDeviceStatus());
+    unawaited(fetchUnhandledSOS());
+    unawaited(fetchReceiverMood());
+    if (receiverId.value.isNotEmpty && !_moodChannelSubscribed) {
+      subscribeToMoodRealtime();
+    }
   }
   @override
   void onReady() {
@@ -150,14 +211,22 @@ class CaregiverDashboardController extends GetxController {
       await NotificationService.requestPermissionIfNeeded();
     } catch (e) {
       debugPrint('⚠️ Caregiver notification permission setup skipped: $e');
+    } finally {
+      await refreshNotificationPermissionStatus();
     }
   }
 
 
   @override
   void onClose() {
+    _authStateSub?.cancel();
+    _authStateSub = null;
     _vitalsFreshnessTimer?.cancel();
     _vitalsFreshnessTimer = null;
+    _moodReconnectTimer?.cancel();
+    _moodReconnectTimer = null;
+    _moodChannelGeneration++;
+    _moodChannelSubscribed = false;
     _cleanupLocationChannel();
     mapCtrl = null;
     _mapReady = false;
@@ -301,7 +370,7 @@ class CaregiverDashboardController extends GetxController {
     profileUrl.value = "";
     lat.value = 0.0;
     lng.value = 0.0;
-    lastLocationRefresh.value = "Loading...";
+    lastLocationRefresh.value = "Loading location...";
     lastLocationUpdate.value = null;
     isLocationStale.value = false;
     isLocationOutdated.value = false;
@@ -524,7 +593,7 @@ class CaregiverDashboardController extends GetxController {
           lastLocationUpdate.value = parsed;
           _checkDeviceAndLocationFreshness();
         } else {
-          lastLocationRefresh.value = updated;
+          lastLocationRefresh.value = "Last updated $updated";
         }
       }
       if (kDebugMode) debugPrint('fetchLatestLocation raw: $row');
@@ -710,6 +779,29 @@ class CaregiverDashboardController extends GetxController {
     return "${diff.inDays}d";
   }
 
+  /// Formats the location freshness subtitle shown on the caregiver dashboard.
+  static String formatLocationStatus(
+    DateTime? last,
+    DateTime now, {
+    bool isStale = false,
+  }) {
+    if (last == null) return "Location unavailable";
+    final diff = now.difference(last);
+    final stale = isStale || diff > const Duration(minutes: 15);
+    final ageStr = _formatDateTimeAgoStatic(last, now);
+    if (stale) return "Location stale • $ageStr";
+    if (diff.inMinutes < 1) return "Last updated just now";
+    return "Last updated $ageStr";
+  }
+
+  static String _formatDateTimeAgoStatic(DateTime local, DateTime now) {
+    final diff = now.difference(local);
+    if (diff.inMinutes < 1) return "just now";
+    if (diff.inHours < 1) return "${diff.inMinutes}m ago";
+    if (diff.inDays < 1) return "${diff.inHours}h ago";
+    return "${diff.inDays}d ago";
+  }
+
   void _checkDeviceAndLocationFreshness() {
     final now = DateTime.now();
 
@@ -718,9 +810,11 @@ class CaregiverDashboardController extends GetxController {
       final locDiff = now.difference(locTs);
       isLocationOutdated.value = locDiff >= const Duration(minutes: 60);
       isLocationStale.value = locDiff > const Duration(minutes: 15);
-      final ageStr = _formatDateTimeAgo(locTs, now);
-      lastLocationRefresh.value =
-          isLocationStale.value ? "Stale • $ageStr" : ageStr;
+      lastLocationRefresh.value = formatLocationStatus(
+        locTs,
+        now,
+        isStale: isLocationStale.value,
+      );
     } else {
       isLocationStale.value = false;
       isLocationOutdated.value = false;
@@ -737,8 +831,49 @@ class CaregiverDashboardController extends GetxController {
     }
   }
 
+  /// Applies a `mood_tracking` row payload for today (used by Realtime callback
+  /// and unit tests). Clears stale mood when a different date is reported.
+  @visibleForTesting
+  void applyMoodRealtimeRecord(Map<String, dynamic> record, {DateTime? now}) {
+    final today = DateFormat('yyyy-MM-dd').format(now ?? DateTime.now());
+    final recDate = record['mood_date']?.toString();
+    final moodValue = record['mood']?.toString();
+
+    if (recDate != null &&
+        recDate.startsWith(today) &&
+        moodValue != null &&
+        moodValue.isNotEmpty) {
+      receiverMood.value = moodValue;
+      moodAvailable.value = true;
+      debugPrint("🙂 Mood updated from Realtime → $moodValue ($recDate)");
+    } else if (recDate != null && recDate.isNotEmpty && !recDate.startsWith(today)) {
+      // Clear stale previous-day mood when date rolls over.
+      receiverMood.value = "";
+      moodAvailable.value = false;
+    }
+  }
+
+  void _scheduleMoodReconnect(int generation) {
+    if (isClosed || generation != _moodChannelGeneration) return;
+    _moodReconnectTimer?.cancel();
+    _moodReconnectTimer = Timer(const Duration(seconds: 3), () {
+      if (isClosed ||
+          generation != _moodChannelGeneration ||
+          receiverId.value.isEmpty) {
+        return;
+      }
+      debugPrint("🔄 Re-subscribing mood_tracking Realtime channel");
+      subscribeToMoodRealtime();
+    });
+  }
+
   void subscribeToMoodRealtime() {
-    if (receiverId.value.isEmpty) return;
+    if (receiverId.value.isEmpty || isClosed) return;
+
+    final gen = ++_moodChannelGeneration;
+    _moodReconnectTimer?.cancel();
+    _moodReconnectTimer = null;
+    _moodChannelSubscribed = false;
 
     if (moodChannel != null) {
       try {
@@ -748,7 +883,10 @@ class CaregiverDashboardController extends GetxController {
       moodChannel = null;
     }
 
-    moodChannel = supabase.channel("mood_${receiverId.value}")
+    final channel = supabase.channel("mood_${receiverId.value}");
+    moodChannel = channel;
+
+    channel
       ..onPostgresChanges(
         event: PostgresChangeEvent.all,
         schema: "public",
@@ -759,21 +897,25 @@ class CaregiverDashboardController extends GetxController {
           value: receiverId.value,
         ),
         callback: (payload) {
-          if (isClosed) return;
-          final record = payload.newRecord;
-          final today = DateFormat('yyyy-MM-dd').format(DateTime.now());
-          final recDate = record['mood_date']?.toString();
-          if (recDate == today && record['mood'] != null) {
-            receiverMood.value = record['mood'].toString();
-            moodAvailable.value = true;
-          } else if (recDate != null && recDate != today) {
-            // Clear stale previous-day mood when date rolls over.
-            receiverMood.value = "";
-            moodAvailable.value = false;
-          }
+          if (isClosed || gen != _moodChannelGeneration) return;
+          applyMoodRealtimeRecord(payload.newRecord);
         },
       )
-      ..subscribe();
+      ..subscribe((status, [error]) {
+        if (isClosed || gen != _moodChannelGeneration) return;
+        if (status == RealtimeSubscribeStatus.subscribed) {
+          _moodChannelSubscribed = true;
+          debugPrint("✅ Subscribed to mood_${receiverId.value}");
+        } else if (status == RealtimeSubscribeStatus.channelError ||
+            status == RealtimeSubscribeStatus.timedOut ||
+            status == RealtimeSubscribeStatus.closed) {
+          _moodChannelSubscribed = false;
+          debugPrint(
+            "⚠️ mood_${receiverId.value} channel status=$status err=$error",
+          );
+          _scheduleMoodReconnect(gen);
+        }
+      });
   }
 
   void _checkVitalsFreshness() {
@@ -922,14 +1064,6 @@ class CaregiverDashboardController extends GetxController {
 
    
 // UTILS
- 
-  String _formatDateTimeAgo(DateTime local, DateTime now) {
-    final diff = now.difference(local);
-    if (diff.inMinutes < 1) return "Just now";
-    if (diff.inHours < 1) return "${diff.inMinutes}m ago";
-    if (diff.inDays < 1) return "${diff.inHours}h ago";
-    return "${diff.inDays}d ago";
-  }
 
 
   bool _mapReady = false;
@@ -1053,9 +1187,33 @@ class CaregiverDashboardController extends GetxController {
 
 // sos implementation
 
+  Future<Set<String>> _flushPendingHandledSosAlerts() async {
+    final pendingIds = await NativeAlarmService.getPendingHandledSosIds();
+    if (pendingIds.isEmpty) return const {};
+    final confirmedIds = <String>[];
+    final stillPending = <String>{};
+    for (final alertId in pendingIds) {
+      try {
+        await supabase
+            .from('sos_alerts')
+            .update({'handled': true})
+            .eq('id', alertId);
+        confirmedIds.add(alertId);
+      } catch (e) {
+        debugPrint("⚠️ Flushing pending handled SOS $alertId failed: $e");
+        stillPending.add(alertId);
+      }
+    }
+    if (confirmedIds.isNotEmpty) {
+      await NativeAlarmService.clearPendingHandledSosIds(confirmedIds);
+    }
+    return stillPending;
+  }
+
   Future<void> fetchUnhandledSOS() async {
     if (receiverId.value.isEmpty) return;
     try {
+      final stillPendingHandled = await _flushPendingHandledSosAlerts();
       final row = await supabase
           .from('sos_alerts')
           .select()
@@ -1067,6 +1225,10 @@ class CaregiverDashboardController extends GetxController {
 
       if (row != null) {
         final alertId = row['id']?.toString();
+        if (alertId != null && stillPendingHandled.contains(alertId)) {
+          debugPrint("🚨 Skipping locally dismissed SOS $alertId pending offline sync");
+          return;
+        }
         if (alertId != null && alertId != _activeSosAlertId) {
           _activeSosAlertId = alertId;
           unawaited(EmergencyAlertService.trigger());
@@ -1087,6 +1249,7 @@ class CaregiverDashboardController extends GetxController {
           .from('sos_alerts')
           .update({'handled': true})
           .eq('id', alertId);
+      await NativeAlarmService.clearPendingHandledSosIds([alertId]);
     } catch (e) {
       debugPrint("⚠️ acknowledgeSOS DB update error: $e");
     }
@@ -1122,7 +1285,14 @@ class CaregiverDashboardController extends GetxController {
           ),
           callback: (payload) {
             debugPrint("🚨 SOS PAYLOAD RECEIVED: ${payload.newRecord}");
-            _activeSosAlertId = payload.newRecord['id']?.toString();
+            final alertId = payload.newRecord['id']?.toString();
+            if (alertId != null &&
+                alertId == _activeSosAlertId &&
+                EmergencyAlertService.isPlaying) {
+              debugPrint("🚨 Skipping duplicate realtime SOS for $alertId");
+              return;
+            }
+            _activeSosAlertId = alertId;
             unawaited(EmergencyAlertService.trigger());
             _showSOSDialog(payload.newRecord);
           },

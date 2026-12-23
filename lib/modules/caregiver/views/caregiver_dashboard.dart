@@ -1,9 +1,11 @@
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
 import '../../../app/widgets/app_cached_image.dart';
 import '../../../app/widgets/eldercare_loaders.dart';
+import '../../../core/services/native_alarm_service.dart';
 import '../../dashboard/controllers/nav_controller.dart';
 import '../../events/views/eventssection.dart';
 import '../../tasks/controllers/task_controller.dart';
@@ -24,12 +26,15 @@ class CaregiverDashboard extends StatefulWidget {
 class _CaregiverDashboardState extends State<CaregiverDashboard> {
   final controller = Get.find<CaregiverDashboardController>();
   final TaskController taskController = Get.find<TaskController>();
+  final ScrollController _scrollController = ScrollController();
+  final ValueNotifier<bool> _isScrolled = ValueNotifier<bool>(false);
 
   Worker? _receiverWorker;
 
   @override
   void initState() {
     super.initState();
+    _scrollController.addListener(_onScroll);
     debugPrint("🖥️ CaregiverDashboard initState");
     debugPrint("🖥️ receiverId at init: ${controller.receiverId.value}");
 
@@ -51,8 +56,18 @@ class _CaregiverDashboardState extends State<CaregiverDashboard> {
     });
   }
 
+  void _onScroll() {
+    final scrolled = _scrollController.hasClients && _scrollController.offset > 12;
+    if (scrolled != _isScrolled.value) {
+      _isScrolled.value = scrolled;
+    }
+  }
+
   @override
   void dispose() {
+    _scrollController.removeListener(_onScroll);
+    _scrollController.dispose();
+    _isScrolled.dispose();
     _receiverWorker?.dispose();
     super.dispose();
   }
@@ -65,7 +80,12 @@ class _CaregiverDashboardState extends State<CaregiverDashboard> {
 
     final srch = Get.height;
     final srcw = Get.width;
-    return Scaffold(
+    final topInset = MediaQuery.paddingOf(context).top;
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: SystemUiOverlayStyle.dark.copyWith(
+        statusBarColor: Colors.transparent,
+      ),
+      child: Scaffold(
       backgroundColor: Colors.white,
       body: Obx(() {
         if (controller.receiverId.value.isEmpty) {
@@ -101,11 +121,14 @@ class _CaregiverDashboardState extends State<CaregiverDashboard> {
             ? Get.find<NavController>()
             : null;
 
-        return SingleChildScrollView(
-          padding: EdgeInsets.only(
-            bottom: kBottomNavigationBarHeight * 0.2,
-          ),
-          child: Column(
+        return Stack(
+          children: [
+            SingleChildScrollView(
+              controller: _scrollController,
+              padding: EdgeInsets.only(
+                bottom: kBottomNavigationBarHeight * 0.2,
+              ),
+              child: Column(
             children: [
               // =================== MAP + PANEL STACK ===================
               Stack(
@@ -144,36 +167,43 @@ class _CaregiverDashboardState extends State<CaregiverDashboard> {
                           Row(
                             children: [
                               SizedBox(width: srcw * 0.35),
-                              Obx(() => Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      SizedBox(height: srch * 0.01),
-                                      Text(
-                                        controller.name.value,
-                                        style: GoogleFonts.nunito(
-                                          fontSize: 28,
-                                          fontWeight: FontWeight.w700,
-                                          color: Colors.black87,
+                              Expanded(
+                                child: Obx(() => Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        SizedBox(height: srch * 0.01),
+                                        Text(
+                                          controller.name.value,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: GoogleFonts.nunito(
+                                            fontSize: 28,
+                                            fontWeight: FontWeight.w700,
+                                            color: Colors.black87,
+                                          ),
                                         ),
-                                      ),
-                                      SizedBox(height: srch * 0.0001),
-                                      Text(
-                                        "Location refreshed ${controller.lastLocationRefresh.value}",
-                                        style: GoogleFonts.nunito(
-                                          fontSize: 14,
-                                          fontWeight: controller.isLocationStale.value
-                                              ? FontWeight.w700
-                                              : FontWeight.normal,
-                                          color: controller.isLocationOutdated.value
-                                              ? const Color(0xFFB91C1C)
-                                              : controller.isLocationStale.value
-                                                  ? const Color(0xFFB45309)
-                                                  : Colors.grey[600],
+                                        SizedBox(height: srch * 0.0001),
+                                        Text(
+                                          controller.lastLocationRefresh.value,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: GoogleFonts.nunito(
+                                            fontSize: 14,
+                                            fontWeight: controller.isLocationStale.value
+                                                ? FontWeight.w700
+                                                : FontWeight.normal,
+                                            color: controller.isLocationOutdated.value
+                                                ? const Color(0xFFB91C1C)
+                                                : controller.isLocationStale.value
+                                                    ? const Color(0xFFB45309)
+                                                    : Colors.grey[600],
+                                          ),
                                         ),
-                                      ),
-                                    ],
-                                  )),
+                                      ],
+                                    )),
+                              ),
+                              SizedBox(width: srcw * 0.04),
                             ],
                           ),
                         ],
@@ -248,6 +278,13 @@ class _CaregiverDashboardState extends State<CaregiverDashboard> {
                   ),
                 );
               }),
+              // Notification permission warning banner (zero layout space when granted).
+              Obx(() {
+                if (controller.notificationsGranted.value) {
+                  return const SizedBox.shrink();
+                }
+                return const CaregiverNotificationsDisabledBanner();
+              }),
               SizedBox(height: srch * 0.006),
               StatusSection(),
               SizedBox(height: srch * 0.01),
@@ -260,15 +297,137 @@ class _CaregiverDashboardState extends State<CaregiverDashboard> {
               TaskSection(),
             ],
           ),
+        ),
+            // Subtle top safe-area scrim when scrolled so cards don't bleed under status bar icons.
+            Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              height: topInset + 10,
+              child: IgnorePointer(
+                child: ValueListenableBuilder<bool>(
+                  valueListenable: _isScrolled,
+                  builder: (_, scrolled, __) => AnimatedOpacity(
+                    opacity: scrolled ? 1.0 : 0.0,
+                    duration: const Duration(milliseconds: 180),
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: [
+                            Colors.white.withValues(alpha: 0.94),
+                            Colors.white.withValues(alpha: 0.0),
+                          ],
+                          stops: const [0.65, 1.0],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
         );
         }),
-      );
+      ),
+    );
     }
 
 
 
 
   }
+
+/// Compact warning banner shown on Caregiver Home only while POST_NOTIFICATIONS
+/// is disabled. Matches the existing alarm-readiness banner palette and typography.
+class CaregiverNotificationsDisabledBanner extends StatelessWidget {
+  final VoidCallback? onEnable;
+
+  const CaregiverNotificationsDisabledBanner({super.key, this.onEnable});
+
+  @override
+  Widget build(BuildContext context) {
+    const fgColor = Color(0xFF8A5A1A);
+    const borderColor = Color(0xFFE2CFAF);
+    return Container(
+      margin: const EdgeInsets.fromLTRB(20, 6, 20, 6),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      decoration: BoxDecoration(
+        color: const Color(0xFFFBF4E9),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: const Color(0xFFE8CFA8)),
+      ),
+      child: Row(
+        children: [
+          Container(
+            width: 32,
+            height: 32,
+            decoration: BoxDecoration(
+              color: Colors.white.withValues(alpha: 0.8),
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: const Icon(
+              Icons.notifications_off_outlined,
+              size: 18,
+              color: fgColor,
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Notifications are off',
+                  style: GoogleFonts.nunito(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w800,
+                    color: fgColor,
+                  ),
+                ),
+                Text(
+                  'SOS and care alerts will not appear.',
+                  style: GoogleFonts.nunito(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: const Color(0xFF6B5B45),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          Material(
+            color: Colors.white.withValues(alpha: 0.85),
+            borderRadius: BorderRadius.circular(10),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(10),
+              onTap: onEnable ?? NativeAlarmService.openNotificationSettings,
+              child: Container(
+                constraints: const BoxConstraints(minHeight: 34),
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: borderColor),
+                ),
+                alignment: Alignment.center,
+                child: Text(
+                  'Enable',
+                  style: GoogleFonts.nunito(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w800,
+                    color: fgColor,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
 
 
 

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
 import '../../../app/widgets/eldercare_loaders.dart';
@@ -109,8 +110,13 @@ class LocationScreen extends StatelessWidget {
     final rawInset = MediaQuery.of(context).viewPadding.bottom;
     final bottomInset = rawInset > 24 ? rawInset : 0.0;
     final navBarHeight = Get.height * 0.11 + bottomInset;
+    final topInset = MediaQuery.paddingOf(context).top;
 
-    return Scaffold(
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: SystemUiOverlayStyle.dark.copyWith(
+        statusBarColor: Colors.transparent,
+      ),
+      child: Scaffold(
       extendBodyBehindAppBar: true,
       body: Stack(
         children: [
@@ -135,6 +141,29 @@ class LocationScreen extends StatelessWidget {
                 fromReceiverLocation: false,
               );
             },
+          ),
+
+          // Subtle top safe-area scrim so map labels don't collide with status bar icons.
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            height: topInset + 12,
+            child: IgnorePointer(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [
+                      const Color(0xFFeaf4f2).withValues(alpha: 0.94),
+                      const Color(0xFFeaf4f2).withValues(alpha: 0.0),
+                    ],
+                    stops: const [0.6, 1.0],
+                  ),
+                ),
+              ),
+            ),
           ),
 
           // FLOATING APPBAR (PRESERVED AS-IS)
@@ -216,6 +245,7 @@ class LocationScreen extends StatelessWidget {
           ),
         ],
       ),
+    ),
     );
   }
 }

@@ -5,6 +5,7 @@ import 'package:google_maps_flutter/google_maps_flutter.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:url_launcher/url_launcher.dart';
+import '../../../app/utils/app_snackbar.dart';
 import '../../../core/services/adaptive_location_policy.dart';
 import '../../../core/services/fcm_service.dart';
 import '../../../core/services/location_realtime_manager.dart';
@@ -415,23 +416,15 @@ class LocationController extends GetxController {
       icon = Icons.info_outline_rounded;
     }
 
-    Get.snackbar(
+    AppSnackbar.show(
       title,
       message,
       snackPosition: SnackPosition.TOP,
-      margin: const EdgeInsets.fromLTRB(16, 98, 16, 0),
       borderRadius: 16,
       backgroundColor: bgColor,
       colorText: fgColor,
       icon: Icon(icon, color: fgColor, size: 22),
       duration: const Duration(seconds: 3),
-      boxShadows: [
-        BoxShadow(
-          color: Colors.black.withValues(alpha: 0.08),
-          blurRadius: 14,
-          offset: const Offset(0, 6),
-        ),
-      ],
     );
   }
 

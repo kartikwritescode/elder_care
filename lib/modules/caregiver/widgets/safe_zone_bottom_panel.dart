@@ -441,45 +441,52 @@ class _ActiveSafeZoneContent extends StatelessWidget {
             ),
             const SizedBox(width: 10),
             Expanded(
-              child: SizedBox(
-                height: 42,
-                child: Material(
-                  color: _kDangerSoft.withValues(alpha: 0.6),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(12),
-                    side: BorderSide(color: _kDanger.withValues(alpha: 0.25)),
-                  ),
-                  clipBehavior: Clip.antiAlias,
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(12),
-                    splashColor: _kDanger.withValues(alpha: 0.14),
-                    highlightColor: _kDanger.withValues(alpha: 0.08),
-                    onTap: isRemoving ? null : onRemoveSafeZone,
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 10),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          const Icon(
-                            Icons.delete_outline_rounded,
-                            size: 17,
-                            color: _kDanger,
-                          ),
-                          const SizedBox(width: 6),
-                          Flexible(
-                            child: FittedBox(
-                              fit: BoxFit.scaleDown,
-                              child: Text(
-                                'Remove Safe Zone',
-                                style: GoogleFonts.nunito(
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w800,
-                                  color: _kDanger,
+              child: Semantics(
+                button: true,
+                enabled: !isRemoving,
+                label: 'Remove Safe Zone',
+                excludeSemantics: true,
+                onTap: isRemoving ? null : onRemoveSafeZone,
+                child: SizedBox(
+                  height: 42,
+                  child: Material(
+                    color: _kDangerSoft.withValues(alpha: 0.6),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      side: BorderSide(color: _kDanger.withValues(alpha: 0.25)),
+                    ),
+                    clipBehavior: Clip.antiAlias,
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(12),
+                      splashColor: _kDanger.withValues(alpha: 0.14),
+                      highlightColor: _kDanger.withValues(alpha: 0.08),
+                      onTap: isRemoving ? null : onRemoveSafeZone,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            const Icon(
+                              Icons.delete_outline_rounded,
+                              size: 17,
+                              color: _kDanger,
+                            ),
+                            const SizedBox(width: 6),
+                            Flexible(
+                              child: FittedBox(
+                                fit: BoxFit.scaleDown,
+                                child: Text(
+                                  'Remove Safe Zone',
+                                  style: GoogleFonts.nunito(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w800,
+                                    color: _kDanger,
+                                  ),
                                 ),
                               ),
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
                     ),
                   ),

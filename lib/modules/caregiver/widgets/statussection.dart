@@ -8,6 +8,10 @@ import '../controllers/caregiver_dashboard_controller.dart';
 class StatusSection extends StatefulWidget {
   const StatusSection({super.key});
 
+  /// Concise mood label that fits cleanly beside the status chips.
+  static String moodLabel(String mood, bool hasMood) =>
+      _labelForMood(mood, hasMood);
+
   @override
   State<StatusSection> createState() => _StatusSectionState();
 }
@@ -94,7 +98,7 @@ class _StatusSectionState extends State<StatusSection>
       return Padding(
         padding: EdgeInsets.symmetric(horizontal: Get.width * 0.05),
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
           decoration: BoxDecoration(
             color: const Color(0xFFF6F8F7),
             borderRadius: BorderRadius.circular(20),
@@ -108,16 +112,16 @@ class _StatusSectionState extends State<StatusSection>
                   children: [
                     Text(
                       _emojiOnlyForMood(mood, hasMood),
-                      style: const TextStyle(fontSize: 18),
+                      style: const TextStyle(fontSize: 17),
                     ),
-                    const SizedBox(width: 8),
+                    const SizedBox(width: 6),
                     Flexible(
                       child: Text(
                         _labelForMood(mood, hasMood),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: GoogleFonts.manrope(
-                          fontSize: 14,
+                          fontSize: 13.5,
                           fontWeight: FontWeight.w600,
                           color: Colors.black87,
                         ),
@@ -127,17 +131,26 @@ class _StatusSectionState extends State<StatusSection>
                 ),
               ),
 
-              const SizedBox(width: 10),
+              const SizedBox(width: 6),
 
               // Wearable
-              _statusChip(
-                icon: connected ? Icons.watch : Icons.watch_off,
-                bg: connected ? Colors.teal.shade50 : Colors.red.shade50,
-                iconColor:
-                connected ? Colors.teal.shade700 : Colors.red.shade700,
+              Tooltip(
+                key: ValueKey(connected ? 'watch_on' : 'watch_off'),
+                excludeFromSemantics: true,
+                message: connected ? 'Watch connected' : 'Watch disconnected',
+                child: Semantics(
+                  label: connected ? 'Watch connected' : 'Watch disconnected',
+                  excludeSemantics: true,
+                  child: _statusChip(
+                    icon: connected ? Icons.watch : Icons.watch_off,
+                    bg: connected ? Colors.teal.shade50 : Colors.red.shade50,
+                    iconColor:
+                        connected ? Colors.teal.shade700 : Colors.red.shade700,
+                  ),
+                ),
               ),
 
-              const SizedBox(width: 8),
+              const SizedBox(width: 6),
 
               // Battery status (muted amber when reading is >30m old so stale % isn't shown as live)
               Semantics(
@@ -159,15 +172,14 @@ class _StatusSectionState extends State<StatusSection>
                 ),
               ),
 
-              const SizedBox(width: 8),
+              const SizedBox(width: 6),
 
               // Sync
               GestureDetector(
                 onTap: syncing ? null : controller.refreshData,
                 child: Container(
                   height: 32,
-                  padding:
-                  const EdgeInsets.symmetric(horizontal: 12),
+                  padding: const EdgeInsets.symmetric(horizontal: 9),
                   decoration: BoxDecoration(
                     color: syncBgColor,
                     borderRadius: BorderRadius.circular(20),
@@ -179,12 +191,12 @@ class _StatusSectionState extends State<StatusSection>
                       Text(
                         _adaptiveSyncLabel(lastSync, now.value),
                         style: GoogleFonts.manrope(
-                          fontSize: 13,
+                          fontSize: 12.5,
                           fontWeight: FontWeight.w600,
                           color: syncTextColor,
                         ),
                       ),
-                      const SizedBox(width: 6),
+                      const SizedBox(width: 4),
                       TweenAnimationBuilder<double>(
                         tween: Tween(begin: 0, end: syncing ? 4 : 0),
                         duration: const Duration(seconds: 1),
@@ -216,21 +228,21 @@ String _adaptiveSyncLabel(DateTime? last, DateTime now) {
   return CaregiverDashboardController.formatCompactAge(last, now);
 }
 String _labelForMood(String mood, bool hasMood) {
-  if (!hasMood) return "Mood not updated";
+  if (!hasMood) return "No mood yet";
 
   switch (mood) {
     case "very_happy":
-      return "Feeling great";
+      return "Great";
     case "happy":
-      return "Feeling good";
+      return "Good";
     case "neutral":
-      return "Feeling okay";
+      return "Okay";
     case "sad":
-      return "Feeling low";
+      return "Low";
     case "very_sad":
-      return "Feeling very low";
+      return "Very low";
     default:
-      return "Mood unavailable";
+      return "No mood";
   }
 }
 
@@ -260,20 +272,20 @@ Widget _statusChip({
 }) {
   return Container(
     height: 32,
-    padding: const EdgeInsets.symmetric(horizontal: 10),
+    padding: const EdgeInsets.symmetric(horizontal: 8),
     decoration: BoxDecoration(
       color: bg,
       borderRadius: BorderRadius.circular(16),
     ),
     child: Row(
       children: [
-        Icon(icon, size: 16, color: iconColor),
+        Icon(icon, size: 15, color: iconColor),
         if (label != null) ...[
-          const SizedBox(width: 4),
+          const SizedBox(width: 3),
           Text(
             label,
             style: GoogleFonts.manrope(
-              fontSize: 13,
+              fontSize: 12.5,
               fontWeight: FontWeight.w600,
               color: Colors.black87,
             ),

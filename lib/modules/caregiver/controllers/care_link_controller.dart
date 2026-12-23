@@ -1,8 +1,10 @@
 import 'dart:math';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import '../../../app/utils/app_snackbar.dart';
 import '../../../app/utils/user_error_messages.dart';
 
 class CareLinkInvite {
@@ -104,15 +106,22 @@ class CareLinkController extends GetxController {
       final parsedExpiry =
           DateTime.tryParse(row['expires_at']?.toString() ?? '')?.toLocal() ??
               DateTime.now().add(Duration(minutes: ttlMinutes));
+      final code = (row['code'] ?? '').toString().trim();
+      if (code.isEmpty) {
+        throw 'Server returned an empty invite code.';
+      }
       final invite = CareLinkInvite(
         inviteId: (row['invite_id'] ?? '').toString(),
-        code: (row['code'] ?? '').toString(),
+        code: code,
         expiresAt: parsedExpiry,
       );
       activeInvite.value = invite;
       return invite;
     } catch (e) {
-      Get.snackbar(
+      if (kDebugMode) {
+        debugPrint('[CareLinkController] createInvite error: $e');
+      }
+      AppSnackbar.show(
         'Error',
         UserErrorMessages.friendlyError(
           e,
@@ -166,7 +175,7 @@ class CareLinkController extends GetxController {
         },
       );
       pendingConsents.removeWhere((c) => c.consentId == consentId);
-      Get.snackbar(
+      AppSnackbar.show(
         approve ? 'Approved' : 'Rejected',
         approve
             ? 'Caregiver is now linked to your account.'
@@ -177,7 +186,7 @@ class CareLinkController extends GetxController {
       );
       return true;
     } catch (e) {
-      Get.snackbar(
+      AppSnackbar.show(
         'Error',
         UserErrorMessages.friendlyError(
           e,
@@ -203,7 +212,7 @@ class CareLinkController extends GetxController {
         .replaceAll(RegExp(r'[^A-Z0-9]'), '');
 
     if (normalized.length != 12) {
-      Get.snackbar(
+      AppSnackbar.show(
         'Invalid Code',
         'Please enter the 12-character invite code from your care receiver.',
         backgroundColor: Colors.red,
@@ -234,7 +243,7 @@ class CareLinkController extends GetxController {
       }
 
       careIdController.clear();
-      Get.snackbar(
+      AppSnackbar.show(
         'Request Sent',
         'Ask your care receiver to approve your link request on their phone.',
         backgroundColor: Colors.green,
@@ -243,7 +252,7 @@ class CareLinkController extends GetxController {
       );
       return true;
     } catch (e) {
-      Get.snackbar(
+      AppSnackbar.show(
         'Error',
         UserErrorMessages.friendlyError(
           e,
