@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
 
+import '../../../app/utils/app_snackbar.dart';
 import '../controllers/task_controller.dart';
 import 'repeat_options_tile.dart';
 
@@ -31,6 +32,8 @@ class _AddEditTaskDialogState extends State<AddEditTaskDialog> {
   static const double _timelineHeight = 92;
 
   Future<void> _showTimePicker() async {
+    FocusManager.instance.primaryFocus?.unfocus();
+    FocusScope.of(context).unfocus();
     final initial = widget.controller.pickedTime ?? TimeOfDay.now();
 
     await Navigator.of(context).push(
@@ -46,7 +49,7 @@ class _AddEditTaskDialogState extends State<AddEditTaskDialog> {
             final combined = DateTime(d.year, d.month, d.day, chosen.hour, chosen.minute);
 
             if (combined.isBefore(DateTime.now())) {
-              Get.snackbar('Invalid', 'Please choose a future time');
+              AppSnackbar.show('Invalid', 'Please choose a future time');
               return;
             }
           }
@@ -66,6 +69,14 @@ class _AddEditTaskDialogState extends State<AddEditTaskDialog> {
         iosStylePicker: false,
       ),
     );
+
+    if (!mounted) return;
+    FocusManager.instance.primaryFocus?.unfocus();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        FocusManager.instance.primaryFocus?.unfocus();
+      }
+    });
   }
 
 
@@ -209,7 +220,7 @@ class _AddEditTaskDialogState extends State<AddEditTaskDialog> {
                     TextFormField(
                       controller: widget.controller.instructionsController,
                       maxLines: 2,
-                      decoration: _inputDecor('Instructions (e.g. After breakfast)', Icons.notes_outlined, w),
+                      decoration: _inputDecor('Instructions (optional)', Icons.notes_outlined, w),
                     ),
                   ],
                 )),

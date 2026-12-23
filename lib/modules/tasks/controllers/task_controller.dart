@@ -3,6 +3,7 @@ import 'package:get/get.dart';
 import 'package:intl/intl.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import '../../../app/utils/app_snackbar.dart';
 import '../../../core/models/task_model.dart';
 import '../../../core/repositories/task_repository.dart';
 import '../../../core/services/native_alarm_service.dart';
@@ -112,7 +113,7 @@ class TaskController extends GetxController {
   void _warnIfRemoteSyncFailed(FcmSendResult res, String actionLabel) {
     if (res.isFailure) {
       debugPrint('Remote alarm $actionLabel failed: ${res.error}');
-      Get.snackbar(
+      AppSnackbar.show(
         'Saved Locally',
         "Saved on server — receiver's phone will sync when online.",
         snackPosition: SnackPosition.BOTTOM,
@@ -162,11 +163,11 @@ class TaskController extends GetxController {
     if (_isSavingTask) return false;
     final trimmedTitle = titleController.text.trim();
     if (trimmedTitle.isEmpty) {
-      Get.snackbar('Validation', 'Enter medicine/task name');
+      AppSnackbar.show('Validation', 'Enter medicine/task name');
       return false;
     }
     if (trimmedTitle.length > maxTitleLength) {
-      Get.snackbar('Validation', 'Task name must be $maxTitleLength characters or fewer');
+      AppSnackbar.show('Validation', 'Task name must be $maxTitleLength characters or fewer');
       return false;
     }
     if (currentReceiverId == null) return false;
@@ -232,10 +233,11 @@ class TaskController extends GetxController {
               snoozeMinutes: created.snoozeMinutes,
             );
             _warnIfRemoteSyncFailed(res, 'schedule');
-            if (res.success) {
+            if (res.isFailure) {
               await FcmService.sendScheduleSync(
                 receiverId: currentReceiverId!,
                 taskId: created.id.toString(),
+                minVersion: updatedAtMs,
               );
             }
           }
@@ -278,11 +280,11 @@ class TaskController extends GetxController {
     if (editingId == null || currentReceiverId == null) return false;
     final trimmedTitle = titleController.text.trim();
     if (trimmedTitle.isEmpty) {
-      Get.snackbar('Validation', 'Enter medicine/task name');
+      AppSnackbar.show('Validation', 'Enter medicine/task name');
       return false;
     }
     if (trimmedTitle.length > maxTitleLength) {
-      Get.snackbar('Validation', 'Task name must be $maxTitleLength characters or fewer');
+      AppSnackbar.show('Validation', 'Task name must be $maxTitleLength characters or fewer');
       return false;
     }
 
@@ -363,10 +365,11 @@ class TaskController extends GetxController {
               snoozeMinutes: updated.snoozeMinutes,
             );
             _warnIfRemoteSyncFailed(res, 'edit');
-            if (res.success) {
+            if (res.isFailure) {
               await FcmService.sendScheduleSync(
                 receiverId: currentReceiverId!,
                 taskId: updated.id.toString(),
+                minVersion: updatedAtMs,
               );
             }
           }
@@ -402,7 +405,7 @@ class TaskController extends GetxController {
     try {
       final deleted = await taskRepo.deleteTask(task.id!, currentReceiverId!);
       if (!deleted) {
-        Get.snackbar(
+        AppSnackbar.show(
           'Delete Failed',
           'Could not delete task. Please check your connection.',
           snackPosition: SnackPosition.BOTTOM,
@@ -444,10 +447,10 @@ class TaskController extends GetxController {
           type: "task_deleted",
         );
       }
-      Get.snackbar('Deleted', 'Task removed');
+      AppSnackbar.show('Deleted', 'Task removed');
     } catch (e) {
       debugPrint('deleteTask error: $e');
-      Get.snackbar(
+      AppSnackbar.show(
         'Delete Failed',
         'Could not delete task. Please check your connection.',
         snackPosition: SnackPosition.BOTTOM,
@@ -473,7 +476,7 @@ class TaskController extends GetxController {
         }
         _lastDeletedTask = null;
         _lastDeletedIndex = null;
-        Get.snackbar(
+        AppSnackbar.show(
           'Error',
           'Could not delete task',
           snackPosition: SnackPosition.BOTTOM,
@@ -498,14 +501,15 @@ class TaskController extends GetxController {
         _warnIfRemoteSyncFailed(res, 'delete');
       }
 
-      Get.snackbar(
+      AppSnackbar.show(
         'Task deleted',
         task.title,
         snackPosition: SnackPosition.BOTTOM,
         duration: const Duration(seconds: 4),
-        mainButton: TextButton(
+        action: SnackBarAction(
+          label: 'UNDO',
+          textColor: Colors.white,
           onPressed: undoDelete,
-          child: const Text('UNDO', style: TextStyle(color: Colors.white)),
         ),
         backgroundColor: Colors.black87,
         colorText: Colors.white,
@@ -517,7 +521,7 @@ class TaskController extends GetxController {
       }
       _lastDeletedTask = null;
       _lastDeletedIndex = null;
-      Get.snackbar(
+      AppSnackbar.show(
         'Error',
         'Could not delete task',
         snackPosition: SnackPosition.BOTTOM,
@@ -603,7 +607,7 @@ class TaskController extends GetxController {
           }
         }
       } else {
-        Get.snackbar(
+        AppSnackbar.show(
           'Undo Failed',
           'Could not restore task. Please check your connection.',
           snackPosition: SnackPosition.BOTTOM,
@@ -611,7 +615,7 @@ class TaskController extends GetxController {
       }
     } catch (e) {
       debugPrint('undoDelete error: $e');
-      Get.snackbar(
+      AppSnackbar.show(
         'Undo Failed',
         'Could not restore task. Please check your connection.',
         snackPosition: SnackPosition.BOTTOM,
@@ -645,7 +649,7 @@ class TaskController extends GetxController {
             tasks.insert(index.clamp(0, tasks.length), task);
           }
           if (showFeedback) {
-            Get.snackbar(
+            AppSnackbar.show(
               'Error',
               'Failed to complete task',
               snackPosition: SnackPosition.BOTTOM,
@@ -678,7 +682,7 @@ class TaskController extends GetxController {
             await NativeAlarmService.cancel(task.id!.toString());
           } else {
             // Stop any active ringing alarm / snooze for today without deleting future repeats.
-            await NativeAlarmService.stopActiveAlarm(task.id!.toString());
+            await NativeAlarmService.stopActiveAlarm(alarmId: task.id!.toString());
           }
           final caregiverId = await ReceiverService.getLinkedCaregiverId();
           if (caregiverId != null) {
@@ -726,7 +730,7 @@ class TaskController extends GetxController {
       return;
     }
     try {
-      Get.snackbar(
+      AppSnackbar.show(
         title,
         message,
         snackPosition: SnackPosition.BOTTOM,

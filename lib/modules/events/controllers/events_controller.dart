@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import '../../../app/utils/app_snackbar.dart';
 import '../../../core/models/event_model.dart';
 import '../../../core/repositories/event_repository.dart';
 import '../../../core/services/native_alarm_service.dart';
@@ -127,21 +128,21 @@ class EventsController extends GetxController {
     if (_isSavingEvent) return false;
     final trimmedTitle = titleController.text.trim();
     if (trimmedTitle.isEmpty) {
-      Get.snackbar('Validation', 'Enter event title');
+      AppSnackbar.show('Validation', 'Enter event title');
       return false;
     }
     if (trimmedTitle.length > maxTitleLength) {
-      Get.snackbar('Validation', 'Event title must be $maxTitleLength characters or fewer');
+      AppSnackbar.show('Validation', 'Event title must be $maxTitleLength characters or fewer');
       return false;
     }
     final trimmedNotes = notesController.text.trim();
     if (trimmedNotes.length > maxNotesLength) {
-      Get.snackbar('Validation', 'Notes must be $maxNotesLength characters or fewer');
+      AppSnackbar.show('Validation', 'Notes must be $maxNotesLength characters or fewer');
       return false;
     }
     final dt = _combinedDateTime();
     if (dt == null || dt.isBefore(DateTime.now())) {
-      Get.snackbar('Validation', 'Select future date & time');
+      AppSnackbar.show('Validation', 'Select future date & time');
       return false;
     }
     if (currentReceiverId == null) return false;
@@ -187,13 +188,16 @@ class EventsController extends GetxController {
             updatedAtMs: updatedAtMs,
           );
           if (res.isFailure) {
-            Get.snackbar(
+            AppSnackbar.show(
               'Saved Locally',
               "Event saved — receiver's phone will sync when online.",
               snackPosition: SnackPosition.BOTTOM,
             );
-          } else {
-            await FcmService.sendScheduleSync(receiverId: currentReceiverId!);
+            await FcmService.sendScheduleSync(
+              receiverId: currentReceiverId!,
+              taskId: 'event_${created.id}',
+              minVersion: updatedAtMs,
+            );
           }
         }
 
@@ -211,11 +215,11 @@ class EventsController extends GetxController {
         }
 
         clearForm();
-        Get.snackbar('Success', 'Event added');
+        AppSnackbar.show('Success', 'Event added');
         return true;
       }
 
-      Get.snackbar(
+      AppSnackbar.show(
         'Error',
         'Could not add event. Please check your connection and try again.',
         snackPosition: SnackPosition.BOTTOM,
@@ -223,7 +227,7 @@ class EventsController extends GetxController {
       return false;
     } catch (e) {
       debugPrint('addEvent error: $e');
-      Get.snackbar(
+      AppSnackbar.show(
         'Error',
         'Could not add event. Please check your connection and try again.',
         snackPosition: SnackPosition.BOTTOM,
@@ -242,21 +246,21 @@ class EventsController extends GetxController {
     }
     final trimmedTitle = titleController.text.trim();
     if (trimmedTitle.isEmpty) {
-      Get.snackbar('Validation', 'Enter event title');
+      AppSnackbar.show('Validation', 'Enter event title');
       return false;
     }
     if (trimmedTitle.length > maxTitleLength) {
-      Get.snackbar('Validation', 'Event title must be $maxTitleLength characters or fewer');
+      AppSnackbar.show('Validation', 'Event title must be $maxTitleLength characters or fewer');
       return false;
     }
     final trimmedNotes = notesController.text.trim();
     if (trimmedNotes.length > maxNotesLength) {
-      Get.snackbar('Validation', 'Notes must be $maxNotesLength characters or fewer');
+      AppSnackbar.show('Validation', 'Notes must be $maxNotesLength characters or fewer');
       return false;
     }
     final dt = _combinedDateTime();
     if (dt == null || !dt.isAfter(DateTime.now())) {
-      Get.snackbar('Validation', 'Select future date & time');
+      AppSnackbar.show('Validation', 'Select future date & time');
       return false;
     }
 
@@ -304,7 +308,7 @@ class EventsController extends GetxController {
             updatedAtMs: updatedAtMs,
           );
           if (res.isFailure) {
-            Get.snackbar(
+            AppSnackbar.show(
               'Saved Locally',
               "Event updated — receiver's phone will sync when online.",
               snackPosition: SnackPosition.BOTTOM,
@@ -316,7 +320,7 @@ class EventsController extends GetxController {
         return true;
       }
 
-      Get.snackbar(
+      AppSnackbar.show(
         'Error',
         'Could not update event. Please check your connection and try again.',
         snackPosition: SnackPosition.BOTTOM,
@@ -324,7 +328,7 @@ class EventsController extends GetxController {
       return false;
     } catch (e) {
       debugPrint('confirmEdit event error: $e');
-      Get.snackbar(
+      AppSnackbar.show(
         'Error',
         'Could not update event. Please check your connection and try again.',
         snackPosition: SnackPosition.BOTTOM,
@@ -345,7 +349,7 @@ class EventsController extends GetxController {
         receiverId: receiverId,
       );
       if (!deleted) {
-        Get.snackbar(
+        AppSnackbar.show(
           'Delete Failed',
           'Could not delete event. Please check your connection.',
           snackPosition: SnackPosition.BOTTOM,
@@ -379,7 +383,7 @@ class EventsController extends GetxController {
           isCancel: true,
         );
         if (res.isFailure) {
-          Get.snackbar(
+          AppSnackbar.show(
             'Deleted Locally',
             "Event removed — receiver's phone will sync when online.",
             snackPosition: SnackPosition.BOTTOM,
@@ -387,21 +391,22 @@ class EventsController extends GetxController {
         }
       }
 
-      Get.snackbar(
+      AppSnackbar.show(
         'Deleted',
         existing?.title ?? 'Event removed',
         snackPosition: SnackPosition.BOTTOM,
         duration: const Duration(seconds: 4),
-        mainButton: _lastDeletedEvent != null
-            ? TextButton(
+        action: _lastDeletedEvent != null
+            ? SnackBarAction(
+                label: 'UNDO',
+                textColor: Colors.tealAccent.shade100,
                 onPressed: undoDeleteEvent,
-                child: const Text('UNDO'),
               )
             : null,
       );
     } catch (e) {
       debugPrint('deleteEventConfirmed error: $e');
-      Get.snackbar(
+      AppSnackbar.show(
         'Delete Failed',
         'Could not delete event. Please check your connection.',
         snackPosition: SnackPosition.BOTTOM,
@@ -428,11 +433,11 @@ class EventsController extends GetxController {
         events.add(recreated);
         events.sort((a, b) => a.eventTime.compareTo(b.eventTime));
       } else {
-        Get.snackbar('Undo Failed', 'Could not restore event.');
+        AppSnackbar.show('Undo Failed', 'Could not restore event.');
       }
     } catch (e) {
       debugPrint('undoDeleteEvent error: $e');
-      Get.snackbar('Undo Failed', 'Could not restore event.');
+      AppSnackbar.show('Undo Failed', 'Could not restore event.');
     }
   }
 

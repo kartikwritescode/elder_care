@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
 
+import '../../../app/utils/app_snackbar.dart';
 import '../../care_receiver/views/schedule_screen.dart';
 import '../controllers/events_controller.dart';
 
@@ -39,6 +40,8 @@ class _AddEditEventDialogState extends State<AddEditEventDialog> {
 
   // Open day-night time picker (animated)
   Future<void> _showTimePicker() async {
+    FocusManager.instance.primaryFocus?.unfocus();
+    FocusScope.of(context).unfocus();
     final initial = widget.controller.pickedTime ?? TimeOfDay.now();
 
 
@@ -68,6 +71,14 @@ class _AddEditEventDialogState extends State<AddEditEventDialog> {
 
       ),
     );
+
+    if (!mounted) return;
+    FocusManager.instance.primaryFocus?.unfocus();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        FocusManager.instance.primaryFocus?.unfocus();
+      }
+    });
   }
 
   String _displayPicked() {
@@ -326,7 +337,7 @@ class _AddEditEventDialogState extends State<AddEditEventDialog> {
                     // only show the confirmation snackbar here for edits to avoid duplicates.
                     if (widget.isEdit) {
                       Future.delayed(const Duration(milliseconds: 100), () {
-                        Get.snackbar(
+                        AppSnackbar.show(
                           'Success',
                           'Event updated',
                           snackPosition: SnackPosition.TOP,

@@ -5,6 +5,7 @@ import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:health/health.dart';
 import 'package:permission_handler/permission_handler.dart';
+import '../../../app/utils/app_snackbar.dart';
 
 const MethodChannel _healthSettingsChannel = MethodChannel('eldercare/health');
 
@@ -244,7 +245,7 @@ Future<void> showHealthConnectDialog({bool needsUpdate = false}) async {
           debugPrint('Health Connect install error: $e');
           final opened = await openHealthConnectPermissionsScreen();
           if (!opened) {
-            Get.snackbar(
+            AppSnackbar.show(
               'Health Connect Unavailable',
               'This phone does not support Health Connect right now.',
               snackPosition: SnackPosition.BOTTOM,
