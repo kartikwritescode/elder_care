@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'package:elder_care/app/utils/app_snackbar.dart';
 import 'package:elder_care/modules/dashboard/views/main_scaffold.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
@@ -108,9 +110,15 @@ class AuthController extends GetxController {
     return null;
   }
 
+  static StreamSubscription<AuthState>? _earlyAuthErrorSub;
+  static String? _pendingAuthStreamErrorMessage;
+
   static String _friendlyAuthError(Object e) {
     final raw = e.toString().replaceAll('Exception: ', '');
     final lower = raw.toLowerCase();
+    if (lower.contains('code verifier') || lower.contains('pkce')) {
+      return 'Sign-in could not be completed in this app. If another copy of ElderCare is installed, please remove it and try signing in again.';
+    }
     if (lower.contains('already registered') || lower.contains('user_already_exists')) {
       return 'An account with this email already exists.';
     }
@@ -131,6 +139,48 @@ class AuthController extends GetxController {
       return 'Network error. Please check your connection and try again.';
     }
     return 'Authentication failed. Please try again.';
+  }
+
+  /// Formats errors emitted on Supabase's `onAuthStateChange` stream (such as
+  /// PKCE code verifier mismatch when a duplicate app package intercepts an
+  /// OAuth callback deep link).
+  @visibleForTesting
+  static String friendlyAuthStreamError(Object error) {
+    return _friendlyAuthError(error);
+  }
+
+  /// Installs a lightweight early listener right after `Supabase.initialize()`
+  /// so cold-start OAuth deep-link errors are buffered instead of becoming
+  /// unhandled stream exceptions before [AuthController] mounts.
+  static void installEarlyAuthErrorGuard(SupabaseClient client) {
+    _earlyAuthErrorSub?.cancel();
+    _earlyAuthErrorSub = client.auth.onAuthStateChange.listen(
+      (_) {},
+      onError: (Object error, StackTrace stackTrace) {
+        if (kDebugMode) {
+          debugPrint('[AuthController] Early auth stream error: $error');
+        }
+        _pendingAuthStreamErrorMessage = friendlyAuthStreamError(error);
+      },
+    );
+  }
+
+  /// Handles errors emitted by `supabase.auth.onAuthStateChange`.
+  @visibleForTesting
+  void handleAuthStreamError(Object error, StackTrace stackTrace) {
+    if (kDebugMode) {
+      debugPrint('[AuthController] Auth stream error: $error');
+    }
+    _isOAuthInFlight = false;
+    isLoading.value = false;
+    AppSnackbar.show(
+      'Sign-In Error',
+      friendlyAuthStreamError(error),
+      snackPosition: SnackPosition.BOTTOM,
+      backgroundColor: Colors.red,
+      colorText: Colors.white,
+      duration: const Duration(seconds: 6),
+    );
   }
 
   /// Builds a privacy-safe DiceBear avatar URL seeded with the user's opaque UUID
@@ -161,7 +211,24 @@ class AuthController extends GetxController {
   // AUTH STATE LISTENER
 
   void initAuthListener() {
+    _earlyAuthErrorSub?.cancel();
+    _earlyAuthErrorSub = null;
     _authSubscription?.cancel();
+
+    final pendingErr = _pendingAuthStreamErrorMessage;
+    if (pendingErr != null) {
+      _pendingAuthStreamErrorMessage = null;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        AppSnackbar.show(
+          'Sign-In Error',
+          pendingErr,
+          snackPosition: SnackPosition.BOTTOM,
+          backgroundColor: Colors.red,
+          colorText: Colors.white,
+          duration: const Duration(seconds: 6),
+        );
+      });
+    }
 
     _authSubscription = supabase.auth.onAuthStateChange.listen((event) async {
       final authEvent = event.event;
@@ -188,7 +255,7 @@ class AuthController extends GetxController {
           await fetchRoleAndNavigate(session.user.id);
         } catch (e) {
           debugPrint("Error handling signedIn event: $e");
-          Get.snackbar(
+          AppSnackbar.show(
             'Sign-In Error',
             _friendlyAuthError(e),
             snackPosition: SnackPosition.BOTTOM,
@@ -210,7 +277,7 @@ class AuthController extends GetxController {
         await performLogoutCleanup();
         Get.offAll(() => LoginScreen());
       }
-    });
+    }, onError: handleAuthStreamError);
   }
 
   // 👤 SIGN UP
@@ -245,7 +312,7 @@ class AuthController extends GetxController {
         passwordController.clear();
         confirmPasswordController.clear();
 
-        Get.snackbar(
+        AppSnackbar.show(
           'Verify Your Email',
           'A confirmation link has been sent to $email. Please verify your email and log in.',
           snackPosition: SnackPosition.BOTTOM,
@@ -280,7 +347,7 @@ class AuthController extends GetxController {
 
       Get.offAll(() => RoleSelectionView());
     } catch (e) {
-      Get.snackbar(
+      AppSnackbar.show(
         'Error',
         _friendlyAuthError(e),
         snackPosition: SnackPosition.BOTTOM,
@@ -326,7 +393,7 @@ class AuthController extends GetxController {
         wrongPassword.value = true;
       }
 
-      Get.snackbar(
+      AppSnackbar.show(
         'Error',
         _friendlyAuthError(e),
         snackPosition: SnackPosition.BOTTOM,
@@ -352,7 +419,7 @@ class AuthController extends GetxController {
         authScreenLaunchMode: LaunchMode.externalApplication,
       );
       if (!launched) {
-        Get.snackbar(
+        AppSnackbar.show(
           "Login Cancelled",
           "Google sign-in was cancelled or could not be opened.",
           snackPosition: SnackPosition.BOTTOM,
@@ -360,7 +427,7 @@ class AuthController extends GetxController {
       }
     } catch (e) {
       debugPrint("Google Login Error: $e");
-      Get.snackbar(
+      AppSnackbar.show(
         "Login Error",
         "Unable to sign in with Google. Please try again.",
         backgroundColor: Colors.red,
@@ -386,14 +453,14 @@ class AuthController extends GetxController {
         authScreenLaunchMode: LaunchMode.externalApplication,
       );
       if (!launched) {
-        Get.snackbar(
+        AppSnackbar.show(
           "Login Cancelled",
           "Facebook sign-in was cancelled or could not be opened.",
           snackPosition: SnackPosition.BOTTOM,
         );
       }
     } catch (_) {
-      Get.snackbar(
+      AppSnackbar.show(
         "Login Error",
         "Unable to sign in with Facebook. Please try again.",
         backgroundColor: Colors.red,
@@ -587,7 +654,7 @@ class AuthController extends GetxController {
       }
       Get.offAll(() => LoginScreen());
     } catch (e) {
-      Get.snackbar(
+      AppSnackbar.show(
         'Logout Failed',
         'Could not sign out cleanly. Please try again.',
         backgroundColor: Colors.red,
@@ -611,7 +678,7 @@ class AuthController extends GetxController {
       final response = await supabase.functions.invoke('delete-account');
 
       if (response.status < 200 || response.status >= 300) {
-        Get.snackbar(
+        AppSnackbar.show(
           'Delete Failed',
           'Could not delete your account. Please try again.',
           backgroundColor: Colors.red,
@@ -627,7 +694,7 @@ class AuthController extends GetxController {
       } catch (_) {}
 
       Get.offAll(() => LoginScreen());
-      Get.snackbar(
+      AppSnackbar.show(
         'Account Deleted',
         'Your account and associated data have been removed.',
         snackPosition: SnackPosition.BOTTOM,
@@ -635,7 +702,7 @@ class AuthController extends GetxController {
       return true;
     } catch (e) {
       debugPrint("deleteAccount error: $e");
-      Get.snackbar(
+      AppSnackbar.show(
         'Delete Failed',
         'Could not delete your account. Please check your connection.',
         backgroundColor: Colors.red,
@@ -653,7 +720,7 @@ class AuthController extends GetxController {
   Future<void> resetPassword(String email) async {
     final trimmed = email.trim();
     if (!isValidEmail(trimmed)) {
-      Get.snackbar(
+      AppSnackbar.show(
         "Error",
         "Please enter a valid email address.",
         snackPosition: SnackPosition.BOTTOM,
@@ -674,7 +741,7 @@ class AuthController extends GetxController {
           )
           .timeout(const Duration(seconds: 20));
 
-      Get.snackbar(
+      AppSnackbar.show(
         "Success",
         "If an account exists for that email, a reset link has been sent.",
         snackPosition: SnackPosition.BOTTOM,
@@ -682,7 +749,7 @@ class AuthController extends GetxController {
         colorText: Colors.white,
       );
     } catch (e) {
-      Get.snackbar(
+      AppSnackbar.show(
         "Error",
         _friendlyAuthError(e),
         snackPosition: SnackPosition.BOTTOM,
@@ -698,7 +765,7 @@ class AuthController extends GetxController {
   Future<void> setNewPassword(String newPassword) async {
     final validationError = validatePassword(newPassword);
     if (validationError != null) {
-      Get.snackbar(
+      AppSnackbar.show(
         'Error',
         validationError,
         snackPosition: SnackPosition.BOTTOM,
@@ -722,7 +789,7 @@ class AuthController extends GetxController {
 
       isPasswordRecovery.value = false;
 
-      Get.snackbar(
+      AppSnackbar.show(
         "Success",
         "Password updated successfully.",
         snackPosition: SnackPosition.BOTTOM,
@@ -739,7 +806,7 @@ class AuthController extends GetxController {
       }
       Get.offAll(() => LoginScreen());
     } catch (e) {
-      Get.snackbar(
+      AppSnackbar.show(
         "Error",
         _friendlyAuthError(e),
         snackPosition: SnackPosition.BOTTOM,
@@ -755,7 +822,7 @@ class AuthController extends GetxController {
   Future<void> updateUserRoleAndNavigate(String role) async {
     if (_isUpdatingRole || isLoading.value) return;
     if (role != 'caregiver' && role != 'receiver') {
-      Get.snackbar(
+      AppSnackbar.show(
         'Error',
         'Please select a valid role.',
         snackPosition: SnackPosition.BOTTOM,
@@ -782,7 +849,7 @@ class AuthController extends GetxController {
 
       await fetchRoleAndNavigate(userId, forceRemote: true);
     } catch (e) {
-      Get.snackbar(
+      AppSnackbar.show(
         'Error',
         _friendlyAuthError(e),
         snackPosition: SnackPosition.BOTTOM,
@@ -898,7 +965,7 @@ class AuthController extends GetxController {
       }
     } catch (e) {
       debugPrint("fetchRoleAndNavigate error: $e");
-      Get.snackbar(
+      AppSnackbar.show(
         'Error',
         'Could not load user data.',
         backgroundColor: Colors.red,
