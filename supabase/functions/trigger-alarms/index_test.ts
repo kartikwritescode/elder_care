@@ -77,13 +77,16 @@ Deno.test("trigger-alarms: returns idle 200 without fetching OAuth when no alarm
   assertEquals(oauthCalled, false);
 });
 
-Deno.test("trigger-alarms: dispatches FCM for atomically claimed due and missed alarms", async () => {
-  const sent: string[] = [];
+Deno.test("trigger-alarms: dispatches data-only alarm_trigger and notification alarm_missed", async () => {
+  const sent: Array<{ token: string; type: string; hasNotif: boolean; dosage?: string }> = [];
   const handler = makeHandler({
     claimDueAlarms: async () => [
       {
         id: "10",
         title: "Morning Pill",
+        dosage: "500mg",
+        instructions: "After breakfast",
+        scheduled_for: "2026-12-21T08:00:00Z",
         receiver_id: "r1",
         caregiver_id: "c1",
         receiver_fcm_token: "recv-token",
@@ -99,7 +102,12 @@ Deno.test("trigger-alarms: dispatches FCM for atomically claimed due and missed 
       },
     ],
     sendFcm: async (params) => {
-      sent.push(`${params.fcmToken}:${params.data.type}`);
+      sent.push({
+        token: params.fcmToken,
+        type: params.data.type,
+        hasNotif: Boolean(params.notification),
+        dosage: params.data.dosage,
+      });
     },
   });
   const res = await handler(
@@ -114,5 +122,9 @@ Deno.test("trigger-alarms: dispatches FCM for atomically claimed due and missed 
   assertEquals(body.processedMissed, 1);
   assertEquals(body.notificationsSent, 2);
   assertEquals(body.notificationsFailed, 0);
-  assertEquals(sent.sort(), ["cg-token:alarm_missed", "recv-token:alarm_trigger"]);
+  const due = sent.find((s) => s.type === "alarm_trigger");
+  const missed = sent.find((s) => s.type === "alarm_missed");
+  assertEquals(due?.hasNotif, false);
+  assertEquals(due?.dosage, "500mg");
+  assertEquals(missed?.hasNotif, true);
 });

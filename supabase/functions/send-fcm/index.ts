@@ -2,6 +2,7 @@ import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { extractBearerToken, isValidUuid } from "../_shared/auth.ts";
 import { handleCorsPreflight, jsonResponse } from "../_shared/cors.ts";
+import { logStructured, sendOpsAlert } from "../_shared/logger.ts";
 import {
   type FcmSendParams,
   getGoogleOAuthToken,
@@ -27,6 +28,10 @@ export const ALLOWED_FCM_TYPES = new Set<string>([
   "sos",
   "schedule_alarm",
   "cancel_alarm",
+  "sync_schedules",
+  "alarm_snoozed",
+  "alarm_dismissed",
+  "alarm_missed",
   "sync_geofence",
   "remove_geofence",
   "chat",
@@ -48,6 +53,7 @@ export const ALLOWED_FCM_TYPES = new Set<string>([
 export const CAREGIVER_ONLY_TYPES = new Set<string>([
   "schedule_alarm",
   "cancel_alarm",
+  "sync_schedules",
   "sync_geofence",
   "remove_geofence",
 ]);
@@ -55,6 +61,9 @@ export const CAREGIVER_ONLY_TYPES = new Set<string>([
 /** Alert types that only a linked care receiver may send to their caregiver. */
 export const RECEIVER_ONLY_TYPES = new Set<string>([
   "sos",
+  "alarm_snoozed",
+  "alarm_dismissed",
+  "alarm_missed",
 ]);
 
 const ALLOWED_TOP_LEVEL_KEYS = new Set<string>([
@@ -113,12 +122,16 @@ export interface SendFcmDeps {
 function selectChannelId(type: string): string {
   switch (type) {
     case "sos":
+    case "alarm_missed":
       return "alarm_channel";
     case "chat":
       return "chat_channel";
     case "location_alert":
     case "mood_update":
     case "event_update":
+    case "alarm_snoozed":
+    case "alarm_dismissed":
+    case "task_completed":
       return "update_channel";
     default:
       return "default_channel";
@@ -215,8 +228,13 @@ export function createSendFcmHandler(deps: SendFcmDeps) {
     let caller: { id: string } | null = null;
     try {
       caller = await deps.verifyUser(token);
-    } catch (err) {
-      console.error("send-fcm: token verification error:", err);
+    } catch {
+      logStructured({
+        fn: "send-fcm",
+        event: "token_verification_error",
+        level: "warn",
+        status: 401,
+      });
       return jsonResponse({ error: "Unauthorized" }, 401);
     }
 
@@ -307,7 +325,8 @@ export function createSendFcmHandler(deps: SendFcmDeps) {
         validatedData.type === "sync_geofence" ||
         validatedData.type === "remove_geofence" ||
         validatedData.type === "schedule_alarm" ||
-        validatedData.type === "cancel_alarm"
+        validatedData.type === "cancel_alarm" ||
+        validatedData.type === "sync_schedules"
       ) {
         outboundData.receiver_id = receiverId;
         outboundData.caregiver_id = caller.id;
@@ -315,25 +334,71 @@ export function createSendFcmHandler(deps: SendFcmDeps) {
 
       const fcmToken = await deps.getRecipientFcmToken(receiverId);
       if (!fcmToken) {
+        logStructured({
+          fn: "send-fcm",
+          event: "recipient_token_missing",
+          level: validatedData.type === "sos" ? "error" : "warn",
+          status: 404,
+          meta: { type: validatedData.type },
+        });
+        if (validatedData.type === "sos") {
+          await sendOpsAlert({
+            fn: "send-fcm",
+            severity: "critical",
+            event: "sos_recipient_token_missing",
+            summary: "SOS push could not be sent: caregiver has no registered FCM token",
+          });
+        }
         return jsonResponse(
           { error: "Recipient has no registered device token" },
           404,
         );
       }
 
+      const isSyncHint = validatedData.type === "sync_schedules";
+      const isSos = validatedData.type === "sos";
+      // Send SOS and sync_schedules as data-only so Android always invokes
+      // MyFirebaseMessagingService.onMessageReceived() even when killed/locked.
+      const isDataOnly = isSyncHint || isSos;
       const { accessToken, projectId } = await deps.getOAuthToken();
       await deps.sendFcm({
         accessToken,
         projectId,
         fcmToken,
         data: outboundData,
-        notification: validatedNotification.notification,
+        notification: isDataOnly ? undefined : validatedNotification.notification,
         channelId: selectChannelId(validatedData.type),
+        ttl: isSyncHint ? "86400s" : (isSos ? "300s" : undefined),
+        collapseKey: isSyncHint ? "schedule_sync" : undefined,
+      });
+
+      logStructured({
+        fn: "send-fcm",
+        event: "fcm_dispatched",
+        status: 200,
+        meta: { type: validatedData.type },
       });
 
       return jsonResponse({ success: true }, 200);
     } catch (err) {
-      console.error("send-fcm: internal error:", err);
+      const errorCode = err instanceof Error
+        ? err.message.slice(0, 80)
+        : "unknown_error";
+      logStructured({
+        fn: "send-fcm",
+        event: "dispatch_failed",
+        level: "error",
+        status: 500,
+        errorCode,
+        meta: { type: validatedData.type },
+      });
+      await sendOpsAlert({
+        fn: "send-fcm",
+        severity: validatedData.type === "sos" ? "critical" : "warning",
+        event: validatedData.type === "sos" ? "sos_dispatch_failed" : "fcm_dispatch_failed",
+        summary: `FCM dispatch failed (HTTP 500, ${errorCode}) for type=${validatedData.type}`,
+        meta: { type: validatedData.type, errorCode },
+      });
       return jsonResponse({ error: "Failed to dispatch notification" }, 500);
     }
   };

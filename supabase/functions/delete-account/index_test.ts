@@ -59,3 +59,33 @@ Deno.test("delete-account: deletes data, external assets, then auth user", async
   assertEquals(res.status, 200);
   assertEquals(order, ["data", "assets", "auth"]);
 });
+
+Deno.test("delete-account: passes legacy URL and emits alert on asset cleanup warning", async () => {
+  let receivedLegacyUrl: string | null | undefined;
+  let alertedCode = "";
+  const handler = createDeleteAccountHandler({
+    verifyUser: async () => ({ id: USER_ID }),
+    getProfileImageUrl: async () => "https://res.cloudinary.com/demo/image/upload/v1/old_avatar.jpg",
+    deleteUserData: async () => {},
+    deleteExternalAssets: async (_uid, legacyUrl) => {
+      receivedLegacyUrl = legacyUrl;
+      throw new Error("Cloudinary error");
+    },
+    deleteAuthUser: async () => {},
+    alert: async (_summary, errorCode) => {
+      alertedCode = errorCode;
+    },
+  });
+  const res = await handler(
+    new Request("http://localhost/delete-account", {
+      method: "POST",
+      headers: { Authorization: "Bearer valid-jwt" },
+    }),
+  );
+  assertEquals(res.status, 200);
+  assertEquals(
+    receivedLegacyUrl,
+    "https://res.cloudinary.com/demo/image/upload/v1/old_avatar.jpg",
+  );
+  assertEquals(alertedCode, "cloudinary_cleanup_failed");
+});

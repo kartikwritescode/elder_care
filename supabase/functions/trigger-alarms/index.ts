@@ -2,6 +2,7 @@ import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { extractBearerToken, timingSafeEqual } from "../_shared/auth.ts";
 import { jsonResponse } from "../_shared/cors.ts";
+import { logStructured, sendOpsAlert } from "../_shared/logger.ts";
 import {
   type FcmSendParams,
   getGoogleOAuthToken,
@@ -22,6 +23,9 @@ import {
 export interface ClaimedDueAlarm {
   id: string | number;
   title: string | null;
+  dosage?: string | null;
+  instructions?: string | null;
+  scheduled_for?: string | null;
   receiver_id: string | null;
   caregiver_id: string | null;
   receiver_fcm_token: string | null;
@@ -45,6 +49,11 @@ export interface TriggerAlarmsDeps {
   getOAuthToken: () => Promise<{ accessToken: string; projectId: string }>;
   sendFcm: (params: FcmSendParams) => Promise<void>;
   releaseFailedAlarm?: (alarmId: string, kind: "due" | "missed") => Promise<void>;
+  recordHeartbeat?: (
+    status: "ok" | "partial" | "error",
+    sentCount: number,
+    failedCount: number,
+  ) => Promise<void>;
 }
 
 const DEFAULT_BATCH_SIZE = 100;
@@ -61,7 +70,18 @@ export function createTriggerAlarmsHandler(deps: TriggerAlarmsDeps) {
     // Fail closed when CRON_SECRET is missing or empty.
     const cronSecret = deps.getCronSecret();
     if (!cronSecret || cronSecret.trim().length === 0) {
-      console.error("trigger-alarms: CRON_SECRET is not configured");
+      logStructured({
+        fn: "trigger-alarms",
+        event: "missing_cron_secret",
+        level: "error",
+        status: 500,
+      });
+      await sendOpsAlert({
+        fn: "trigger-alarms",
+        severity: "critical",
+        event: "missing_cron_secret",
+        summary: "CRON_SECRET is not configured — alarm cron is failing closed",
+      });
       return jsonResponse({ error: "Server misconfigured" }, 500);
     }
 
@@ -82,7 +102,10 @@ export function createTriggerAlarmsHandler(deps: TriggerAlarmsDeps) {
 
       // Early exit avoids requesting a Google OAuth token during idle ticks.
       if (scheduledCount === 0 && missedCount === 0) {
-        const elapsed = (performance.now() - startTime).toFixed(2);
+        const elapsed = Number((performance.now() - startTime).toFixed(2));
+        if (deps.recordHeartbeat) {
+          await deps.recordHeartbeat("ok", 0, 0).catch(() => {});
+        }
         return jsonResponse(
           {
             success: true,
@@ -90,15 +113,17 @@ export function createTriggerAlarmsHandler(deps: TriggerAlarmsDeps) {
             message: "No due or missed alarms to process",
             processedScheduled: 0,
             processedMissed: 0,
-            durationMs: Number(elapsed),
+            durationMs: elapsed,
           },
           200,
         );
       }
 
-      console.log(
-        `⏰ Claimed ${scheduledCount} due alarm(s) and ${missedCount} missed alarm(s).`,
-      );
+      logStructured({
+        fn: "trigger-alarms",
+        event: "alarms_claimed",
+        meta: { scheduledCount, missedCount },
+      });
 
       const { accessToken, projectId } = await deps.getOAuthToken();
       const dispatchTasks: Array<{
@@ -111,6 +136,11 @@ export function createTriggerAlarmsHandler(deps: TriggerAlarmsDeps) {
         if (!alarm.receiver_fcm_token) continue;
         const alarmTitle = alarm.title || "Alarm";
         const alarmId = String(alarm.id);
+        const scheduledMs = alarm.scheduled_for
+          ? Date.parse(alarm.scheduled_for)
+          : Date.now();
+        // Send DATA-ONLY payload so Android always invokes MyFirebaseMessagingService.onMessageReceived
+        // (and launches AlarmService) even when the app is killed/backgrounded!
         dispatchTasks.push({
           id: alarmId,
           kind: "due",
@@ -118,17 +148,17 @@ export function createTriggerAlarmsHandler(deps: TriggerAlarmsDeps) {
             accessToken,
             projectId,
             fcmToken: alarm.receiver_fcm_token,
-            notification: {
-              title: "Alarm Triggered",
-              body: alarm.title || "Your scheduled alarm is ringing!",
-            },
             data: {
               type: "alarm_trigger",
               alarm_id: alarmId,
+              root_task_id: alarmId,
               receiver_id: alarm.receiver_id ?? "",
               title: alarmTitle,
+              ...(alarm.dosage ? { dosage: alarm.dosage } : {}),
+              ...(alarm.instructions ? { instructions: alarm.instructions } : {}),
+              scheduled_for_ms: String(Number.isFinite(scheduledMs) ? scheduledMs : Date.now()),
             },
-            channelId: "alarm_channel",
+            ttl: "300s",
           }),
         });
       }
@@ -179,10 +209,33 @@ export function createTriggerAlarmsHandler(deps: TriggerAlarmsDeps) {
         await Promise.allSettled(retryOps);
       }
 
-      const elapsed = (performance.now() - startTime).toFixed(2);
-      console.log(
-        `✅ Processed in ${elapsed}ms: ${sentCount} sent, ${failedCount} failed.`,
-      );
+      const elapsed = Number((performance.now() - startTime).toFixed(2));
+      logStructured({
+        fn: "trigger-alarms",
+        event: "batch_processed",
+        level: failedCount > 0 ? "warn" : "info",
+        status: 200,
+        durationMs: elapsed,
+        meta: { scheduledCount, missedCount, sentCount, failedCount },
+      });
+
+      if (deps.recordHeartbeat) {
+        await deps.recordHeartbeat(
+          failedCount > 0 ? "partial" : "ok",
+          sentCount,
+          failedCount,
+        ).catch(() => {});
+      }
+
+      if (failedCount > 0) {
+        await sendOpsAlert({
+          fn: "trigger-alarms",
+          severity: failedCount === dispatchTasks.length ? "critical" : "warning",
+          event: "fcm_delivery_failed",
+          summary: `${failedCount}/${dispatchTasks.length} alarm push notifications failed`,
+          meta: { scheduledCount, missedCount, sentCount, failedCount },
+        });
+      }
 
       return jsonResponse(
         {
@@ -192,18 +245,31 @@ export function createTriggerAlarmsHandler(deps: TriggerAlarmsDeps) {
           processedMissed: missedCount,
           notificationsSent: sentCount,
           notificationsFailed: failedCount,
-          durationMs: Number(elapsed),
+          durationMs: elapsed,
         },
         200,
       );
-    } catch (err) {
-      const elapsed = (performance.now() - startTime).toFixed(2);
-      console.error("❌ Exception in trigger-alarms Edge Function:", err);
+    } catch {
+      const elapsed = Number((performance.now() - startTime).toFixed(2));
+      logStructured({
+        fn: "trigger-alarms",
+        event: "unhandled_exception",
+        level: "error",
+        status: 500,
+        durationMs: elapsed,
+      });
+      await sendOpsAlert({
+        fn: "trigger-alarms",
+        severity: "critical",
+        event: "unhandled_exception",
+        summary: "trigger-alarms threw an unhandled exception (HTTP 500)",
+        meta: { durationMs: elapsed },
+      });
       return jsonResponse(
         {
           success: false,
           error: "Internal error processing alarms",
-          durationMs: Number(elapsed),
+          durationMs: elapsed,
         },
         500,
       );
@@ -229,7 +295,12 @@ function createDefaultHandler() {
         p_batch_size: batchSize,
       });
       if (error) {
-        console.error("claim_due_alarms RPC error:", error);
+        logStructured({
+          fn: "trigger-alarms",
+          event: "claim_due_alarms_error",
+          level: "error",
+          errorCode: error.code ?? "rpc_error",
+        });
         throw new Error("Failed to claim due alarms");
       }
       return (data ?? []) as ClaimedDueAlarm[];
@@ -241,7 +312,12 @@ function createDefaultHandler() {
         p_grace_interval: graceInterval,
       });
       if (error) {
-        console.error("claim_missed_alarms RPC error:", error);
+        logStructured({
+          fn: "trigger-alarms",
+          event: "claim_missed_alarms_error",
+          level: "error",
+          errorCode: error.code ?? "rpc_error",
+        });
         throw new Error("Failed to claim missed alarms");
       }
       return (data ?? []) as ClaimedMissedAlarm[];
@@ -255,8 +331,26 @@ function createDefaultHandler() {
         p_kind: kind,
       });
       if (error) {
-        console.warn("release_failed_alarm unavailable or failed:", error.message);
+        logStructured({
+          fn: "trigger-alarms",
+          event: "release_failed_alarm_error",
+          level: "warn",
+          errorCode: error.code ?? "rpc_error",
+        });
       }
+    },
+    recordHeartbeat: async (status, sentCount, failedCount) => {
+      const supabase = getSupabaseAdmin();
+      await supabase.from("cron_heartbeats").upsert(
+        {
+          job_name: "trigger-alarms",
+          last_run_at: new Date().toISOString(),
+          last_status: status,
+          last_sent_count: sentCount,
+          last_failed_count: failedCount,
+        },
+        { onConflict: "job_name" },
+      );
     },
   });
 }

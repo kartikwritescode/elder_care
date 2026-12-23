@@ -152,6 +152,8 @@ export interface FcmSendParams {
   data: Record<string, string>;
   notification?: { title?: string; body?: string };
   channelId?: string;
+  ttl?: string;
+  collapseKey?: string;
 }
 
 export async function sendFcmMessage(params: FcmSendParams): Promise<void> {
@@ -162,6 +164,8 @@ export async function sendFcmMessage(params: FcmSendParams): Promise<void> {
     data,
     notification,
     channelId = "default_channel",
+    ttl,
+    collapseKey,
   } = params;
 
   const message: Record<string, unknown> = {
@@ -169,6 +173,8 @@ export async function sendFcmMessage(params: FcmSendParams): Promise<void> {
     data,
     android: {
       priority: "high",
+      ...(ttl ? { ttl } : {}),
+      ...(collapseKey ? { collapse_key: collapseKey } : {}),
       ...(notification
         ? {
           notification: {
@@ -198,6 +204,23 @@ export async function sendFcmMessage(params: FcmSendParams): Promise<void> {
   });
 
   if (!res.ok) {
-    throw new Error(`FCM delivery failed (${res.status})`);
+    let fcmErrorCode = `http_${res.status}`;
+    try {
+      const errJson = await res.json();
+      const details = Array.isArray(errJson?.error?.details)
+        ? errJson.error.details
+        : [];
+      const fcmDetail = details.find((d: Record<string, unknown>) =>
+        typeof d?.errorCode === "string"
+      );
+      if (typeof fcmDetail?.errorCode === "string") {
+        fcmErrorCode = fcmDetail.errorCode;
+      } else if (typeof errJson?.error?.status === "string") {
+        fcmErrorCode = errJson.error.status;
+      }
+    } catch {
+      // Ignore unparseable error body; keep http_<status>
+    }
+    throw new Error(`FCM delivery failed (${res.status}:${fcmErrorCode})`);
   }
 }

@@ -14,9 +14,13 @@
 --   - F-034: Revokes anon execute on all public functions, pins search_path,
 --            and deduplicates overlapping public/authenticated policies on all 19 tables
 --   - F-018: Adds realtime.messages policies for private tracking:<uid> broadcast
---   - F-020: Adds consent/invite listing RPCs, hides receiver_id pre-consent,
---            and prunes stale redeem attempts
+--            using directional is_linked_caregiver()
+--   - F-020: Adds consent/invite listing RPCs, drops receiver_id from pre-consent
+--            request_care_link_with_invite() response, and prunes stale attempts
 --   - F-023: Adds release_failed_alarm() RPC for trigger-alarms retry safety
+--   - Post-unlink & ownership hardening: removes caregiver_id bypass on
+--            alarm_instances, switches receiver-owned tables to directional
+--            is_linked_caregiver(), and blocks owner-column reassignment on UPDATE
 -- ============================================================================
 
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
@@ -51,6 +55,23 @@ AS $$
     FROM public.care_links cl
     WHERE (cl.caregiver_id = user_a AND cl.receiver_id = user_b)
        OR (cl.caregiver_id = user_b AND cl.receiver_id = user_a)
+  );
+$$;
+
+-- Directional helper: true ONLY when auth.uid() is actively linked as caregiver
+-- of target_receiver_id (prevents receivers accessing caregiver-owned rows).
+CREATE OR REPLACE FUNCTION public.is_linked_caregiver(target_receiver_id uuid)
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+  SELECT auth.uid() IS NOT NULL AND EXISTS (
+    SELECT 1
+    FROM public.care_links cl
+    WHERE cl.caregiver_id = auth.uid()
+      AND cl.receiver_id = target_receiver_id
   );
 $$;
 
@@ -168,6 +189,9 @@ GRANT EXECUTE ON FUNCTION public.is_linked(uuid) TO authenticated, service_role;
 REVOKE ALL ON FUNCTION public.is_linked(uuid, uuid) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.is_linked(uuid, uuid) TO authenticated, service_role;
 
+REVOKE ALL ON FUNCTION public.is_linked_caregiver(uuid) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.is_linked_caregiver(uuid) TO authenticated, service_role;
+
 -- Pin search_path on trigger helper functions & revoke anon execute
 DO $$
 BEGIN
@@ -234,6 +258,30 @@ CREATE TRIGGER trg_prevent_user_care_id_change
   BEFORE UPDATE OF care_id ON public.users
   FOR EACH ROW
   EXECUTE FUNCTION public.prevent_user_care_id_change();
+
+-- Generic guard blocking client-side reassignment of owner/FK columns on UPDATE
+-- (e.g., prevents moving a task/geofence/SOS/alarm row to another user_id/receiver_id
+-- or spoofing messages.sender_id / moving messages between chats).
+CREATE OR REPLACE FUNCTION public.prevent_owner_column_change()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_col text := TG_ARGV[0];
+BEGIN
+  IF COALESCE(auth.role(), '') = 'service_role'
+     OR current_setting('request.jwt.claims', true) IS NULL THEN
+    RETURN NEW;
+  END IF;
+
+  IF (to_jsonb(NEW) ->> v_col) IS DISTINCT FROM (to_jsonb(OLD) ->> v_col) THEN
+    RAISE EXCEPTION 'Cannot reassign ownership column %', v_col
+      USING ERRCODE = '42501';
+  END IF;
+  RETURN NEW;
+END;
+$$;
 
 -- ============================================================================
 -- 3. CONSOLIDATE & LOCK DOWN RLS ON ALL 19 PUBLIC TABLES
@@ -336,16 +384,31 @@ CREATE POLICY messages_update_member
   USING (public.is_chat_member(chat_id))
   WITH CHECK (public.is_chat_member(chat_id));
 
+DROP TRIGGER IF EXISTS trg_messages_lock_chat_id ON public.messages;
+CREATE TRIGGER trg_messages_lock_chat_id
+  BEFORE UPDATE ON public.messages
+  FOR EACH ROW
+  EXECUTE FUNCTION public.prevent_owner_column_change('chat_id');
+
+DROP TRIGGER IF EXISTS trg_messages_lock_sender_id ON public.messages;
+CREATE TRIGGER trg_messages_lock_sender_id
+  BEFORE UPDATE ON public.messages
+  FOR EACH ROW
+  EXECUTE FUNCTION public.prevent_owner_column_change('sender_id');
+
 -- 3.6 public.user_locations & public.locations
 ALTER TABLE public.user_locations ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "Linked caregiver can view location" ON public.user_locations;
 DROP POLICY IF EXISTS "User updates own location" ON public.user_locations;
 DROP POLICY IF EXISTS user_locations_select ON public.user_locations;
 DROP POLICY IF EXISTS user_locations_upsert ON public.user_locations;
+DROP POLICY IF EXISTS user_locations_select_own_or_linked ON public.user_locations;
+DROP POLICY IF EXISTS user_locations_insert_own ON public.user_locations;
+DROP POLICY IF EXISTS user_locations_update_own ON public.user_locations;
 
 CREATE POLICY user_locations_select_own_or_linked
   ON public.user_locations FOR SELECT TO authenticated
-  USING (auth.uid() = user_id OR public.is_linked(user_id));
+  USING (auth.uid() = user_id OR public.is_linked_caregiver(user_id));
 
 CREATE POLICY user_locations_insert_own
   ON public.user_locations FOR INSERT TO authenticated
@@ -356,12 +419,21 @@ CREATE POLICY user_locations_update_own
   USING (auth.uid() = user_id)
   WITH CHECK (auth.uid() = user_id);
 
+DROP TRIGGER IF EXISTS trg_user_locations_lock_owner ON public.user_locations;
+CREATE TRIGGER trg_user_locations_lock_owner
+  BEFORE UPDATE ON public.user_locations
+  FOR EACH ROW
+  EXECUTE FUNCTION public.prevent_owner_column_change('user_id');
+
 ALTER TABLE public.locations ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS locations_all ON public.locations;
+DROP POLICY IF EXISTS locations_select_own_or_linked ON public.locations;
+DROP POLICY IF EXISTS locations_write_own ON public.locations;
+DROP POLICY IF EXISTS locations_update_own ON public.locations;
 
 CREATE POLICY locations_select_own_or_linked
   ON public.locations FOR SELECT TO authenticated
-  USING (auth.uid() = user_id OR public.is_linked(user_id));
+  USING (auth.uid() = user_id OR public.is_linked_caregiver(user_id));
 
 CREATE POLICY locations_write_own
   ON public.locations FOR INSERT TO authenticated
@@ -372,28 +444,44 @@ CREATE POLICY locations_update_own
   USING (auth.uid() = user_id)
   WITH CHECK (auth.uid() = user_id);
 
+DROP TRIGGER IF EXISTS trg_locations_lock_owner ON public.locations;
+CREATE TRIGGER trg_locations_lock_owner
+  BEFORE UPDATE ON public.locations
+  FOR EACH ROW
+  EXECUTE FUNCTION public.prevent_owner_column_change('user_id');
+
 -- 3.7 public.geofences (receiver read; linked caregiver or receiver write)
 ALTER TABLE public.geofences ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "Linked caregiver can view geofence" ON public.geofences;
 DROP POLICY IF EXISTS "Receiver manages geofence" ON public.geofences;
 DROP POLICY IF EXISTS geofences_all ON public.geofences;
+DROP POLICY IF EXISTS geofences_select_own_or_linked ON public.geofences;
+DROP POLICY IF EXISTS geofences_insert_own_or_linked ON public.geofences;
+DROP POLICY IF EXISTS geofences_update_own_or_linked ON public.geofences;
+DROP POLICY IF EXISTS geofences_delete_own_or_linked ON public.geofences;
 
 CREATE POLICY geofences_select_own_or_linked
   ON public.geofences FOR SELECT TO authenticated
-  USING (auth.uid() = receiver_id OR public.is_linked(receiver_id));
+  USING (auth.uid() = receiver_id OR public.is_linked_caregiver(receiver_id));
 
 CREATE POLICY geofences_insert_own_or_linked
   ON public.geofences FOR INSERT TO authenticated
-  WITH CHECK (auth.uid() = receiver_id OR public.is_linked(receiver_id));
+  WITH CHECK (auth.uid() = receiver_id OR public.is_linked_caregiver(receiver_id));
 
 CREATE POLICY geofences_update_own_or_linked
   ON public.geofences FOR UPDATE TO authenticated
-  USING (auth.uid() = receiver_id OR public.is_linked(receiver_id))
-  WITH CHECK (auth.uid() = receiver_id OR public.is_linked(receiver_id));
+  USING (auth.uid() = receiver_id OR public.is_linked_caregiver(receiver_id))
+  WITH CHECK (auth.uid() = receiver_id OR public.is_linked_caregiver(receiver_id));
 
 CREATE POLICY geofences_delete_own_or_linked
   ON public.geofences FOR DELETE TO authenticated
-  USING (auth.uid() = receiver_id OR public.is_linked(receiver_id));
+  USING (auth.uid() = receiver_id OR public.is_linked_caregiver(receiver_id));
+
+DROP TRIGGER IF EXISTS trg_geofences_lock_owner ON public.geofences;
+CREATE TRIGGER trg_geofences_lock_owner
+  BEFORE UPDATE ON public.geofences
+  FOR EACH ROW
+  EXECUTE FUNCTION public.prevent_owner_column_change('receiver_id');
 
 -- 3.8 public.sos_alerts (owner inserts; owner or linked caregiver reads & updates handled)
 ALTER TABLE public.sos_alerts ENABLE ROW LEVEL SECURITY;
@@ -401,10 +489,13 @@ DROP POLICY IF EXISTS "Linked caregiver can view SOS" ON public.sos_alerts;
 DROP POLICY IF EXISTS "Receiver can insert own SOS" ON public.sos_alerts;
 DROP POLICY IF EXISTS "receiver can send sos" ON public.sos_alerts;
 DROP POLICY IF EXISTS sos_alerts_all ON public.sos_alerts;
+DROP POLICY IF EXISTS sos_alerts_select_own_or_linked ON public.sos_alerts;
+DROP POLICY IF EXISTS sos_alerts_insert_own ON public.sos_alerts;
+DROP POLICY IF EXISTS sos_alerts_update_own_or_linked ON public.sos_alerts;
 
 CREATE POLICY sos_alerts_select_own_or_linked
   ON public.sos_alerts FOR SELECT TO authenticated
-  USING (auth.uid() = user_id OR public.is_linked(user_id));
+  USING (auth.uid() = user_id OR public.is_linked_caregiver(user_id));
 
 CREATE POLICY sos_alerts_insert_own
   ON public.sos_alerts FOR INSERT TO authenticated
@@ -412,8 +503,14 @@ CREATE POLICY sos_alerts_insert_own
 
 CREATE POLICY sos_alerts_update_own_or_linked
   ON public.sos_alerts FOR UPDATE TO authenticated
-  USING (auth.uid() = user_id OR public.is_linked(user_id))
-  WITH CHECK (auth.uid() = user_id OR public.is_linked(user_id));
+  USING (auth.uid() = user_id OR public.is_linked_caregiver(user_id))
+  WITH CHECK (auth.uid() = user_id OR public.is_linked_caregiver(user_id));
+
+DROP TRIGGER IF EXISTS trg_sos_alerts_lock_owner ON public.sos_alerts;
+CREATE TRIGGER trg_sos_alerts_lock_owner
+  BEFORE UPDATE ON public.sos_alerts
+  FOR EACH ROW
+  EXECUTE FUNCTION public.prevent_owner_column_change('user_id');
 
 -- 3.9 public.device_status, mood_tracking, steps_data, health_vitals
 ALTER TABLE public.device_status ENABLE ROW LEVEL SECURITY;
@@ -421,10 +518,13 @@ DROP POLICY IF EXISTS device_status_all ON public.device_status;
 DROP POLICY IF EXISTS device_status_insert ON public.device_status;
 DROP POLICY IF EXISTS device_status_select ON public.device_status;
 DROP POLICY IF EXISTS device_status_update ON public.device_status;
+DROP POLICY IF EXISTS device_status_select_own_or_linked ON public.device_status;
+DROP POLICY IF EXISTS device_status_insert_own ON public.device_status;
+DROP POLICY IF EXISTS device_status_update_own ON public.device_status;
 
 CREATE POLICY device_status_select_own_or_linked
   ON public.device_status FOR SELECT TO authenticated
-  USING (auth.uid() = user_id OR public.is_linked(user_id));
+  USING (auth.uid() = user_id OR public.is_linked_caregiver(user_id));
 CREATE POLICY device_status_insert_own
   ON public.device_status FOR INSERT TO authenticated
   WITH CHECK (auth.uid() = user_id);
@@ -432,15 +532,24 @@ CREATE POLICY device_status_update_own
   ON public.device_status FOR UPDATE TO authenticated
   USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
 
+DROP TRIGGER IF EXISTS trg_device_status_lock_owner ON public.device_status;
+CREATE TRIGGER trg_device_status_lock_owner
+  BEFORE UPDATE ON public.device_status
+  FOR EACH ROW
+  EXECUTE FUNCTION public.prevent_owner_column_change('user_id');
+
 ALTER TABLE public.mood_tracking ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS mood_insert ON public.mood_tracking;
 DROP POLICY IF EXISTS mood_select ON public.mood_tracking;
 DROP POLICY IF EXISTS mood_tracking_all ON public.mood_tracking;
 DROP POLICY IF EXISTS mood_update ON public.mood_tracking;
+DROP POLICY IF EXISTS mood_tracking_select_own_or_linked ON public.mood_tracking;
+DROP POLICY IF EXISTS mood_tracking_insert_own ON public.mood_tracking;
+DROP POLICY IF EXISTS mood_tracking_update_own ON public.mood_tracking;
 
 CREATE POLICY mood_tracking_select_own_or_linked
   ON public.mood_tracking FOR SELECT TO authenticated
-  USING (auth.uid() = user_id OR public.is_linked(user_id));
+  USING (auth.uid() = user_id OR public.is_linked_caregiver(user_id));
 CREATE POLICY mood_tracking_insert_own
   ON public.mood_tracking FOR INSERT TO authenticated
   WITH CHECK (auth.uid() = user_id);
@@ -448,12 +557,21 @@ CREATE POLICY mood_tracking_update_own
   ON public.mood_tracking FOR UPDATE TO authenticated
   USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
 
+DROP TRIGGER IF EXISTS trg_mood_tracking_lock_owner ON public.mood_tracking;
+CREATE TRIGGER trg_mood_tracking_lock_owner
+  BEFORE UPDATE ON public.mood_tracking
+  FOR EACH ROW
+  EXECUTE FUNCTION public.prevent_owner_column_change('user_id');
+
 ALTER TABLE public.steps_data ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS steps_data_all ON public.steps_data;
+DROP POLICY IF EXISTS steps_data_select_own_or_linked ON public.steps_data;
+DROP POLICY IF EXISTS steps_data_insert_own ON public.steps_data;
+DROP POLICY IF EXISTS steps_data_update_own ON public.steps_data;
 
 CREATE POLICY steps_data_select_own_or_linked
   ON public.steps_data FOR SELECT TO authenticated
-  USING (auth.uid() = user_id OR public.is_linked(user_id));
+  USING (auth.uid() = user_id OR public.is_linked_caregiver(user_id));
 CREATE POLICY steps_data_insert_own
   ON public.steps_data FOR INSERT TO authenticated
   WITH CHECK (auth.uid() = user_id);
@@ -461,20 +579,35 @@ CREATE POLICY steps_data_update_own
   ON public.steps_data FOR UPDATE TO authenticated
   USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
 
+DROP TRIGGER IF EXISTS trg_steps_data_lock_owner ON public.steps_data;
+CREATE TRIGGER trg_steps_data_lock_owner
+  BEFORE UPDATE ON public.steps_data
+  FOR EACH ROW
+  EXECUTE FUNCTION public.prevent_owner_column_change('user_id');
+
 ALTER TABLE public.health_vitals ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "Linked caregiver can view vitals" ON public.health_vitals;
 DROP POLICY IF EXISTS "Owner can manage vitals" ON public.health_vitals;
 DROP POLICY IF EXISTS health_vitals_all ON public.health_vitals;
+DROP POLICY IF EXISTS health_vitals_select_own_or_linked ON public.health_vitals;
+DROP POLICY IF EXISTS health_vitals_insert_own ON public.health_vitals;
+DROP POLICY IF EXISTS health_vitals_update_own ON public.health_vitals;
 
 CREATE POLICY health_vitals_select_own_or_linked
   ON public.health_vitals FOR SELECT TO authenticated
-  USING (auth.uid() = user_id OR public.is_linked(user_id));
+  USING (auth.uid() = user_id OR public.is_linked_caregiver(user_id));
 CREATE POLICY health_vitals_insert_own
   ON public.health_vitals FOR INSERT TO authenticated
   WITH CHECK (auth.uid() = user_id);
 CREATE POLICY health_vitals_update_own
   ON public.health_vitals FOR UPDATE TO authenticated
   USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+
+DROP TRIGGER IF EXISTS trg_health_vitals_lock_owner ON public.health_vitals;
+CREATE TRIGGER trg_health_vitals_lock_owner
+  BEFORE UPDATE ON public.health_vitals
+  FOR EACH ROW
+  EXECUTE FUNCTION public.prevent_owner_column_change('user_id');
 
 -- 3.10 public.tasks, task_completions, events, appointments, alarm_instances
 ALTER TABLE public.tasks ENABLE ROW LEVEL SECURITY;
@@ -484,83 +617,122 @@ DROP POLICY IF EXISTS tasks_delete ON public.tasks;
 DROP POLICY IF EXISTS tasks_insert ON public.tasks;
 DROP POLICY IF EXISTS tasks_select ON public.tasks;
 DROP POLICY IF EXISTS tasks_update ON public.tasks;
+DROP POLICY IF EXISTS tasks_select_own_or_linked ON public.tasks;
+DROP POLICY IF EXISTS tasks_insert_own_or_linked ON public.tasks;
+DROP POLICY IF EXISTS tasks_update_own_or_linked ON public.tasks;
+DROP POLICY IF EXISTS tasks_delete_own_or_linked ON public.tasks;
 
 CREATE POLICY tasks_select_own_or_linked
   ON public.tasks FOR SELECT TO authenticated
-  USING (receiver_id = auth.uid() OR public.is_linked(receiver_id));
+  USING (receiver_id = auth.uid() OR public.is_linked_caregiver(receiver_id));
 CREATE POLICY tasks_insert_own_or_linked
   ON public.tasks FOR INSERT TO authenticated
-  WITH CHECK (receiver_id = auth.uid() OR public.is_linked(receiver_id));
+  WITH CHECK (receiver_id = auth.uid() OR public.is_linked_caregiver(receiver_id));
 CREATE POLICY tasks_update_own_or_linked
   ON public.tasks FOR UPDATE TO authenticated
-  USING (receiver_id = auth.uid() OR public.is_linked(receiver_id))
-  WITH CHECK (receiver_id = auth.uid() OR public.is_linked(receiver_id));
+  USING (receiver_id = auth.uid() OR public.is_linked_caregiver(receiver_id))
+  WITH CHECK (receiver_id = auth.uid() OR public.is_linked_caregiver(receiver_id));
 CREATE POLICY tasks_delete_own_or_linked
   ON public.tasks FOR DELETE TO authenticated
-  USING (receiver_id = auth.uid() OR public.is_linked(receiver_id));
+  USING (receiver_id = auth.uid() OR public.is_linked_caregiver(receiver_id));
+
+DROP TRIGGER IF EXISTS trg_tasks_lock_owner ON public.tasks;
+CREATE TRIGGER trg_tasks_lock_owner
+  BEFORE UPDATE ON public.tasks
+  FOR EACH ROW
+  EXECUTE FUNCTION public.prevent_owner_column_change('receiver_id');
 
 ALTER TABLE public.task_completions ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS task_completions_all ON public.task_completions;
+DROP POLICY IF EXISTS task_completions_own_or_linked ON public.task_completions;
 
 CREATE POLICY task_completions_own_or_linked
   ON public.task_completions FOR ALL TO authenticated
   USING (EXISTS (
     SELECT 1 FROM public.tasks t
     WHERE t.id = task_completions.task_id
-      AND (t.receiver_id = auth.uid() OR public.is_linked(t.receiver_id))
+      AND (t.receiver_id = auth.uid() OR public.is_linked_caregiver(t.receiver_id))
   ))
   WITH CHECK (EXISTS (
     SELECT 1 FROM public.tasks t
     WHERE t.id = task_completions.task_id
-      AND (t.receiver_id = auth.uid() OR public.is_linked(t.receiver_id))
+      AND (t.receiver_id = auth.uid() OR public.is_linked_caregiver(t.receiver_id))
   ));
 
 ALTER TABLE public.events ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "Receiver and linked caregiver can access events" ON public.events;
 DROP POLICY IF EXISTS events_all ON public.events;
+DROP POLICY IF EXISTS events_select_own_or_linked ON public.events;
+DROP POLICY IF EXISTS events_insert_own_or_linked ON public.events;
+DROP POLICY IF EXISTS events_update_own_or_linked ON public.events;
+DROP POLICY IF EXISTS events_delete_own_or_linked ON public.events;
 
 CREATE POLICY events_select_own_or_linked
   ON public.events FOR SELECT TO authenticated
-  USING (receiver_id = auth.uid() OR public.is_linked(receiver_id));
+  USING (receiver_id = auth.uid() OR public.is_linked_caregiver(receiver_id));
 CREATE POLICY events_insert_own_or_linked
   ON public.events FOR INSERT TO authenticated
-  WITH CHECK (receiver_id = auth.uid() OR public.is_linked(receiver_id));
+  WITH CHECK (receiver_id = auth.uid() OR public.is_linked_caregiver(receiver_id));
 CREATE POLICY events_update_own_or_linked
   ON public.events FOR UPDATE TO authenticated
-  USING (receiver_id = auth.uid() OR public.is_linked(receiver_id))
-  WITH CHECK (receiver_id = auth.uid() OR public.is_linked(receiver_id));
+  USING (receiver_id = auth.uid() OR public.is_linked_caregiver(receiver_id))
+  WITH CHECK (receiver_id = auth.uid() OR public.is_linked_caregiver(receiver_id));
 CREATE POLICY events_delete_own_or_linked
   ON public.events FOR DELETE TO authenticated
-  USING (receiver_id = auth.uid() OR public.is_linked(receiver_id));
+  USING (receiver_id = auth.uid() OR public.is_linked_caregiver(receiver_id));
+
+DROP TRIGGER IF EXISTS trg_events_lock_owner ON public.events;
+CREATE TRIGGER trg_events_lock_owner
+  BEFORE UPDATE ON public.events
+  FOR EACH ROW
+  EXECUTE FUNCTION public.prevent_owner_column_change('receiver_id');
 
 ALTER TABLE public.appointments ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "Linked caregiver can view appointments" ON public.appointments;
 DROP POLICY IF EXISTS "Owner manages appointments" ON public.appointments;
 DROP POLICY IF EXISTS appointments_all ON public.appointments;
+DROP POLICY IF EXISTS appointments_own_or_linked ON public.appointments;
 
 CREATE POLICY appointments_own_or_linked
   ON public.appointments FOR ALL TO authenticated
-  USING (user_id = auth.uid() OR public.is_linked(user_id))
-  WITH CHECK (user_id = auth.uid() OR public.is_linked(user_id));
+  USING (user_id = auth.uid() OR public.is_linked_caregiver(user_id))
+  WITH CHECK (user_id = auth.uid() OR public.is_linked_caregiver(user_id));
+
+DROP TRIGGER IF EXISTS trg_appointments_lock_owner ON public.appointments;
+CREATE TRIGGER trg_appointments_lock_owner
+  BEFORE UPDATE ON public.appointments
+  FOR EACH ROW
+  EXECUTE FUNCTION public.prevent_owner_column_change('user_id');
 
 ALTER TABLE public.alarm_instances ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "Linked caregiver can view alarms" ON public.alarm_instances;
 DROP POLICY IF EXISTS "Receiver owns alarm instances" ON public.alarm_instances;
 DROP POLICY IF EXISTS alarm_instances_all ON public.alarm_instances;
+DROP POLICY IF EXISTS alarm_instances_select_own_or_linked ON public.alarm_instances;
+DROP POLICY IF EXISTS alarm_instances_insert_own_or_linked ON public.alarm_instances;
+DROP POLICY IF EXISTS alarm_instances_update_own_or_linked ON public.alarm_instances;
+DROP POLICY IF EXISTS alarm_instances_delete_own_or_linked ON public.alarm_instances;
 
+-- Strictly require active care_links row; do NOT allow former caregiver_id after unlink.
 CREATE POLICY alarm_instances_select_own_or_linked
   ON public.alarm_instances FOR SELECT TO authenticated
-  USING (receiver_id = auth.uid() OR caregiver_id = auth.uid() OR public.is_linked(receiver_id));
+  USING (receiver_id = auth.uid() OR public.is_linked_caregiver(receiver_id));
 CREATE POLICY alarm_instances_insert_own_or_linked
   ON public.alarm_instances FOR INSERT TO authenticated
-  WITH CHECK (receiver_id = auth.uid() OR public.is_linked(receiver_id));
+  WITH CHECK (receiver_id = auth.uid() OR public.is_linked_caregiver(receiver_id));
 CREATE POLICY alarm_instances_update_own_or_linked
   ON public.alarm_instances FOR UPDATE TO authenticated
-  USING (receiver_id = auth.uid() OR caregiver_id = auth.uid() OR public.is_linked(receiver_id))
-  WITH CHECK (receiver_id = auth.uid() OR caregiver_id = auth.uid() OR public.is_linked(receiver_id));
+  USING (receiver_id = auth.uid() OR public.is_linked_caregiver(receiver_id))
+  WITH CHECK (receiver_id = auth.uid() OR public.is_linked_caregiver(receiver_id));
 CREATE POLICY alarm_instances_delete_own_or_linked
   ON public.alarm_instances FOR DELETE TO authenticated
-  USING (receiver_id = auth.uid() OR public.is_linked(receiver_id));
+  USING (receiver_id = auth.uid() OR public.is_linked_caregiver(receiver_id));
+
+DROP TRIGGER IF EXISTS trg_alarm_instances_lock_owner ON public.alarm_instances;
+CREATE TRIGGER trg_alarm_instances_lock_owner
+  BEFORE UPDATE ON public.alarm_instances
+  FOR EACH ROW
+  EXECUTE FUNCTION public.prevent_owner_column_change('receiver_id');
 
 -- ============================================================================
 -- 4. HELPER RPCS FOR INVITE/CONSENT UI & ALARM RETRY (F-020, F-023)
@@ -595,7 +767,154 @@ $$;
 REVOKE ALL ON FUNCTION public.get_pending_care_link_consents() FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.get_pending_care_link_consents() TO authenticated, service_role;
 
--- Hide receiver_id from pre-consent redeem response and prune old attempts
+-- Hide receiver_id from pre-consent redeem response and prune stale attempts (F-020).
+-- Must DROP first because RETURNS TABLE column list changed vs Phase 1 migration.
+-- Verified client callers (care_link_controller.dart, linked_users_controller.dart)
+-- read only `ok` and `error_message`.
+DROP FUNCTION IF EXISTS public.request_care_link_with_invite(text);
+CREATE FUNCTION public.request_care_link_with_invite(
+  p_code text
+)
+RETURNS TABLE (
+  ok boolean,
+  consent_id uuid,
+  status text,
+  expires_at timestamptz,
+  error_message text
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions, pg_temp
+AS $$
+DECLARE
+  v_uid uuid := auth.uid();
+  v_role text;
+  v_failed_recent int;
+  v_normalized text := upper(regexp_replace(COALESCE(p_code, ''), '[^A-Za-z0-9]', '', 'g'));
+  v_hash text;
+  v_invite public.care_link_invites%ROWTYPE;
+  v_consent_id uuid;
+  v_consent_expires timestamptz := now() + INTERVAL '24 hours';
+BEGIN
+  IF v_uid IS NULL THEN
+    RAISE EXCEPTION 'Authentication required'
+      USING ERRCODE = '42501';
+  END IF;
+
+  SELECT role INTO v_role FROM public.users WHERE id = v_uid;
+  IF v_role IS DISTINCT FROM 'caregiver' THEN
+    RAISE EXCEPTION 'Only caregivers can redeem care link invites'
+      USING ERRCODE = '42501';
+  END IF;
+
+  -- Opportunistic bounded retention cleanup for redeem attempt logs (>7 days)
+  DELETE FROM public.care_link_redeem_attempts
+  WHERE attempted_at < now() - INTERVAL '7 days';
+
+  SELECT count(*) INTO v_failed_recent
+  FROM public.care_link_redeem_attempts
+  WHERE caller_id = v_uid
+    AND succeeded = false
+    AND attempted_at >= now() - INTERVAL '15 minutes';
+
+  IF v_failed_recent >= 10 THEN
+    RETURN QUERY SELECT false, NULL::uuid, NULL::text, NULL::timestamptz,
+      'Too many failed attempts. Please try again later.'::text;
+    RETURN;
+  END IF;
+
+  IF length(v_normalized) <> 12 THEN
+    INSERT INTO public.care_link_redeem_attempts (caller_id, succeeded) VALUES (v_uid, false);
+    RETURN QUERY SELECT false, NULL::uuid, NULL::text, NULL::timestamptz,
+      'Invalid invite code.'::text;
+    RETURN;
+  END IF;
+
+  v_hash := encode(digest(v_normalized, 'sha256'), 'hex');
+
+  SELECT * INTO v_invite
+  FROM public.care_link_invites i
+  WHERE i.code_hash = v_hash
+  FOR UPDATE;
+
+  IF NOT FOUND OR v_invite.status <> 'pending' OR v_invite.expires_at <= now()
+     OR v_invite.uses_count >= v_invite.max_uses THEN
+    IF FOUND AND v_invite.status = 'pending' AND v_invite.expires_at <= now() THEN
+      UPDATE public.care_link_invites SET status = 'expired' WHERE id = v_invite.id;
+    END IF;
+    INSERT INTO public.care_link_redeem_attempts (caller_id, succeeded) VALUES (v_uid, false);
+    RETURN QUERY SELECT false, NULL::uuid, NULL::text, NULL::timestamptz,
+      'Invalid or expired invite code.'::text;
+    RETURN;
+  END IF;
+
+  IF v_invite.receiver_id = v_uid THEN
+    INSERT INTO public.care_link_redeem_attempts (caller_id, succeeded) VALUES (v_uid, false);
+    RETURN QUERY SELECT false, NULL::uuid, NULL::text, NULL::timestamptz,
+      'You cannot link to yourself.'::text;
+    RETURN;
+  END IF;
+
+  IF EXISTS (
+    SELECT 1 FROM public.care_links cl
+    WHERE cl.caregiver_id = v_uid AND cl.receiver_id = v_invite.receiver_id
+  ) THEN
+    RETURN QUERY SELECT false, NULL::uuid, NULL::text, NULL::timestamptz,
+      'You are already linked with this care receiver.'::text;
+    RETURN;
+  END IF;
+
+  UPDATE public.care_link_consents
+  SET status = 'expired'
+  WHERE caregiver_id = v_uid
+    AND receiver_id = v_invite.receiver_id
+    AND status = 'pending'
+    AND expires_at <= now();
+
+  IF EXISTS (
+    SELECT 1 FROM public.care_link_consents c
+    WHERE c.caregiver_id = v_uid
+      AND c.receiver_id = v_invite.receiver_id
+      AND c.status = 'pending'
+  ) THEN
+    RETURN QUERY SELECT false, NULL::uuid, NULL::text, NULL::timestamptz,
+      'A link request is already pending approval.'::text;
+    RETURN;
+  END IF;
+
+  UPDATE public.care_link_invites
+  SET uses_count = uses_count + 1,
+      status = CASE WHEN uses_count + 1 >= max_uses THEN 'redeemed' ELSE 'pending' END,
+      redeemed_by = v_uid,
+      redeemed_at = now()
+  WHERE id = v_invite.id;
+
+  INSERT INTO public.care_link_consents (
+    invite_id,
+    receiver_id,
+    caregiver_id,
+    status,
+    expires_at
+  )
+  VALUES (
+    v_invite.id,
+    v_invite.receiver_id,
+    v_uid,
+    'pending',
+    v_consent_expires
+  )
+  RETURNING id INTO v_consent_id;
+
+  INSERT INTO public.care_link_redeem_attempts (caller_id, succeeded) VALUES (v_uid, true);
+
+  RETURN QUERY SELECT true, v_consent_id, 'pending'::text, v_consent_expires, NULL::text;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.request_care_link_with_invite(text) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.request_care_link_with_invite(text) TO authenticated, service_role;
+
+-- Release failed alarm claims back for bounded retry in trigger-alarms (F-023)
 CREATE OR REPLACE FUNCTION public.release_failed_alarm(
   p_alarm_id text,
   p_kind text
@@ -638,7 +957,7 @@ BEGIN
         AND substring(realtime.topic() FROM 10) ~ '^[0-9a-fA-F-]{36}$'
         AND (
           substring(realtime.topic() FROM 10)::uuid = auth.uid()
-          OR public.is_linked(substring(realtime.topic() FROM 10)::uuid)
+          OR public.is_linked_caregiver(substring(realtime.topic() FROM 10)::uuid)
         )
       );
 

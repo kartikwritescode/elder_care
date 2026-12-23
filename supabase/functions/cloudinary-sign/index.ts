@@ -2,6 +2,7 @@ import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { extractBearerToken } from "../_shared/auth.ts";
 import { handleCorsPreflight, jsonResponse } from "../_shared/cors.ts";
+import { logStructured, sendOpsAlert } from "../_shared/logger.ts";
 
 // ============================================================================
 // Cloudinary Signed Request Edge Function (EL-001)
@@ -138,8 +139,13 @@ export function createCloudinarySignHandler(deps: CloudinarySignDeps) {
     let user: { id: string } | null = null;
     try {
       user = await deps.verifyUser(token);
-    } catch (err) {
-      console.error("cloudinary-sign: token verification error:", err);
+    } catch {
+      logStructured({
+        fn: "cloudinary-sign",
+        event: "token_verification_error",
+        level: "warn",
+        status: 401,
+      });
       return jsonResponse({ error: "Unauthorized" }, 401);
     }
 
@@ -149,7 +155,18 @@ export function createCloudinarySignHandler(deps: CloudinarySignDeps) {
 
     const config = deps.getConfig();
     if (!config) {
-      console.error("cloudinary-sign: missing server configuration");
+      logStructured({
+        fn: "cloudinary-sign",
+        event: "missing_server_config",
+        level: "error",
+        status: 500,
+      });
+      await sendOpsAlert({
+        fn: "cloudinary-sign",
+        severity: "critical",
+        event: "missing_server_config",
+        summary: "Cloudinary signing secrets are missing",
+      });
       return jsonResponse({ error: "Service unavailable" }, 500);
     }
 
@@ -255,8 +272,13 @@ export function createCloudinarySignHandler(deps: CloudinarySignDeps) {
       }
 
       return jsonResponse({ error: "Unsupported action" }, 400);
-    } catch (err) {
-      console.error("cloudinary-sign: internal error:", err);
+    } catch {
+      logStructured({
+        fn: "cloudinary-sign",
+        event: "internal_error",
+        level: "error",
+        status: 500,
+      });
       return jsonResponse({ error: "Internal server error" }, 500);
     }
   };

@@ -236,3 +236,35 @@ Deno.test("send-fcm: returns 413 on oversized raw body", async () => {
   );
   assertEquals(res.status, 413);
 });
+
+Deno.test("send-fcm: sends sos as data-only with 300s TTL", async () => {
+  let capturedNotification: unknown = "unset";
+  let capturedTtl: string | undefined;
+  const handler = makeHandler({
+    getCareLinkRelation: async () => ({
+      isCaregiverToReceiver: false,
+      isReceiverToCaregiver: true,
+    }),
+    sendFcm: async (params) => {
+      capturedNotification = params.notification;
+      capturedTtl = params.ttl;
+    },
+  });
+  const res = await handler(
+    new Request("http://localhost/send-fcm", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer valid-jwt",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        receiverId: TARGET_ID,
+        data: { type: "sos", title: "EMERGENCY SOS", body: "Help" },
+        notification: { title: "EMERGENCY SOS", body: "Help" },
+      }),
+    }),
+  );
+  assertEquals(res.status, 200);
+  assertEquals(capturedNotification, undefined);
+  assertEquals(capturedTtl, "300s");
+});
