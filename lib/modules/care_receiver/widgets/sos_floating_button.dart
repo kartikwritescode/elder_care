@@ -4,6 +4,7 @@ import 'package:google_fonts/google_fonts.dart';
 import '../../../app/widgets/eldercare_loaders.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../../../app/utils/app_snackbar.dart';
 import '../../../app/utils/user_error_messages.dart';
 import '../../../core/config/app_config.dart';
 import '../controllers/carereceiver_dashboard_controller.dart';
@@ -17,7 +18,7 @@ class SOSFab extends StatelessWidget {
     try {
       await launchUrl(uri);
     } catch (_) {
-      Get.snackbar(
+      AppSnackbar.show(
         'Dial ${AppConfig.emergencyNumber}',
         'Please call emergency services (${AppConfig.emergencyNumber}) from your phone dialer.',
         snackPosition: SnackPosition.BOTTOM,

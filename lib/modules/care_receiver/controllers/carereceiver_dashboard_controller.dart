@@ -10,6 +10,7 @@ import 'package:intl/intl.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import '../../../app/utils/app_snackbar.dart';
 import '../../../app/utils/constants.dart';
 import '../../../app/utils/user_error_messages.dart';
 import '../../../core/config/app_config.dart';
@@ -103,6 +104,10 @@ class ReceiverDashboardController extends GetxController {
   final RxBool locationIsApproximateOnly = false.obs;
 
   bool _isAppInForeground = true;
+  bool _isResuming = false;
+  DateTime? _lastResumeAt;
+  static const Duration resumeCooldown = Duration(seconds: 3);
+  Future<void>? _geofenceSyncInFlight;
   TrackingMode _trackingMode = TrackingMode.moving;
   int _stationaryStreak = 0;
   final AdaptiveTrackingConfig trackingConfig = AdaptiveLocationPolicy.defaultConfig;
@@ -206,37 +211,75 @@ class ReceiverDashboardController extends GetxController {
     });
   }
 
-  Future<void> onAppResumed() async {
+  /// Returns true when a resume sync should proceed (not already in flight
+  /// and past [cooldown] since the previous resume started).
+  @visibleForTesting
+  static bool shouldRunResume({
+    required bool isResuming,
+    required DateTime? lastResumeAt,
+    required DateTime now,
+    Duration cooldown = resumeCooldown,
+    bool force = false,
+  }) {
+    if (isResuming) return false;
+    if (force || lastResumeAt == null) return true;
+    return now.difference(lastResumeAt) >= cooldown;
+  }
+
+  Future<void> onAppResumed({bool force = false}) async {
     if (isClosed) return;
     _isAppInForeground = true;
-    await _syncNativeAuthContext();
-    await _flushPendingGeofenceEvents();
-    await reconcilePendingTakenAlarms();
-    final uid = supabase.auth.currentUser?.id;
-    if (uid != null && uid.isNotEmpty) {
-      unawaited(AlarmSyncService.checkAndReportAlarmReadiness(supabase: supabase, userId: uid));
-      unawaited(AlarmSyncService.syncAllAlarmsToDevice(userId: uid, supabase: supabase));
+    final now = DateTime.now();
+    if (!shouldRunResume(
+      isResuming: _isResuming,
+      lastResumeAt: _lastResumeAt,
+      now: now,
+      force: force,
+    )) {
+      debugPrint("⏭️ Skipping duplicate onAppResumed()");
+      return;
     }
-    // Force fresh geofence fetch on resume so remote edits/deletes take effect immediately.
-    _cachedGeofence = null;
-    _geofenceCachedAt = null;
-    await _syncNativeGeofenceFromCacheOrServer();
-    if (_locationStarted) {
-      _scheduleNextLocationTick();
-      unawaited(_sendLocationOnce());
-    } else {
-      // Retry automatically after user returns from GPS/permission settings.
-      unawaited(startAutomaticLocationSharing(interactive: false));
-    }
-    if (_stepsStarted) {
-      _startStepSyncTimer();
-      unawaited(_fetchTodaySteps());
-    } else {
-      unawaited(startStepTracking());
+
+    _isResuming = true;
+    _lastResumeAt = now;
+    try {
+      await _syncNativeAuthContext();
+      await _flushPendingGeofenceEvents();
+      await reconcilePendingTakenAlarms();
+      final uid = supabase.auth.currentUser?.id;
+      if (uid != null && uid.isNotEmpty) {
+        unawaited(AlarmSyncService.checkAndReportAlarmReadiness(supabase: supabase, userId: uid));
+        unawaited(AlarmSyncService.syncAllAlarmsToDevice(userId: uid, supabase: supabase));
+      }
+      if (!isSharingPaused.value && hasTrackingConsent.value) {
+        if (_locationStarted) {
+          // Force fresh geofence fetch on resume so remote edits/deletes take effect immediately.
+          _cachedGeofence = null;
+          _geofenceCachedAt = null;
+          await _syncNativeGeofenceFromCacheOrServer();
+          _scheduleNextLocationTick();
+          unawaited(_sendLocationOnce());
+        } else {
+          // Retry automatically after user returns from GPS/permission settings;
+          // startAutomaticLocationSharing() handles geofence sync itself.
+          _cachedGeofence = null;
+          _geofenceCachedAt = null;
+          unawaited(startAutomaticLocationSharing(interactive: false));
+        }
+      }
+      if (_stepsStarted) {
+        _startStepSyncTimer();
+        unawaited(_fetchTodaySteps());
+      } else {
+        unawaited(startStepTracking());
+      }
+    } finally {
+      _isResuming = false;
     }
   }
 
   Future<void> onAppBackgrounded() async {
+    if (!_isAppInForeground) return;
     _isAppInForeground = false;
     // Pause UI-isolate timer when native Android geofencing owns background monitoring.
     if (_nativeGeofenceRegisteredWithBg) {
@@ -475,8 +518,21 @@ class ReceiverDashboardController extends GetxController {
     }
   }
 
-  Future<void> _syncNativeGeofenceFromCacheOrServer() async {
-    if (!NativeGeofenceService.isSupported) return;
+  Future<void> _syncNativeGeofenceFromCacheOrServer() {
+    if (!NativeGeofenceService.isSupported) return Future.value();
+    final inFlight = _geofenceSyncInFlight;
+    if (inFlight != null) return inFlight;
+
+    final future = _doSyncNativeGeofenceFromCacheOrServer();
+    _geofenceSyncInFlight = future;
+    return future.whenComplete(() {
+      if (identical(_geofenceSyncInFlight, future)) {
+        _geofenceSyncInFlight = null;
+      }
+    });
+  }
+
+  Future<void> _doSyncNativeGeofenceFromCacheOrServer() async {
     final user = supabase.auth.currentUser;
     if (user == null) return;
 
@@ -715,7 +771,7 @@ class ReceiverDashboardController extends GetxController {
       hasLocationIssue.value = false;
       locationStatusMessage.value = "Sharing paused by you";
       await NativeGeofenceService.removeGeofence();
-      Get.snackbar(
+      AppSnackbar.show(
         'Sharing Paused',
         'Location & Safe Zone sharing are paused. Tap Resume anytime.',
         snackPosition: SnackPosition.BOTTOM,
@@ -723,8 +779,7 @@ class ReceiverDashboardController extends GetxController {
     } else {
       locationStatusMessage.value = "Resuming sharing...";
       await startAutomaticLocationSharing();
-      await _syncNativeGeofenceFromCacheOrServer();
-      Get.snackbar(
+      AppSnackbar.show(
         'Sharing Resumed',
         'Location & Safe Zone sharing are active again.',
         snackPosition: SnackPosition.BOTTOM,
@@ -1845,27 +1900,43 @@ class ReceiverDashboardController extends GetxController {
 
       if (kDebugMode) debugPrint("📍 SOS location: $lat, $lng (valid=$hasLocation, cached=$usedLastKnown)");
 
-      await supabase.from('sos_alerts').insert({
-        'user_id': user.id,
-        'lat': lat,
-        'lng': lng,
-        'message': msg,
-        'handled': false,
-      });
+      final insertedRow = await supabase
+          .from('sos_alerts')
+          .insert({
+            'user_id': user.id,
+            'lat': lat,
+            'lng': lng,
+            'message': msg,
+            'handled': false,
+          })
+          .select('id')
+          .single();
+      final sosAlertId = insertedRow['id']?.toString() ?? '';
 
       // Notify ALL linked caregivers separately so FCM failure doesn't falsely report DB insert failure.
       try {
         final caregiverIds = await _getCaregiverIds();
         if (caregiverIds.isNotEmpty) {
+          final senderName = userName.value.trim();
+          final alertTitle = senderName.isNotEmpty
+              ? 'SOS from $senderName'
+              : 'EMERGENCY SOS';
+          final subject = senderName.isNotEmpty ? senderName : 'Receiver';
+          final alertBody = hasLocation
+              ? (usedLastKnown
+                  ? '$subject triggered an SOS alert (using cached location).'
+                  : '$subject has triggered an SOS alert!')
+              : '$subject triggered an SOS alert (location unavailable).';
           await _notifyAllCaregivers(
             caregiverIds: caregiverIds,
-            title: "EMERGENCY SOS",
-            body: hasLocation
-                ? (usedLastKnown
-                    ? "Receiver triggered an SOS alert (using cached location)."
-                    : "Receiver has triggered an SOS alert!")
-                : "Receiver triggered an SOS alert (location unavailable).",
+            title: alertTitle,
+            body: alertBody,
             type: "sos",
+            extraData: {
+              if (sosAlertId.isNotEmpty) 'sos_alert_id': sosAlertId,
+              if (senderName.isNotEmpty) 'receiver_name': senderName,
+              'has_location': hasLocation.toString(),
+            },
           );
         }
       } catch (fcmErr) {
@@ -1880,7 +1951,7 @@ class ReceiverDashboardController extends GetxController {
           ? "Alert sent to caregiver(s). For immediate emergencies, call ${AppConfig.emergencyNumber}."
           : "Alert sent (GPS unavailable). For immediate emergencies, call ${AppConfig.emergencyNumber}.";
       UserErrorMessages.announce(Get.context, 'SOS Request Sent. $sosMessage');
-      Get.snackbar(
+      AppSnackbar.show(
         "SOS Request Sent",
         sosMessage,
         backgroundColor: Colors.red.shade600,
@@ -1893,7 +1964,7 @@ class ReceiverDashboardController extends GetxController {
       final failMsg =
           "Could not send alert. Please call ${AppConfig.emergencyNumber} / emergency services directly.";
       UserErrorMessages.announce(Get.context, 'SOS Failed. $failMsg');
-      Get.snackbar(
+      AppSnackbar.show(
         "SOS Failed",
         failMsg,
         backgroundColor: Colors.red.shade700,
@@ -2016,7 +2087,7 @@ class ReceiverDashboardController extends GetxController {
       shouldShowMoodDialog.value = prevShowDialog;
       _lastMoodSubmissionTime = prevSubmissionTime;
       debugPrint("❌ Mood submit failed (rolled back): $e");
-      Get.snackbar(
+      AppSnackbar.show(
         "Could Not Save Mood",
         "Please check your connection and try again.",
         snackPosition: SnackPosition.BOTTOM,

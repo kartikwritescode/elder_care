@@ -1,3 +1,4 @@
+import '../../../app/utils/app_snackbar.dart';
 import '../../auth/controllers/auth_controller.dart';
 import '../../caregiver/controllers/care_link_controller.dart';
 import '../../dashboard/views/main_scaffold.dart';
@@ -137,7 +138,7 @@ class _CareIdDisplayScreenState extends State<CareIdDisplayScreen> {
                       ? null
                       : () {
                           Clipboard.setData(ClipboardData(text: invite.code));
-                          Get.snackbar("Copied!", "Invite code copied to clipboard.",
+                          AppSnackbar.show("Copied!", "Invite code copied to clipboard.",
                               snackPosition: SnackPosition.BOTTOM);
                         },
                   child: Card(

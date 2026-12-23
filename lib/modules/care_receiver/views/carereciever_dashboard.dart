@@ -5,6 +5,7 @@ import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
 
 import 'package:intl/intl.dart';
+import '../../../core/models/task_model.dart';
 import '../../../core/services/alarm_sync_service.dart';
 import '../../../app/widgets/eldercare_loaders.dart';
 import '../../../core/services/native_alarm_service.dart';
@@ -12,12 +13,28 @@ import '../../events/views/eventssection.dart';
 import '../../tasks/controllers/task_controller.dart';
 import '../../tasks/views/task_section.dart';
 import '../controllers/carereceiver_dashboard_controller.dart';
+import '../controllers/schedule_controller.dart';
 import '../widgets/context_strip.dart';
 import '../widgets/mood_dialog.dart';
 import '../widgets/reciever_status_chip.dart';
+import 'receiver_notifications_screen.dart';
 
 class ReceiverDashboardScreen extends StatefulWidget {
   const ReceiverDashboardScreen({super.key});
+
+  /// Counts pending tasks scheduled for [day] using the exact same visibility
+  /// and completion rules as the Schedule tab.
+  static int countPendingTasksForDay(List<TaskModel> tasks, DateTime day) {
+    final startOfDay = DateTime(day.year, day.month, day.day);
+    final dayKey = DateFormat('yyyy-MM-dd').format(startOfDay);
+    return tasks
+        .where(
+          (t) =>
+              ScheduleController.shouldAppearOnDay(t, startOfDay) &&
+              !t.isCompletedOnDate(dayKey),
+        )
+        .length;
+  }
 
   @override
   State<ReceiverDashboardScreen> createState() => _ReceiverDashboardScreenState();
@@ -83,11 +100,10 @@ class _ReceiverDashboardScreenState extends State<ReceiverDashboardScreen> {
     }
 
     if (Get.isRegistered<TaskController>()) {
-      final todayKey = DateFormat('yyyy-MM-dd').format(now);
-      final pendingTasks = Get.find<TaskController>()
-          .tasks
-          .where((t) => !t.isCompletedOnDate(todayKey))
-          .length;
+      final pendingTasks = ReceiverDashboardScreen.countPendingTasksForDay(
+        Get.find<TaskController>().tasks,
+        now,
+      );
       if (pendingTasks > 0) {
         items.add(
           ContextStripItem(
@@ -137,6 +153,11 @@ class _ReceiverDashboardScreenState extends State<ReceiverDashboardScreen> {
 
     final h = Get.height;
     final w = Get.width;
+    final rawBottomInset = MediaQuery.viewPaddingOf(context).bottom;
+    final bottomNavInset = rawBottomInset > 24 ? rawBottomInset : 0.0;
+    // Keep every task row (and its right-side checkmark) scrollable above both
+    // the floating bottom nav bar and the SOS FAB without moving the FAB.
+    final bottomScrollPadding = (h * 0.11) + bottomNavInset + 96.0;
 
     return Scaffold(
       backgroundColor: Colors.white,
@@ -164,7 +185,7 @@ class _ReceiverDashboardScreenState extends State<ReceiverDashboardScreen> {
               padding: EdgeInsets.only(
                 // horizontal: w * 0.01,
                 top: h * 0.04,
-                bottom: kBottomNavigationBarHeight * 0.2,
+                bottom: bottomScrollPadding,
               ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -581,7 +602,11 @@ class _ReceiverDashboardScreenState extends State<ReceiverDashboardScreen> {
                 tooltip: 'Notifications',
                 constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
                 onPressed: () {
-                  //todo implement notif screen
+                  Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => const ReceiverNotificationsScreen(),
+                    ),
+                  );
                 },
                 icon: const Icon(CupertinoIcons.bell),
               )

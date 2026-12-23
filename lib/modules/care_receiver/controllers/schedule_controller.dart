@@ -3,6 +3,7 @@ import 'package:get/get.dart';
 import 'package:intl/intl.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import '../../../app/utils/app_snackbar.dart';
 import '../../../../core/models/event_model.dart';
 import '../../../../core/models/task_model.dart';
 import '../../../../core/models/timeline_item.dart';
@@ -257,7 +258,7 @@ class ScheduleController extends GetxController {
         if (saved.repeatType == 'none' && saved.alarmEnabled) {
           await NativeAlarmService.cancel(saved.id!.toString());
         } else if (saved.repeatType != 'none') {
-          await NativeAlarmService.stopActiveAlarm(saved.id!.toString());
+          await NativeAlarmService.stopActiveAlarm(alarmId: saved.id!.toString());
         }
       }
 
@@ -301,7 +302,7 @@ class ScheduleController extends GetxController {
       }
 
       if (!deleted) {
-        Get.snackbar(
+        AppSnackbar.show(
           'Delete Failed',
           'Could not delete item. Please check your connection.',
           snackPosition: SnackPosition.BOTTOM,
