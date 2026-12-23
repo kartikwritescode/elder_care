@@ -2,6 +2,9 @@ import 'package:flutter/foundation.dart';
 import 'package:get/get.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import '../../modules/care_receiver/controllers/schedule_controller.dart';
+import '../../modules/events/controllers/events_controller.dart';
+import '../../modules/tasks/controllers/task_controller.dart';
 import '../models/event_model.dart';
 import '../models/task_model.dart';
 import '../repositories/event_repository.dart';
@@ -145,6 +148,10 @@ class AlarmSyncService {
 
   /// Reconciles all active tasks & upcoming events from Supabase into native AlarmManager.
   /// Fixes reinstall, new phone, Force Stop relaunch, and missed offline FCM pushes.
+  ///
+  /// When [notifyControllers] is true, immediately updates registered
+  /// `TaskController`, `EventsController`, and `ScheduleController` instances
+  /// from the fetched data so the UI stays fresh with zero duplicate queries.
   static Future<Map<String, int>> syncAllAlarmsToDevice({
     required String userId,
     SupabaseClient? supabase,
@@ -152,6 +159,8 @@ class AlarmSyncService {
     EventRepository? eventRepo,
     List<TaskModel>? tasksOverride,
     List<EventModel>? eventsOverride,
+    bool notifyControllers = true,
+    bool syncNativeAlarms = true,
   }) async {
     if (_isSyncingSchedules || userId.isEmpty) return const {};
     _isSyncingSchedules = true;
@@ -169,6 +178,23 @@ class AlarmSyncService {
           await resolvedTaskRepo.getTasks(userId, forceRemote: true);
       final events = eventsOverride ??
           await resolvedEventRepo.getEvents(userId, forceRemote: true);
+
+      final tasksFresh = tasksOverride != null || resolvedTaskRepo.lastError == null;
+      final eventsFresh = eventsOverride != null || resolvedEventRepo.lastError == null;
+
+      if (notifyControllers) {
+        _notifyScheduleControllers(
+          userId: userId,
+          tasks: tasks,
+          events: events,
+          tasksFresh: tasksFresh,
+          eventsFresh: eventsFresh,
+        );
+      }
+
+      if (!syncNativeAlarms) {
+        return const {'tasks': 0, 'events': 0};
+      }
 
       final now = DateTime.now();
       final snapshot = <Map<String, dynamic>>[];
@@ -225,34 +251,203 @@ class AlarmSyncService {
     }
   }
 
+  static void _notifyScheduleControllers({
+    required String userId,
+    required List<TaskModel> tasks,
+    required List<EventModel> events,
+    required bool tasksFresh,
+    required bool eventsFresh,
+  }) {
+    List<TaskModel> effectiveTasks = tasks;
+    List<EventModel> effectiveEvents = events;
+    bool didUpdateAny = false;
+
+    if (Get.isRegistered<TaskController>()) {
+      final taskCtrl = Get.find<TaskController>();
+      final matchesUser =
+          taskCtrl.currentReceiverId == null || taskCtrl.currentReceiverId == userId;
+      if (!taskCtrl.isClosed && matchesUser) {
+        if (tasksFresh) {
+          taskCtrl.currentReceiverId ??= userId;
+          taskCtrl.tasks.assignAll(tasks);
+          didUpdateAny = true;
+          debugPrint('📋 [AlarmSyncService] Updated TaskController (${tasks.length} tasks)');
+        } else {
+          effectiveTasks = taskCtrl.tasks.toList();
+        }
+      }
+    }
+
+    if (Get.isRegistered<EventsController>()) {
+      final eventsCtrl = Get.find<EventsController>();
+      final matchesUser =
+          eventsCtrl.currentReceiverId == null || eventsCtrl.currentReceiverId == userId;
+      if (!eventsCtrl.isClosed && matchesUser) {
+        if (eventsFresh) {
+          eventsCtrl.currentReceiverId ??= userId;
+          eventsCtrl.events.assignAll(events);
+          didUpdateAny = true;
+          debugPrint('📅 [AlarmSyncService] Updated EventsController (${events.length} events)');
+        } else {
+          effectiveEvents = eventsCtrl.events.toList();
+        }
+      }
+    }
+
+    if (didUpdateAny && Get.isRegistered<ScheduleController>()) {
+      final schedCtrl = Get.find<ScheduleController>();
+      if (!schedCtrl.isClosed) {
+        schedCtrl.timeline.assignAll(
+          ScheduleController.buildTimelineForDay(
+            day: schedCtrl.selectedDate.value,
+            tasks: effectiveTasks,
+            events: effectiveEvents,
+          ),
+        );
+      }
+    }
+  }
+
+  /// Parses whether a `record_dose_event` RPC response indicates a duplicate replay.
+  @visibleForTesting
+  static bool isDuplicateRpcResponse(dynamic response) {
+    if (response is Map) {
+      if (response['duplicate'] == true || response['is_duplicate'] == true) {
+        return true;
+      }
+      if (response.containsKey('inserted') && response['inserted'] == false) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /// Flushes the durable native dose outbox (`taken`, `snoozed`, `dismissed`, `missed`)
   /// using `record_dose_event` RPC when deployed, with clean fallback to `tasks.completed_dates`
   /// preserving the event's original `local_date` (avoiding midnight mis-attribution).
+  ///
+  /// Uses atomic native-backed `in_flight` leases and per-`client_event_id` notification
+  /// claims so concurrent native (`AlarmSyncHelper`) and Flutter (`AlarmSyncService`)
+  /// flushers can never double-send Caregiver FCM pushes.
   static Future<bool> flushPendingDoseEvents({
     required SupabaseClient supabase,
     required String userId,
     TaskRepository? taskRepo,
     Duration timeout = const Duration(seconds: 10),
   }) async {
+    return flushPendingDoseEventsWithAdapters(
+      userId: userId,
+      claimEvents: () => NativeAlarmService.claimPendingDoseEvents(),
+      releaseClaims: (ids) => NativeAlarmService.releaseDoseEventClaims(ids),
+      clearEvents: (ids) => NativeAlarmService.clearPendingDoseEvents(ids),
+      claimNotification: (eid) => NativeAlarmService.tryClaimDoseNotification(eid),
+      releaseNotification: (eid) => NativeAlarmService.releaseDoseNotificationClaim(eid),
+      getCaregiverId: () => ReceiverService.getLinkedCaregiverId().timeout(timeout),
+      sendOutcomeNotification: ({
+        required String caregiverId,
+        required String title,
+        required String action,
+        required String alarmId,
+        required int snoozeCount,
+        required String clientEventId,
+      }) =>
+          _notifyCaregiverOutcome(
+            caregiverId: caregiverId,
+            title: title,
+            action: action,
+            alarmId: alarmId,
+            snoozeCount: snoozeCount,
+            clientEventId: clientEventId,
+          ),
+      recordEventRpc: (params) => supabase
+          .rpc('record_dose_event', params: params)
+          .timeout(timeout),
+      fallbackLegacySync: (taskId, action, localDate, actedAtMs, rootId) async {
+        final resolvedRepo = taskRepo ??
+            (Get.isRegistered<TaskRepository>()
+                ? Get.find<TaskRepository>()
+                : TaskRepository(supabase: supabase));
+        if (taskId != null && action == 'taken') {
+          final remoteTasks = await resolvedRepo
+              .getTasks(userId, forceRemote: true)
+              .timeout(timeout);
+          final matching = remoteTasks.firstWhereOrNull((t) => t.id == taskId);
+          if (matching != null && localDate.isNotEmpty) {
+            final updated = TaskRepository.applyCompletionForDay(matching, localDate);
+            final saved = await resolvedRepo.updateTask(taskId, updated).timeout(timeout);
+            return saved != null;
+          }
+          return true;
+        }
+        if (taskId != null) return true;
+        if (rootId.startsWith('event_')) return true;
+        try {
+          await supabase
+              .from('alarm_instances')
+              .update({
+                'status': action == 'taken' ? 'acknowledged' : action,
+                'acknowledged_at':
+                    DateTime.fromMillisecondsSinceEpoch(actedAtMs, isUtc: true)
+                        .toIso8601String(),
+              })
+              .eq('id', rootId)
+              .timeout(timeout);
+          return true;
+        } on PostgrestException catch (e) {
+          return e.code == '22P02';
+        } catch (_) {
+          return false;
+        }
+      },
+    );
+  }
+
+  /// Core single-owner idempotent outbox flush implementation (unit-testable).
+  @visibleForTesting
+  static Future<bool> flushPendingDoseEventsWithAdapters({
+    required String userId,
+    required Future<List<Map<String, dynamic>>> Function() claimEvents,
+    required Future<void> Function(List<String> ids) releaseClaims,
+    required Future<void> Function(List<String> ids) clearEvents,
+    required Future<bool> Function(String clientEventId) claimNotification,
+    required Future<void> Function(String clientEventId) releaseNotification,
+    required Future<String?> Function() getCaregiverId,
+    required Future<bool> Function({
+      required String caregiverId,
+      required String title,
+      required String action,
+      required String alarmId,
+      required int snoozeCount,
+      required String clientEventId,
+    }) sendOutcomeNotification,
+    required Future<dynamic> Function(Map<String, dynamic> params) recordEventRpc,
+    Future<bool> Function(
+      int? taskId,
+      String action,
+      String localDate,
+      int actedAtMs,
+      String rootId,
+    )? fallbackLegacySync,
+  }) async {
     if (_isFlushingOutbox || userId.isEmpty) return false;
     _isFlushingOutbox = true;
 
     bool anyTaskUpdated = false;
+    final claimedEventIds = <String>[];
+    final confirmedEventIds = <String>[];
+
     try {
-      final pending = await NativeAlarmService.getPendingDoseEvents();
+      final pending = await claimEvents();
       if (pending.isEmpty) return false;
 
-      final resolvedRepo = taskRepo ??
-          (Get.isRegistered<TaskRepository>()
-              ? Get.find<TaskRepository>()
-              : TaskRepository(supabase: supabase));
+      for (final e in pending) {
+        final eid = (e['client_event_id'] ?? '').toString();
+        if (eid.isNotEmpty) claimedEventIds.add(eid);
+      }
 
-      List<TaskModel>? remoteTasks;
-      final confirmedEventIds = <String>[];
       String? caregiverId;
       try {
-        caregiverId = await ReceiverService.getLinkedCaregiverId()
-            .timeout(timeout);
+        caregiverId = await getCaregiverId();
       } catch (_) {}
 
       for (final event in pending) {
@@ -275,11 +470,12 @@ class AlarmSyncService {
 
         final taskId = int.tryParse(rootId);
         bool synced = false;
+        bool isDuplicate = false;
         bool rpcMissing = false;
 
         if (taskId != null) {
           try {
-            await supabase.rpc('record_dose_event', params: {
+            final rpcRes = await recordEventRpc({
               'p_task_id': taskId,
               'p_scheduled_for':
                   DateTime.fromMillisecondsSinceEpoch(scheduledForMs, isUtc: true)
@@ -292,12 +488,16 @@ class AlarmSyncService {
               'p_snooze_count': snoozeCount,
               'p_client_event_id': clientEventId,
               'p_title_snapshot': title,
-            }).timeout(timeout);
+            });
             synced = true;
-            if (action == 'taken') anyTaskUpdated = true;
+            isDuplicate = isDuplicateRpcResponse(rpcRes);
+            if (action == 'taken' && !isDuplicate) anyTaskUpdated = true;
           } on PostgrestException catch (e) {
             if (e.code == 'PGRST202' || e.code == '42883') {
               rpcMissing = true;
+            } else if (e.code == '23505') {
+              synced = true;
+              isDuplicate = true;
             } else {
               debugPrint('record_dose_event RPC failed (${e.code}): ${e.message}');
             }
@@ -305,80 +505,59 @@ class AlarmSyncService {
             debugPrint('record_dose_event RPC error: $e');
           }
 
-          // Backward-compatible fallback while DB migration is pending deploy.
-          if (rpcMissing && action == 'taken') {
-            remoteTasks ??= await resolvedRepo
-                .getTasks(userId, forceRemote: true)
-                .timeout(timeout);
-            final matching = remoteTasks.firstWhereOrNull((t) => t.id == taskId);
-            if (matching != null && localDate.isNotEmpty) {
-              final updated = TaskRepository.applyCompletionForDay(matching, localDate);
-              final saved = await resolvedRepo.updateTask(taskId, updated).timeout(timeout);
-              if (saved != null) {
-                synced = true;
-                anyTaskUpdated = true;
-              }
-            } else {
-              // Task was deleted; drop stale ack cleanly.
-              synced = true;
-            }
-          } else if (rpcMissing) {
-            // Non-taken events require dose_logs RPC; still notify caregiver and clear.
-            synced = true;
+          if (rpcMissing && fallbackLegacySync != null) {
+            synced = await fallbackLegacySync(taskId, action, localDate, actedAtMs, rootId);
+            if (synced && action == 'taken') anyTaskUpdated = true;
           }
-        } else if (rootId.startsWith('event_')) {
-          synced = true;
-        } else {
-          // Legacy UUID alarm_instances ack.
-          try {
-            await supabase
-                .from('alarm_instances')
-                .update({
-                  'status': action == 'taken' ? 'acknowledged' : action,
-                  'acknowledged_at':
-                      DateTime.fromMillisecondsSinceEpoch(actedAtMs, isUtc: true)
-                          .toIso8601String(),
-                })
-                .eq('id', rootId)
-                .timeout(timeout);
-            synced = true;
-          } on PostgrestException catch (e) {
-            if (e.code == '22P02') synced = true;
-          } catch (_) {}
+        } else if (fallbackLegacySync != null) {
+          synced = await fallbackLegacySync(null, action, localDate, actedAtMs, rootId);
         }
 
         if (synced) {
-          if (caregiverId != null && caregiverId.isNotEmpty) {
-            await _notifyCaregiverOutcome(
-              caregiverId: caregiverId,
-              title: title,
-              action: action,
-              alarmId: rootId,
-              snoozeCount: snoozeCount,
-            );
+          if (!isDuplicate && caregiverId != null && caregiverId.isNotEmpty) {
+            final canSend = await claimNotification(clientEventId);
+            if (canSend) {
+              final sent = await sendOutcomeNotification(
+                caregiverId: caregiverId,
+                title: title,
+                action: action,
+                alarmId: rootId,
+                snoozeCount: snoozeCount,
+                clientEventId: clientEventId,
+              );
+              if (!sent) {
+                await releaseNotification(clientEventId);
+              }
+            }
           }
           if (clientEventId.isNotEmpty) confirmedEventIds.add(clientEventId);
         }
       }
 
-      if (confirmedEventIds.isNotEmpty) {
-        await NativeAlarmService.clearPendingDoseEvents(confirmedEventIds);
-      }
       return anyTaskUpdated;
     } catch (e) {
       debugPrint('AlarmSyncService.flushPendingDoseEvents error: $e');
       return anyTaskUpdated;
     } finally {
+      if (confirmedEventIds.isNotEmpty) {
+        await clearEvents(confirmedEventIds);
+      }
+      final confirmedSet = confirmedEventIds.toSet();
+      final unconfirmed = claimedEventIds.where((id) => !confirmedSet.contains(id)).toList();
+      if (unconfirmed.isNotEmpty) {
+        await releaseClaims(unconfirmed);
+      }
       _isFlushingOutbox = false;
     }
   }
 
-  static Future<void> _notifyCaregiverOutcome({
+  static Future<bool> _notifyCaregiverOutcome({
     required String caregiverId,
     required String title,
     required String action,
     required String alarmId,
     required int snoozeCount,
+    String clientEventId = '',
   }) async {
     String? type;
     String? notifTitle;
@@ -405,15 +584,20 @@ class AlarmSyncService {
         notifBody = 'Care receiver dismissed $title without marking taken';
         break;
       default:
-        return;
+        return false;
     }
-    await FcmService.sendNotification(
+    final res = await FcmService.sendNotification(
       receiverId: caregiverId,
       title: notifTitle,
       body: notifBody,
       type: type,
-      extraData: {'alarm_id': alarmId, 'action': action},
+      extraData: {
+        'alarm_id': alarmId,
+        'action': action,
+        if (clientEventId.isNotEmpty) 'client_event_id': clientEventId,
+      },
     );
+    return res.success;
   }
 
   /// Checks native Android alarm permissions/volume and reports to Supabase

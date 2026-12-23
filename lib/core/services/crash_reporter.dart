@@ -28,17 +28,48 @@ class CrashReporter {
       };
 
       PlatformDispatcher.instance.onError = (Object error, StackTrace stack) {
-        if (kReleaseMode) {
-          unawaited(crashlytics.recordError(error, stack, fatal: true));
-        } else {
-          AppLogger.error('CrashReporter', 'Uncaught platform error', error);
-        }
+        handlePlatformError(error, stack);
         return true;
       };
 
       _initialized = true;
     } catch (e) {
       AppLogger.warn('CrashReporter', 'Init skipped: ${e.runtimeType}');
+    }
+  }
+
+  /// Handles uncaught platform errors while preserving full diagnostics in debug
+  /// builds and forwarding scrubbed errors to Crashlytics in release builds.
+  @visibleForTesting
+  static void handlePlatformError(
+    Object error,
+    StackTrace stack, {
+    bool isRelease = kReleaseMode,
+    void Function(Object error, StackTrace stack)? releaseReporter,
+    void Function(String formatted)? debugReporter,
+  }) {
+    if (isRelease) {
+      if (releaseReporter != null) {
+        releaseReporter(error, stack);
+      } else if (_initialized && !kIsWeb) {
+        unawaited(
+          FirebaseCrashlytics.instance.recordError(error, stack, fatal: true),
+        );
+      }
+    } else {
+      final safeError = AppLogger.scrub(error.toString());
+      final formatted =
+          '[CrashReporter][ERROR] Uncaught platform error (${error.runtimeType}): $safeError\n$stack';
+      if (debugReporter != null) {
+        debugReporter(formatted);
+      } else {
+        AppLogger.error(
+          'CrashReporter',
+          'Uncaught platform error (${error.runtimeType})',
+          error,
+          stack,
+        );
+      }
     }
   }
 

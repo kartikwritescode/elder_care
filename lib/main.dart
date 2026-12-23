@@ -1,7 +1,9 @@
+import 'package:elder_care/app/utils/app_snackbar.dart';
 import 'package:elder_care/core/bindings/bindings.dart';
 import 'package:elder_care/core/config/app_config.dart';
 import 'package:elder_care/core/services/app_logger.dart';
 import 'package:elder_care/core/services/crash_reporter.dart';
+import 'package:elder_care/modules/auth/controllers/auth_controller.dart';
 import 'package:elder_care/modules/splash/views/splash_screen.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/material.dart';
@@ -16,7 +18,6 @@ import 'firebase_options.dart';
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   AppLogger.installReleaseDebugPrintGuard();
-  WidgetsBinding.instance.addObserver(AppLifecycleHandler());
 
   await Firebase.initializeApp(
     options: DefaultFirebaseOptions.currentPlatform,
@@ -28,6 +29,7 @@ void main() async {
     url: AppConfig.supabaseUrl,
     anonKey: AppConfig.supabaseAnonKey,
   );
+  AuthController.installEarlyAuthErrorGuard(Supabase.instance.client);
 
   // Initialize Local Cache Service
   await CacheService.instance.init();
@@ -35,6 +37,10 @@ void main() async {
   // Initialize Notifications without ambushing users with a cold-launch OS
   // permission dialog before they sign in and see why alerts matter (A11Y-09).
   await NotificationService.init(requestPermissionOnInit: false);
+
+  // Attach lifecycle observer only after Firebase, Supabase, and notifications
+  // are ready so an early startup `resumed` event cannot hit uninitialized SDKs.
+  WidgetsBinding.instance.addObserver(AppLifecycleHandler());
 
   SystemChrome.setSystemUIOverlayStyle(
     const SystemUiOverlayStyle(
@@ -56,6 +62,7 @@ class MyApp extends StatelessWidget {
   Widget build(BuildContext context) {
     return GetMaterialApp(
       title: 'Elder Care',
+      scaffoldMessengerKey: AppSnackbar.messengerKey,
       initialBinding: InitialBinding(),
       theme: ThemeData(
         useMaterial3: true,

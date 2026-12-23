@@ -5,10 +5,14 @@ import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter/foundation.dart';
 import 'package:get/get.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import '../../modules/caregiver/controllers/caregiver_dashboard_controller.dart';
 import '../../modules/chat/controllers/chat_controller.dart';
 import '../../modules/dashboard/controllers/nav_controller.dart';
+import '../repositories/event_repository.dart';
+import '../repositories/task_repository.dart';
 import 'alarm_sync_service.dart';
 import 'cache_service.dart';
+import 'native_alarm_service.dart';
 
 /// Top-level background message handler for FCM.
 /// Must be outside any class.
@@ -30,6 +34,37 @@ class NotificationService {
   static String? _sessionSyncedUserId;
   static String? _sessionSyncedToken;
   static Map<String, dynamic>? _pendingTapPayload;
+  static String? _lastScheduleSyncKey;
+  static DateTime? _lastScheduleSyncAt;
+  static final RxInt doseSummaryRefreshTick = 0.obs;
+  static const Duration _syncDedupWindow = Duration(seconds: 10);
+
+  /// Deduplicates burst `sync_schedules` pushes for the same task/timestamp.
+  @visibleForTesting
+  static bool shouldSkipSyncSchedules(
+    Map<String, dynamic> data, {
+    DateTime? now,
+  }) {
+    final current = now ?? DateTime.now();
+    final taskId = (data['task_id'] ?? '').toString().trim();
+    final minVersion = (data['min_version'] ?? '').toString().trim();
+    final updatedAtMs = (data['updated_at_ms'] ?? '').toString().trim();
+    final key = '$taskId:${minVersion.isNotEmpty ? minVersion : updatedAtMs}';
+    if (_lastScheduleSyncKey == key &&
+        _lastScheduleSyncAt != null &&
+        current.difference(_lastScheduleSyncAt!) <= _syncDedupWindow) {
+      return true;
+    }
+    _lastScheduleSyncKey = key;
+    _lastScheduleSyncAt = current;
+    return false;
+  }
+
+  @visibleForTesting
+  static void resetSyncDedupState() {
+    _lastScheduleSyncKey = null;
+    _lastScheduleSyncAt = null;
+  }
 
   /// Consumes and routes any notification tap deferred during cold start.
   static void consumePendingNotificationTap() {
@@ -127,74 +162,26 @@ class NotificationService {
     }
   }
 
-  /// Creates all Android notification channels eagerly on startup so background
-  /// FCM notifications referencing a channel_id always have a valid high-importance
-  /// channel before the first push arrives.
-  static Future<void> _createAndroidChannels() async {
-    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
-    final androidPlugin = _localNotifications
-        .resolvePlatformSpecificImplementation<
-            AndroidFlutterLocalNotificationsPlugin>();
-    if (androidPlugin == null) return;
-
-    const channels = <AndroidNotificationChannel>[
-      AndroidNotificationChannel(
-        'alarm_channel',
-        'Alarms',
-        description: 'Urgent medication alarms and SOS alerts',
-        importance: Importance.max,
-        playSound: true,
-        enableVibration: true,
-      ),
-      AndroidNotificationChannel(
-        'alarm_silent_channel',
-        'Active Alarm Ringing',
-        description: 'Ongoing notification while an alarm or SOS is ringing',
-        importance: Importance.high,
-        playSound: false,
-        enableVibration: true,
-      ),
-      AndroidNotificationChannel(
-        'missed_alarm_channel',
-        'Missed Medication Alerts',
-        description: 'Follow-up alerts for unanswered medication reminders',
-        importance: Importance.high,
-        playSound: true,
-        enableVibration: true,
-      ),
-      AndroidNotificationChannel(
-        'chat_channel',
-        'Chat Messages',
-        description: 'Messages between caregivers and care receivers',
-        importance: Importance.high,
-        playSound: true,
-        enableVibration: true,
-      ),
-      AndroidNotificationChannel(
-        'update_channel',
-        'Receiver Updates',
-        description: 'Location, mood, and medication status updates',
-        importance: Importance.high,
-        playSound: true,
-        enableVibration: true,
-      ),
-      AndroidNotificationChannel(
-        'default_channel',
-        'General Notifications',
-        description: 'General task and event notifications',
-        importance: Importance.high,
-        playSound: true,
-        enableVibration: true,
-      ),
-    ];
-
-    for (final channel in channels) {
-      try {
-        await androidPlugin.createNotificationChannel(channel);
-      } catch (e) {
-        debugPrint('⚠️ Failed creating channel ${channel.id}: $e');
-      }
+  /// Delegates Android notification channel creation exclusively to native
+  /// Kotlin (`MyFirebaseMessagingService.ensureNotificationChannels`) so Dart
+  /// never creates channels first with incomplete OS properties (bypassDnd,
+  /// lockscreen visibility, or USAGE_ALARM sound).
+  @visibleForTesting
+  static Future<bool> ensureAndroidChannels({
+    Future<bool> Function()? nativeEnsurer,
+  }) async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return false;
+    final ensure = nativeEnsurer ?? NativeAlarmService.ensureNotificationChannels;
+    try {
+      return await ensure();
+    } catch (e) {
+      debugPrint('⚠️ Failed ensuring native Android notification channels: $e');
+      return false;
     }
+  }
+
+  static Future<void> _createAndroidChannels() async {
+    await ensureAndroidChannels();
   }
 
   static Future<void> init({bool requestPermissionOnInit = true}) async {
@@ -265,10 +252,10 @@ class NotificationService {
   /// Re-attaches listeners and retries FCM token sync on app resume if the
   /// token has not yet been confirmed for the current session.
   static Future<void> onAppResumed() async {
-    if (kIsWeb) return;
+    if (kIsWeb || !_isInitialized) return;
     _ensureMessageListeners();
     _ensureTokenRefreshListener();
-    final uid = _supabase.auth.currentUser?.id;
+    final uid = _safeCurrentUserId();
     if (uid == null || uid.isEmpty) return;
     if (_sessionSyncedUserId != uid || _sessionSyncedToken == null) {
       await syncFcmToken();
@@ -322,18 +309,82 @@ class NotificationService {
     }
   }
 
+  /// Handles foreground FCM data side-effects (schedule sync & mood refresh)
+  /// before any blank-notification check. Returns `true` when the message is a
+  /// silent command and no local notification banner should be displayed.
+  @visibleForTesting
+  static Future<bool> handleForegroundDataEvent(
+    Map<String, dynamic> data, {
+    String? userId,
+    TaskRepository? taskRepo,
+    EventRepository? eventRepo,
+    bool syncNativeAlarms = true,
+  }) async {
+    final String? type = data['type']?.toString();
+
+    if (type == 'sync_schedules') {
+      if (shouldSkipSyncSchedules(data)) {
+        debugPrint("ℹ️ Skipping duplicate foreground sync_schedules push");
+        return true;
+      }
+      final uid = userId ?? _safeCurrentUserId();
+      if (uid != null && uid.isNotEmpty) {
+        final targetReceiverId = data['receiver_id']?.toString();
+        if (targetReceiverId == null ||
+            targetReceiverId.isEmpty ||
+            targetReceiverId == uid) {
+          unawaited(
+            AlarmSyncService.syncAllAlarmsToDevice(
+              userId: uid,
+              supabase: (taskRepo == null || eventRepo == null) ? _supabase : null,
+              taskRepo: taskRepo,
+              eventRepo: eventRepo,
+              syncNativeAlarms: syncNativeAlarms,
+            ),
+          );
+        }
+      }
+      return true;
+    }
+
+    if (type == 'mood_update') {
+      if (Get.isRegistered<CaregiverDashboardController>()) {
+        final cg = Get.find<CaregiverDashboardController>();
+        if (!cg.isClosed) {
+          debugPrint("🙂 Foreground mood_update FCM → refreshing fetchReceiverMood()");
+          unawaited(cg.fetchReceiverMood());
+        }
+      }
+    }
+
+    return false;
+  }
+
+  static String? _safeCurrentUserId() {
+    try {
+      return _supabase.auth.currentUser?.id;
+    } catch (_) {
+      return null;
+    }
+  }
+
   static Future<void> _showLocalNotification(RemoteMessage message) async {
     if (kIsWeb) return;
 
     final String? type = message.data['type'];
 
-    // Silent data-only schedule reconciliation hint in foreground.
-    if (type == 'sync_schedules') {
-      final uid = _supabase.auth.currentUser?.id;
-      if (uid != null && uid.isNotEmpty) {
-        unawaited(AlarmSyncService.syncAllAlarmsToDevice(userId: uid, supabase: _supabase));
-      }
-      return;
+    // Handle foreground data refreshes before any early return / blank check.
+    final isSilentCommand = await handleForegroundDataEvent(message.data);
+    if (isSilentCommand) return;
+
+    // Trigger live refresh of caregiver Today's Dose Summary when relevant pushes arrive.
+    if (type == 'task_completed' ||
+        type == 'alarm_snoozed' ||
+        type == 'alarm_missed' ||
+        type == 'alarm_dismissed' ||
+        type == 'task_added' ||
+        type == 'task_deleted') {
+      doseSummaryRefreshTick.value++;
     }
 
     // Don't show duplicate in-app banner for silent remote commands.
@@ -353,8 +404,8 @@ class NotificationService {
 
     // Don't show in-app banner for chat if user is already actively looking at that chat
     if (type == 'chat') {
-      final String? chatId = message.data['chat_id'];
-      if (chatId != null && ChatController.currentlyVisibleChatId == chatId) {
+      final String? chatId = message.data['chat_id']?.toString();
+      if (ChatController.shouldSuppressNotification(chatId)) {
         debugPrint("🔇 Chat screen is currently open for $chatId. Skipping banner.");
         return;
       }

@@ -56,11 +56,19 @@ class AppLogger {
     }
   }
 
-  static void error(String tag, String message, [Object? error]) {
+  static void error(
+    String tag,
+    String message, [
+    Object? error,
+    StackTrace? stack,
+  ]) {
     final safe = scrub(message);
-    final errType = error != null ? ' (${error.runtimeType})' : '';
     if (kDebugMode) {
-      debugPrint('[$tag][ERROR] $safe$errType');
+      final detail = error != null ? ': ${scrub(error.toString())}' : '';
+      debugPrint('[$tag][ERROR] $safe$detail');
+      if (stack != null) {
+        debugPrint(stack.toString());
+      }
     }
   }
 }

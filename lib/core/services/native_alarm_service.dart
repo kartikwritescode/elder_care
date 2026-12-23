@@ -131,7 +131,7 @@ class NativeAlarmService {
     });
   }
 
-  static Future<void> stopActiveAlarm([String? alarmId]) async {
+  static Future<void> stopActiveAlarm({String? alarmId}) async {
     if (!_isAndroid) return;
     try {
       await _channel.invokeMethod('stopActiveAlarm', {
@@ -140,6 +140,65 @@ class NativeAlarmService {
     } catch (e) {
       if (kDebugMode) {
         debugPrint('NativeAlarmService.stopActiveAlarm error: $e');
+      }
+    }
+  }
+
+  static Future<bool> isAlarmActive({String? alarmId}) async {
+    if (!_isAndroid) return false;
+    try {
+      final res = await _channel.invokeMethod<bool>('isAlarmActive', {
+        if (alarmId != null) 'alarmId': alarmId,
+      });
+      return res == true;
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint('NativeAlarmService.isAlarmActive error: $e');
+      }
+      return false;
+    }
+  }
+
+  static Future<void> setForegroundSosActive(bool active) async {
+    if (!_isAndroid) return;
+    try {
+      await _channel.invokeMethod('setForegroundSosActive', {
+        'active': active,
+      });
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint('NativeAlarmService.setForegroundSosActive error: $e');
+      }
+    }
+  }
+
+  static Future<List<String>> getPendingHandledSosIds() async {
+    if (!_isAndroid) return const [];
+    try {
+      final result =
+          await _channel.invokeMethod<List<dynamic>>('getPendingHandledSosIds');
+      if (result == null) return const [];
+      return result
+          .map((e) => e?.toString() ?? '')
+          .where((id) => id.isNotEmpty)
+          .toList();
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint('NativeAlarmService.getPendingHandledSosIds error: $e');
+      }
+      return const [];
+    }
+  }
+
+  static Future<void> clearPendingHandledSosIds(List<String> ids) async {
+    if (!_isAndroid || ids.isEmpty) return;
+    try {
+      await _channel.invokeMethod('clearPendingHandledSosIds', {
+        'ids': ids,
+      });
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint('NativeAlarmService.clearPendingHandledSosIds error: $e');
       }
     }
   }
@@ -153,6 +212,18 @@ class NativeAlarmService {
       if (kDebugMode) {
         debugPrint('NativeAlarmService.clearAllAlarms error: $e');
       }
+    }
+  }
+
+  static Future<bool> ensureNotificationChannels() async {
+    if (!_isAndroid) return false;
+    try {
+      final res =
+          await _channel.invokeMethod<bool>('ensureNotificationChannels');
+      return res ?? false;
+    } catch (e) {
+      debugPrint('NativeAlarmService.ensureNotificationChannels error: $e');
+      return false;
     }
   }
 
@@ -191,6 +262,66 @@ class NativeAlarmService {
   static Future<void> openAlarmVolumeSettings() async {
     if (!_isAndroid) return;
     await _channel.invokeMethod('openAlarmVolumeSettings');
+  }
+
+  /// Atomically claims pending durable dose events not currently in-flight on another
+  /// thread/isolate so native and Flutter never double-flush the same outbox item.
+  static Future<List<Map<String, dynamic>>> claimPendingDoseEvents({
+    int leaseMs = 30000,
+  }) async {
+    if (!_isAndroid) return const [];
+    try {
+      final res = await _channel.invokeMethod<List<dynamic>>(
+        'claimPendingDoseEvents',
+        {'leaseMs': leaseMs},
+      );
+      if (res == null) return const [];
+      return res
+          .whereType<Map<dynamic, dynamic>>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList();
+    } catch (e) {
+      debugPrint('NativeAlarmService.claimPendingDoseEvents error: $e');
+      return const [];
+    }
+  }
+
+  static Future<void> releaseDoseEventClaims(List<String> clientEventIds) async {
+    if (!_isAndroid || clientEventIds.isEmpty) return;
+    try {
+      await _channel.invokeMethod('releaseDoseEventClaims', {
+        'clientEventIds': clientEventIds,
+      });
+    } catch (e) {
+      debugPrint('NativeAlarmService.releaseDoseEventClaims error: $e');
+    }
+  }
+
+  /// Atomically reserves sending a Caregiver FCM push for [clientEventId].
+  /// Returns `false` if already sent/reserved for this event ID.
+  static Future<bool> tryClaimDoseNotification(String clientEventId) async {
+    if (!_isAndroid || clientEventId.isEmpty) return true;
+    try {
+      final res = await _channel.invokeMethod<bool>(
+        'tryClaimDoseNotification',
+        {'clientEventId': clientEventId},
+      );
+      return res ?? true;
+    } catch (e) {
+      debugPrint('NativeAlarmService.tryClaimDoseNotification error: $e');
+      return true;
+    }
+  }
+
+  static Future<void> releaseDoseNotificationClaim(String clientEventId) async {
+    if (!_isAndroid || clientEventId.isEmpty) return;
+    try {
+      await _channel.invokeMethod('releaseDoseNotificationClaim', {
+        'clientEventId': clientEventId,
+      });
+    } catch (e) {
+      debugPrint('NativeAlarmService.releaseDoseNotificationClaim error: $e');
+    }
   }
 
   /// Returns durable dose events (`taken`, `snoozed`, `dismissed`, `missed`)
