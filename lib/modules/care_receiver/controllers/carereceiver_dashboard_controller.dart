@@ -11,15 +11,20 @@ import 'package:permission_handler/permission_handler.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../../app/utils/constants.dart';
+import '../../../app/utils/user_error_messages.dart';
+import '../../../core/config/app_config.dart';
 import '../../../core/models/task_model.dart';
 import '../../../core/repositories/task_repository.dart';
 import '../../../core/repositories/user_repository.dart';
 import '../../../core/services/adaptive_location_policy.dart';
+import '../../../core/services/alarm_sync_service.dart';
 import '../../../core/services/cache_service.dart';
+import '../../../core/services/consent_service.dart';
 import '../../../core/services/fcm_service.dart';
 import '../../../core/services/native_alarm_service.dart';
 import '../../../core/services/native_geofence_service.dart';
 import '../../../core/services/notification_service.dart';
+import '../../../core/services/safe_zone_evaluator.dart';
 import '../../events/controllers/events_controller.dart';
 import '../../events/widgets/healthconnect_dialog.dart';
 import '../../tasks/controllers/task_controller.dart';
@@ -72,13 +77,30 @@ class ReceiverDashboardController extends GetxController {
   bool _isStartingLocation = false;
   bool _isSendingLocation = false;
   bool _promptedLocationSettings = false;
+  bool _promptedFineLocationRationale = false;
+  bool _promptedPreciseLocation = false;
   bool _hasExitedSafeZone = false;
+  SafeZoneEvalState _safeZoneState = const SafeZoneEvalState(geofenceId: '');
+  bool _safeZoneStateLoaded = false;
   bool _nativeGeofenceRegisteredWithBg = false;
   bool _promptedBackgroundPermission = false;
+  bool _promptedNotificationPermission = false;
+  bool _skipFlushOnClose = false;
   String? _cachedCaregiverId;
+  List<String> _cachedCaregiverIds = const [];
   StreamSubscription<AuthState>? _authStateSub;
   final isSharingLocation = false.obs;
+  final isSharingPaused = false.obs;
+  final hasTrackingConsent = false.obs;
+  bool _promptedTrackingConsent = false;
   final locationStatusMessage = "Initializing...".obs;
+  final RxBool hasLocationIssue = false.obs;
+  final RxString healthConnectStatusMessage = "".obs;
+  final RxBool hasHealthConnectIssue = false.obs;
+  final RxString healthConnectActionLabel = "Enable".obs;
+  final RxString healthConnectSubtitle = "Optional · Tap to connect".obs;
+  final RxBool locationPermissionDeniedForever = false.obs;
+  final RxBool locationIsApproximateOnly = false.obs;
 
   bool _isAppInForeground = true;
   TrackingMode _trackingMode = TrackingMode.moving;
@@ -89,6 +111,7 @@ class ReceiverDashboardController extends GetxController {
   DateTime? _nextDbRetryAllowedAt;
   double? _lastDbLatitude;
   double? _lastDbLongitude;
+  DateTime? _lastFixTimestamp;
   bool _isSyncingLocationToDb = false;
   bool _locationDirty = false;
   double? _lastLatitude;
@@ -189,14 +212,27 @@ class ReceiverDashboardController extends GetxController {
     await _syncNativeAuthContext();
     await _flushPendingGeofenceEvents();
     await reconcilePendingTakenAlarms();
+    final uid = supabase.auth.currentUser?.id;
+    if (uid != null && uid.isNotEmpty) {
+      unawaited(AlarmSyncService.checkAndReportAlarmReadiness(supabase: supabase, userId: uid));
+      unawaited(AlarmSyncService.syncAllAlarmsToDevice(userId: uid, supabase: supabase));
+    }
+    // Force fresh geofence fetch on resume so remote edits/deletes take effect immediately.
+    _cachedGeofence = null;
+    _geofenceCachedAt = null;
     await _syncNativeGeofenceFromCacheOrServer();
     if (_locationStarted) {
       _scheduleNextLocationTick();
       unawaited(_sendLocationOnce());
+    } else {
+      // Retry automatically after user returns from GPS/permission settings.
+      unawaited(startAutomaticLocationSharing(interactive: false));
     }
     if (_stepsStarted) {
       _startStepSyncTimer();
       unawaited(_fetchTodaySteps());
+    } else {
+      unawaited(startStepTracking());
     }
   }
 
@@ -278,136 +314,69 @@ class ReceiverDashboardController extends GetxController {
       final user = supabase.auth.currentUser;
       if (user == null) return;
 
-      final pendingIds = await NativeAlarmService.getPendingTakenAlarmIds();
-      if (pendingIds.isEmpty) return;
-
-      debugPrint(
-        "🔄 Reconciling ${pendingIds.length} pending TAKEN alarm acknowledgement(s)",
-      );
-
       final taskRepo = Get.isRegistered<TaskRepository>()
           ? Get.find<TaskRepository>()
           : TaskRepository(supabase: supabase);
 
-      final nowIso = DateTime.now().toUtc().toIso8601String();
-      final todayKey = DateFormat('yyyy-MM-dd').format(DateTime.now());
-      final confirmedIds = <String>[];
-      bool anyTaskUpdated = false;
+      // 1. Flush the durable native dose outbox (taken / snoozed / dismissed / missed).
+      bool anyTaskUpdated = await AlarmSyncService.flushPendingDoseEvents(
+        supabase: supabase,
+        userId: user.id,
+        taskRepo: taskRepo,
+        timeout: _networkTimeout,
+      );
 
-      // Load tasks once (force remote so completed_dates stays authoritative).
-      List<TaskModel> tasks = const [];
-      bool tasksLoadedRemotely = false;
-      try {
-        tasks = await taskRepo
-            .getTasks(user.id, forceRemote: true)
-            .timeout(_networkTimeout);
-        tasksLoadedRemotely = true;
-      } catch (e) {
-        debugPrint("⚠️ Failed loading tasks during alarm ack reconciliation: $e");
-      }
-
-      for (final rawAlarmId in pendingIds) {
-        final alarmId = rawAlarmId.trim();
-        if (alarmId.isEmpty) {
-          confirmedIds.add(rawAlarmId);
-          continue;
-        }
-
-        final normalizedId = alarmId.startsWith('snooze_')
-            ? alarmId.substring('snooze_'.length)
-            : alarmId;
-
-        bool alarmAckError = false;
-        bool alarmAckSucceeded = false;
-
+      // 2. Also drain any legacy `pending_taken_ids` using normalized root IDs.
+      final pendingIds = await NativeAlarmService.getPendingTakenAlarmIds();
+      if (pendingIds.isNotEmpty) {
+        final todayKey = DateFormat('yyyy-MM-dd').format(DateTime.now());
+        final confirmedIds = <String>[];
+        List<TaskModel> tasks = const [];
+        bool tasksLoadedRemotely = false;
         try {
-          await supabase
-              .from('alarm_instances')
-              .update({
-                'status': 'acknowledged',
-                'acknowledged_at': nowIso,
-              })
-              .eq('id', normalizedId)
+          tasks = await taskRepo
+              .getTasks(user.id, forceRemote: true)
               .timeout(_networkTimeout);
-          alarmAckSucceeded = true;
-        } on PostgrestException catch (e) {
-          // 22P02 occurs when alarm_instances.id is UUID while the native alarm ID
-          // is a numeric task ID or `event_<id>`. Do not treat schema mismatch as a
-          // transient failure that blocks task completion clearing.
-          if (e.code != '22P02') {
-            alarmAckError = true;
-            debugPrint(
-              "⚠️ alarm_instances ack failed for $alarmId (${e.code}): ${e.message}",
-            );
-          }
+          tasksLoadedRemotely = true;
         } catch (e) {
-          alarmAckError = true;
-          debugPrint("⚠️ alarm_instances ack failed for $alarmId: $e");
+          debugPrint("Failed loading tasks during legacy alarm ack sync: $e");
         }
 
-        final taskId = int.tryParse(normalizedId);
-        if (taskId != null) {
-          if (!tasksLoadedRemotely) {
-            // Cannot confirm task completion without reaching Supabase; retry later.
+        for (final rawAlarmId in pendingIds) {
+          final alarmId = rawAlarmId.trim();
+          if (alarmId.isEmpty) {
+            confirmedIds.add(rawAlarmId);
             continue;
           }
-
-          TaskModel? matchingTask;
-          for (final t in tasks) {
-            if (t.id == taskId) {
-              matchingTask = t;
-              break;
-            }
-          }
-
-          if (matchingTask != null) {
-            final updatedDates = List<String>.from(matchingTask.completedDates);
-            final alreadyMarkedToday = updatedDates.contains(todayKey);
-            if (!alreadyMarkedToday) {
-              updatedDates.add(todayKey);
-            }
-            final updatedTask = matchingTask.copyWith(
-              isCompleted: matchingTask.repeatType == 'none'
-                  ? true
-                  : matchingTask.isCompleted,
-              completedDates: updatedDates,
-            );
-
-            final saved = await taskRepo
-                .updateTask(taskId, updatedTask)
-                .timeout(_networkTimeout);
-
-            if (saved != null && !alarmAckError) {
-              confirmedIds.add(rawAlarmId);
-              anyTaskUpdated = true;
-              debugPrint("✅ Reconciled TAKEN alarm for task #$taskId ($todayKey)");
+          final normalizedId = AlarmSyncService.normalizeRootId(alarmId);
+          final taskId = int.tryParse(normalizedId);
+          if (taskId != null) {
+            if (!tasksLoadedRemotely) continue;
+            final matchingTask = tasks.firstWhereOrNull((t) => t.id == taskId);
+            if (matchingTask != null) {
+              final updatedTask = TaskRepository.applyCompletionForDay(matchingTask, todayKey);
+              final saved = await taskRepo.updateTask(taskId, updatedTask).timeout(_networkTimeout);
+              if (saved != null) {
+                confirmedIds.add(rawAlarmId);
+                anyTaskUpdated = true;
+              }
             } else {
-              debugPrint(
-                "⚠️ Leaving pending alarm $alarmId queued (saved=${saved != null}, ackErr=$alarmAckError)",
-              );
+              confirmedIds.add(rawAlarmId);
             }
-          } else if (!alarmAckError) {
-            // Task no longer exists on server and alarm_instances had no transient error.
-            confirmedIds.add(rawAlarmId);
-          }
-        } else {
-          // Non-numeric ID (e.g., UUID alarm_instance or event_<id>).
-          if (alarmAckSucceeded || (!alarmAckError && normalizedId.startsWith('event_'))) {
+          } else {
             confirmedIds.add(rawAlarmId);
           }
         }
-      }
-
-      if (confirmedIds.isNotEmpty) {
-        await NativeAlarmService.clearPendingTakenAlarmIds(confirmedIds);
-        debugPrint("🧹 Cleared ${confirmedIds.length} reconciled alarm ID(s)");
+        if (confirmedIds.isNotEmpty) {
+          await NativeAlarmService.clearPendingTakenAlarmIds(confirmedIds);
+        }
       }
 
       if (anyTaskUpdated && Get.isRegistered<TaskController>() && !isClosed) {
         unawaited(taskController.loadTasksForReceiver(user.id));
       }
     } catch (e) {
-      debugPrint("⚠️ reconcilePendingTakenAlarms error: $e");
+      debugPrint("reconcilePendingTakenAlarms error: $e");
     } finally {
       _isReconcilingTakenAlarms = false;
     }
@@ -415,59 +384,94 @@ class ReceiverDashboardController extends GetxController {
 
   Future<void> _flushPendingGeofenceEvents() async {
     if (!NativeGeofenceService.isSupported) return;
-    final pending = await NativeGeofenceService.consumePendingEvents();
+    final pending = await NativeGeofenceService.peekPendingEvents();
     if (pending.isEmpty) return;
 
     debugPrint("🔄 Flushing ${pending.length} queued native geofence event(s)");
     final user = supabase.auth.currentUser;
     if (user == null) return;
 
-    final caregiverId = _cachedCaregiverId ?? await _getCaregiverId();
-    _cachedCaregiverId = caregiverId;
+    List<String> caregiverIds;
+    try {
+      caregiverIds = await _getCaregiverIds().timeout(_networkTimeout);
+    } catch (_) {
+      caregiverIds = _cachedCaregiverIds;
+    }
+
+    final ackedIds = <String>[];
 
     for (final event in pending) {
+      final eventId = event['event_id']?.toString() ?? '';
       final lat = (event['latitude'] as num?)?.toDouble();
       final lng = (event['longitude'] as num?)?.toDouble();
-      final ts = event['timestamp']?.toString() ?? DateTime.now().toUtc().toIso8601String();
+      final ts = event['timestamp']?.toString();
       final transition = event['transition']?.toString() ?? '';
       final isOutside = event['is_outside'] == true;
       final shouldAlert = event['should_alert'] == true;
       final geofenceId = event['geofence_id']?.toString() ?? '';
 
-      if (lat != null && lng != null && !(lat == 0.0 && lng == 0.0)) {
+      // Skip events from another account cleanly (ack so queue never jams).
+      final eventReceiverId = event['receiver_id']?.toString();
+      if (eventReceiverId != null &&
+          eventReceiverId.isNotEmpty &&
+          eventReceiverId != user.id) {
+        if (eventId.isNotEmpty) ackedIds.add(eventId);
+        continue;
+      }
+
+      bool locationOk = true;
+      if (lat != null && lng != null && AdaptiveLocationPolicy.isValidLatLng(lat, lng)) {
         try {
           await supabase.from('user_locations').upsert(
             {
               'user_id': user.id,
               'latitude': lat,
               'longitude': lng,
-              'last_activity_at': ts,
-              'updated_at': ts,
+              'last_activity_at': DateTime.now().toUtc().toIso8601String(),
+              'updated_at': (ts != null && ts.isNotEmpty)
+                  ? ts
+                  : DateTime.now().toUtc().toIso8601String(),
             },
             onConflict: 'user_id',
-          );
+          ).timeout(_networkTimeout);
         } catch (e) {
-          debugPrint("⚠️ Failed flushing queued geofence location: $e");
+          locationOk = false;
+          debugPrint("⚠️ Failed flushing queued geofence location (keeping queued): $e");
         }
       }
 
-      if (shouldAlert && caregiverId != null && caregiverId.isNotEmpty) {
-        final title = transition == 'EXIT' ? 'Safe Zone Alert!' : 'Safe Zone Update';
-        final body = transition == 'EXIT'
-            ? 'The receiver has left the safe zone.'
-            : 'The receiver has returned to the safe zone.';
-        await FcmService.sendNotification(
-          receiverId: caregiverId,
-          title: title,
-          body: body,
-          type: 'location_alert',
-          extraData: {
-            'transition': transition,
-            'is_outside': isOutside.toString(),
-            if (geofenceId.isNotEmpty) 'geofence_id': geofenceId,
-          },
-        );
+      bool alertOk = true;
+      if (shouldAlert) {
+        if (caregiverIds.isEmpty) {
+          // Cannot alert without a linked caregiver; keep queued only briefly? Ack if unlinked.
+          alertOk = false;
+        } else {
+          final title = transition == 'EXIT' ? 'Safe Zone Alert!' : 'Safe Zone Update';
+          final body = transition == 'EXIT'
+              ? 'The receiver has left the safe zone.'
+              : 'The receiver has returned to the safe zone.';
+          alertOk = await _notifyAllCaregivers(
+            caregiverIds: caregiverIds,
+            title: title,
+            body: body,
+            type: 'location_alert',
+            extraData: {
+              'transition': transition,
+              'is_outside': isOutside.toString(),
+              if (geofenceId.isNotEmpty) 'geofence_id': geofenceId,
+            },
+          );
+        }
       }
+
+      if (locationOk && alertOk && eventId.isNotEmpty) {
+        ackedIds.add(eventId);
+      }
+    }
+
+    if (ackedIds.isNotEmpty) {
+      await NativeGeofenceService.ackPendingEvents(ackedIds);
+      debugPrint("✅ Acked ${ackedIds.length}/${pending.length} queued geofence event(s)");
     }
   }
 
@@ -490,8 +494,11 @@ class ReceiverDashboardController extends GetxController {
         _cachedGeofence = {'empty': true};
         _geofenceCachedAt = DateTime.now();
         _nativeGeofenceRegisteredWithBg = false;
+        _hasExitedSafeZone = false;
+        _safeZoneState = const SafeZoneEvalState(geofenceId: '');
         try {
           await CacheService.instance.set(cacheKey, {'empty': true});
+          await CacheService.instance.remove(CacheService.userKey(user.id, 'safe_zone_state'));
         } catch (_) {}
         await NativeGeofenceService.removeGeofence();
         return;
@@ -539,10 +546,53 @@ class ReceiverDashboardController extends GetxController {
     _nativeGeofenceRegisteredWithBg = result.isSuccess;
     debugPrint("🛡️ Native geofence register result: ${result.status} (${result.message ?? 'ok'})");
 
+    if (result.needsFinePermission) {
+      locationIsApproximateOnly.value = true;
+      locationStatusMessage.value = "Precise location needed for Safe Zone alerts";
+      hasLocationIssue.value = true;
+      if (!_promptedPreciseLocation && !isClosed) {
+        _promptedPreciseLocation = true;
+        _maybePromptPreciseLocationRationale();
+      }
+    } else if (result.isSuccess) {
+      locationIsApproximateOnly.value = false;
+    }
+
     if (result.needsBackgroundPermission && !_promptedBackgroundPermission && !isClosed) {
       _promptedBackgroundPermission = true;
       _maybePromptBackgroundLocationRationale();
     }
+  }
+
+  void _maybePromptPreciseLocationRationale() {
+    if (Get.isDialogOpen == true || Get.context == null) return;
+    Get.dialog(
+      AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: const Text('Precise Location Needed'),
+        content: const Text(
+          'ElderCare currently has only approximate location access. Safe Zone alerts require "Precise location" in Settings so we can reliably detect exits without false alarms.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Get.back(),
+            child: const Text('Not Now'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFF7AB7A7),
+              foregroundColor: Colors.white,
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+            ),
+            onPressed: () async {
+              Get.back();
+              await openAppSettings();
+            },
+            child: const Text('Open Settings'),
+          ),
+        ],
+      ),
+    );
   }
 
   void _maybePromptBackgroundLocationRationale() {
@@ -550,9 +600,10 @@ class ReceiverDashboardController extends GetxController {
     Get.dialog(
       AlertDialog(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        title: const Text('Background Safe Zone Access'),
+        title: const Text('Background Location Disclosure'),
         content: const Text(
-          'To keep Safe Zone alerts working even when ElderCare is closed or the screen is locked, please allow location access "All the time" in Settings.',
+          'ElderCare collects location data to enable Safe Zone alerts for your linked caregiver even when the app is closed or not in use.\n\n'
+          'You can pause sharing or revoke permission anytime from your dashboard or Android Settings.',
         ),
         actions: [
           TextButton(
@@ -572,19 +623,123 @@ class ReceiverDashboardController extends GetxController {
                 await _syncNativeGeofenceFromCacheOrServer();
               }
             },
-            child: const Text('Allow'),
+            child: const Text('I Agree & Allow'),
           ),
         ],
       ),
     );
   }
 
+  /// Explicit pre-tracking informed consent gate (REL-09, DPDP Sec 6 / Rule 3).
+  Future<void> promptTrackingConsent({bool force = false}) async {
+    final user = supabase.auth.currentUser;
+    if (user == null || isClosed) return;
+    if (!force && (_promptedTrackingConsent || Get.isDialogOpen == true || Get.context == null)) {
+      return;
+    }
+    _promptedTrackingConsent = true;
+
+    final accepted = await Get.dialog<bool>(
+      AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: const Text('Consent to Share Care Data'),
+        content: const SingleChildScrollView(
+          child: Text(
+            'ElderCare shares the following with your linked caregiver(s) to coordinate care:\n\n'
+            '• Location & Safe Zone enter/exit alerts (including when closed, if you allow "All the time")\n'
+            '• Daily step count (only if you allow Health Connect)\n'
+            '• Daily mood check-ins, battery level & task completions\n'
+            '• SOS alerts when you press SOS (not a replacement for 112)\n\n'
+            'You can pause sharing, unlink any caregiver, or delete your account anytime.',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Get.back(result: false),
+            child: const Text('Not Now'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFF7AB7A7),
+              foregroundColor: Colors.white,
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+            ),
+            onPressed: () => Get.back(result: true),
+            child: const Text('I Consent'),
+          ),
+        ],
+      ),
+      barrierDismissible: false,
+    );
+
+    if (accepted == true) {
+      await ConsentService.recordConsent(
+        userId: user.id,
+        purpose: 'location_and_care_sharing',
+        granted: true,
+      );
+      hasTrackingConsent.value = true;
+      isSharingPaused.value = false;
+      await startAutomaticLocationSharing();
+    } else {
+      await ConsentService.recordConsent(
+        userId: user.id,
+        purpose: 'location_and_care_sharing',
+        granted: false,
+      );
+      hasTrackingConsent.value = false;
+      isSharingLocation.value = false;
+      locationStatusMessage.value = "Sharing off — consent required";
+    }
+  }
+
+  /// Allows the elder to pause or resume location sharing anytime (REL-09).
+  Future<void> togglePauseSharing() async {
+    final user = supabase.auth.currentUser;
+    if (user == null || isClosed) return;
+
+    if (!hasTrackingConsent.value) {
+      await promptTrackingConsent(force: true);
+      return;
+    }
+
+    final pause = !isSharingPaused.value;
+    await ConsentService.setSharingPaused(userId: user.id, paused: pause);
+    isSharingPaused.value = pause;
+
+    if (pause) {
+      _locationTimer?.cancel();
+      _locationTimer = null;
+      _locationStarted = false;
+      isSharingLocation.value = false;
+      hasLocationIssue.value = false;
+      locationStatusMessage.value = "Sharing paused by you";
+      await NativeGeofenceService.removeGeofence();
+      Get.snackbar(
+        'Sharing Paused',
+        'Location & Safe Zone sharing are paused. Tap Resume anytime.',
+        snackPosition: SnackPosition.BOTTOM,
+      );
+    } else {
+      locationStatusMessage.value = "Resuming sharing...";
+      await startAutomaticLocationSharing();
+      await _syncNativeGeofenceFromCacheOrServer();
+      Get.snackbar(
+        'Sharing Resumed',
+        'Location & Safe Zone sharing are active again.',
+        snackPosition: SnackPosition.BOTTOM,
+      );
+    }
+  }
+
+  Future<bool> _showHealthConnectDisclosure() => showHealthConnectDisclosureDialog();
+
   Future<void> _notifyCaregiverAppOpened() async {
     try {
-      final caregiverId = await _getCaregiverId().timeout(_networkTimeout);
-      if (caregiverId != null) {
-        await FcmService.sendNotification(
-          receiverId: caregiverId,
+      final caregiverIds = await _getCaregiverIds().timeout(_networkTimeout);
+      if (caregiverIds.isNotEmpty) {
+        await _notifyAllCaregivers(
+          caregiverIds: caregiverIds,
           title: "Receiver Online",
           body: "The care receiver has just opened the app.",
           type: "app_opened",
@@ -595,12 +750,24 @@ class ReceiverDashboardController extends GetxController {
     }
   }
 
+  /// Marks controller as logging out so [onClose] never fires an unawaited
+  /// Postgres upsert that races with `supabase.auth.signOut()`.
+  void prepareForLogout() {
+    _skipFlushOnClose = true;
+    _locationTimer?.cancel();
+    _locationTimer = null;
+    _stepsFlushTimer?.cancel();
+    _stepsFlushTimer = null;
+  }
+
   @override
   void onClose() {
     debugPrint("🧹 ReceiverDashboardController disposed");
     NativeGeofenceService.setTransitionListener(null);
     _authStateSub?.cancel();
-    flushLocationToDatabase();
+    if (!_skipFlushOnClose && supabase.auth.currentUser != null) {
+      flushLocationToDatabase();
+    }
     _cleanupTrackingChannel();
     _stepsFlushTimer?.cancel();
     _stepsFlushTimer = null;
@@ -659,8 +826,81 @@ class ReceiverDashboardController extends GetxController {
     // Start hardware/permission services after releasing the loading spinner
     // so slow GPS fixes, OS prompts, or Health Connect never block the UI.
     if (hasUser && !isClosed) {
-      unawaited(startAutomaticLocationSharing());
-      unawaited(startStepTracking());
+      final uid = supabase.auth.currentUser!.id;
+      hasTrackingConsent.value = ConsentService.hasActiveTrackingConsent(uid);
+      isSharingPaused.value = ConsentService.isSharingPaused(uid);
+
+      if (uid.isNotEmpty) {
+        unawaited(AlarmSyncService.syncAllAlarmsToDevice(userId: uid, supabase: supabase));
+        unawaited(AlarmSyncService.checkAndReportAlarmReadiness(supabase: supabase, userId: uid));
+      }
+      // Run permission prompts strictly one at a time so older users never face
+      // stacked OS dialogs (A11Y-09).
+      unawaited(_runSequentialPermissionSetup());
+    }
+  }
+
+  Future<void> _runSequentialPermissionSetup() async {
+    await _maybePromptNotificationPermission();
+    if (isClosed) return;
+
+    if (!hasTrackingConsent.value) {
+      locationStatusMessage.value = "Sharing off — consent required";
+      isSharingLocation.value = false;
+      await promptTrackingConsent();
+    } else if (isSharingPaused.value) {
+      locationStatusMessage.value = "Sharing paused by you";
+      isSharingLocation.value = false;
+    } else {
+      await startAutomaticLocationSharing();
+    }
+    if (isClosed) return;
+
+    await startStepTracking(interactive: true);
+  }
+
+  Future<void> _maybePromptNotificationPermission() async {
+    if (_promptedNotificationPermission || isClosed) return;
+    _promptedNotificationPermission = true;
+    try {
+      final alreadyGranted = await NotificationService.hasPermission();
+      if (alreadyGranted || isClosed) return;
+      if (Get.context != null && Get.isDialogOpen != true) {
+        final agreed = await Get.dialog<bool>(
+          AlertDialog(
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+            title: const Text('Allow Medicine & SOS Alerts'),
+            content: const Text(
+              'ElderCare needs notification permission so medicine alarms, reminders, and messages from your caregiver can reach you on time.',
+            ),
+            actions: [
+              TextButton(
+                style: TextButton.styleFrom(minimumSize: const Size(64, 48)),
+                onPressed: () => Get.back(result: false),
+                child: const Text('Not Now'),
+              ),
+              const SizedBox(width: 12),
+              ElevatedButton(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF7AB7A7),
+                  foregroundColor: Colors.white,
+                  minimumSize: const Size(80, 48),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+                onPressed: () => Get.back(result: true),
+                child: const Text('Allow'),
+              ),
+            ],
+          ),
+          barrierDismissible: false,
+        );
+        if (agreed != true || isClosed) return;
+      }
+      await NotificationService.requestPermissionIfNeeded();
+    } catch (e) {
+      debugPrint('⚠️ Notification permission setup skipped: $e');
     }
   }
   
@@ -671,8 +911,6 @@ class ReceiverDashboardController extends GetxController {
         DateTime.now().difference(lastDeviceSync!).inMinutes < 5) {
       return;
     }
-
-    lastDeviceSync = DateTime.now();
 
     final user = supabase.auth.currentUser;
     if (user == null) return;
@@ -692,6 +930,9 @@ class ReceiverDashboardController extends GetxController {
       },
       onConflict: 'user_id',
     );
+
+    // Record sync time ONLY after upsert succeeds so offline failures retry cleanly.
+    lastDeviceSync = DateTime.now();
 
     if (Get.isRegistered<ActivityController>()) {
       Get.find<ActivityController>().markActive(syncToServer: false);
@@ -716,7 +957,13 @@ class ReceiverDashboardController extends GetxController {
       return;
     }
 
-    final last = DateTime.parse(res['updated_at']).toLocal();
+    final last = AdaptiveLocationPolicy.parseServerTimestampToLocal(
+      res['updated_at']?.toString(),
+    );
+    if (last == null) {
+      isDeviceConnected.value = false;
+      return;
+    }
     isDeviceConnected.value =
         DateTime.now().difference(last).inMinutes <= 10;
 
@@ -726,12 +973,12 @@ class ReceiverDashboardController extends GetxController {
   
   // LOCATION SHARING (LOGGED)
   
-  Future<void> startAutomaticLocationSharing() async {
+  Future<void> startAutomaticLocationSharing({bool interactive = true}) async {
     if (_locationStarted || _isStartingLocation || isClosed) return;
     _isStartingLocation = true;
 
     try {
-      debugPrint("📍 Starting location sharing");
+      debugPrint("📍 Starting location sharing (interactive=$interactive)");
 
       final user = supabase.auth.currentUser;
       if (user == null) return;
@@ -739,33 +986,54 @@ class ReceiverDashboardController extends GetxController {
       bool serviceEnabled = await Geolocator.isLocationServiceEnabled();
 
       if (!serviceEnabled) {
-        locationStatusMessage.value = "Enable GPS";
-        if (!_promptedLocationSettings) {
+        locationStatusMessage.value = "Turn on GPS to share location";
+        hasLocationIssue.value = true;
+        if (interactive && !_promptedLocationSettings) {
           _promptedLocationSettings = true;
           await Geolocator.openLocationSettings();
           serviceEnabled = await Geolocator.isLocationServiceEnabled();
         }
         if (!serviceEnabled) {
-          debugPrint("❌ Location still disabled");
+          debugPrint("❌ Location still disabled (will retry on resume)");
           return;
         }
       }
 
       LocationPermission permission = await Geolocator.checkPermission();
-      if (permission == LocationPermission.denied) {
+      if (permission == LocationPermission.denied && interactive) {
+        if (!_promptedFineLocationRationale) {
+          _promptedFineLocationRationale = true;
+          final agreed = await _showFineLocationRationaleDialog();
+          if (!agreed) {
+            locationStatusMessage.value = "Location permission needed for safety sharing";
+            hasLocationIssue.value = true;
+            return;
+          }
+        }
         permission = await Geolocator.requestPermission();
       }
 
-      if (permission == LocationPermission.denied ||
-          permission == LocationPermission.deniedForever) {
-        locationStatusMessage.value = "Permission denied";
+      if (permission == LocationPermission.deniedForever) {
+        locationPermissionDeniedForever.value = true;
+        locationStatusMessage.value = "Location permission blocked — open Settings to enable";
+        hasLocationIssue.value = true;
+        debugPrint("❌ Location permission denied forever");
+        return;
+      }
+
+      if (permission == LocationPermission.denied) {
+        locationPermissionDeniedForever.value = false;
+        locationStatusMessage.value = "Location permission denied";
+        hasLocationIssue.value = true;
         debugPrint("❌ Location permission denied");
         return;
       }
 
-      if (isClosed) return;
+      if (isClosed || supabase.auth.currentUser?.id != user.id) return;
 
       debugPrint("✅ Location permission granted: $permission");
+      locationPermissionDeniedForever.value = false;
+      hasLocationIssue.value = false;
       _locationStarted = true;
       isSharingLocation.value = true;
       locationStatusMessage.value = "Sharing location";
@@ -787,6 +1055,45 @@ class ReceiverDashboardController extends GetxController {
       debugPrint("❌ Location sharing setup error: $e");
     } finally {
       _isStartingLocation = false;
+    }
+  }
+
+  Future<bool> _showFineLocationRationaleDialog() async {
+    if (Get.context == null || isClosed) return true;
+    final result = await Get.dialog<bool>(
+      AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: const Text('Share Location with Caregiver'),
+        content: const Text(
+          'ElderCare shares your precise location with your linked caregiver so they can check on you and receive Safe Zone or SOS alerts.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Get.back(result: false),
+            child: const Text('Not Now'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFF7AB7A7),
+              foregroundColor: Colors.white,
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+            ),
+            onPressed: () => Get.back(result: true),
+            child: const Text('Continue'),
+          ),
+        ],
+      ),
+      barrierDismissible: false,
+    );
+    return result == true;
+  }
+
+  Future<void> openLocationPermissionSettings() async {
+    final serviceEnabled = await Geolocator.isLocationServiceEnabled();
+    if (!serviceEnabled) {
+      await Geolocator.openLocationSettings();
+    } else {
+      await openAppSettings();
     }
   }
 
@@ -818,6 +1125,7 @@ class ReceiverDashboardController extends GetxController {
     String userId,
     double lat,
     double lng, {
+    DateTime? fixTimestampUtc,
     bool isLifecycleFlush = false,
   }) async {
     if (_isSyncingLocationToDb) return;
@@ -842,6 +1150,8 @@ class ReceiverDashboardController extends GetxController {
 
     _isSyncingLocationToDb = true;
     try {
+      // Never lie about the fix age: store the real GPS fix timestamp in `updated_at`.
+      final fixIso = (fixTimestampUtc ?? now).toUtc().toIso8601String();
       final nowIso = now.toUtc().toIso8601String();
       await supabase.from('user_locations').upsert(
         {
@@ -849,7 +1159,7 @@ class ReceiverDashboardController extends GetxController {
           'latitude': lat,
           'longitude': lng,
           'last_activity_at': nowIso,
-          'updated_at': nowIso,
+          'updated_at': fixIso,
         },
         onConflict: 'user_id',
       );
@@ -865,7 +1175,7 @@ class ReceiverDashboardController extends GetxController {
         actCtrl.recordServerSync(now);
         actCtrl.markActive(syncToServer: false);
       }
-      debugPrint("💾 Location synced to Postgres (flush=$isLifecycleFlush)");
+      debugPrint("💾 Location synced to Postgres (flush=$isLifecycleFlush, fix=$fixIso)");
     } catch (e) {
       // Retain dirty flag and apply retry backoff to avoid hammering Supabase when offline.
       _locationDirty = true;
@@ -884,6 +1194,7 @@ class ReceiverDashboardController extends GetxController {
         user.id,
         _lastLatitude!,
         _lastLongitude!,
+        fixTimestampUtc: _lastFixTimestamp,
         isLifecycleFlush: true,
       );
     }
@@ -899,6 +1210,7 @@ class ReceiverDashboardController extends GetxController {
 
       final accuracy = AdaptiveLocationPolicy.accuracyForMode(_trackingMode);
       Position? position;
+      bool usedLastKnown = false;
       try {
         position = await Geolocator.getCurrentPosition(
           locationSettings: LocationSettings(
@@ -910,19 +1222,32 @@ class ReceiverDashboardController extends GetxController {
         debugPrint("⚠️ getCurrentPosition (${accuracy.name}) timed out/failed ($e); trying last known position");
         try {
           position = await Geolocator.getLastKnownPosition();
+          usedLastKnown = position != null;
         } catch (lastErr) {
           debugPrint("⚠️ getLastKnownPosition failed: $lastErr");
         }
       }
 
+      // Guard against logout / account switch / disposal during async GPS wait.
+      if (isClosed || supabase.auth.currentUser?.id != user.id) return;
+
       if (position == null ||
           !AdaptiveLocationPolicy.isValidLatLng(position.latitude, position.longitude)) {
-        locationStatusMessage.value = "Waiting for GPS...";
+        locationStatusMessage.value = "Waiting for GPS fix...";
+        hasLocationIssue.value = true;
         debugPrint("⚠️ No valid location fix available for this tick");
         return;
       }
 
-      // Evaluate movement-aware adaptive mode before scheduling the next tick.
+      // Preserve the REAL fix timestamp (never re-stamp a stale cached fix as DateTime.now()).
+      final nowUtc = DateTime.now().toUtc();
+      final fixTimestampUtc = position.timestamp.toUtc();
+      final isFreshFix = !usedLastKnown ||
+          AdaptiveLocationPolicy.isFixFresh(fixTimestampUtc, now: nowUtc);
+
+      final fixIso = fixTimestampUtc.toIso8601String();
+
+      // Evaluate movement-aware adaptive mode only using valid fixes.
       final evaluation = AdaptiveLocationPolicy.evaluateTrackingMode(
         isOutsideSafeZone: _hasExitedSafeZone,
         previousLat: _lastLatitude,
@@ -935,20 +1260,24 @@ class ReceiverDashboardController extends GetxController {
       _stationaryStreak = evaluation.stationaryStreak;
       _trackingMode = evaluation.mode;
 
-      locationStatusMessage.value = "Sharing location";
+      if (isFreshFix) {
+        locationStatusMessage.value = "Sharing location";
+        hasLocationIssue.value = false;
+      } else {
+        locationStatusMessage.value = "Using older GPS fix — move near window";
+        hasLocationIssue.value = true;
+      }
       _lastLatitude = position.latitude;
       _lastLongitude = position.longitude;
+      _lastFixTimestamp = fixTimestampUtc;
       _locationDirty = true;
 
       debugPrint(
-        "📍 Broadcasting live location (${_trackingMode.name}, "
-        "moved=${evaluation.displacementMeters?.round() ?? 0}m) → "
-        "lat: ${position.latitude}, lng: ${position.longitude}",
+        "📍 Broadcasting location (${_trackingMode.name}, acc=${position.accuracy.round()}m, "
+        "cached=$usedLastKnown, fresh=$isFreshFix, moved=${evaluation.displacementMeters?.round() ?? 0}m)",
       );
 
-      final nowIso = DateTime.now().toUtc().toIso8601String();
-
-      // 1. WebSocket Broadcast to Caregiver (0% DB CPU)
+      // 1. WebSocket Broadcast to Caregiver (carries real fix timestamp so UI shows true age)
       try {
         _initTrackingChannel(user.id);
         await _trackingChannel?.sendBroadcastMessage(
@@ -956,10 +1285,11 @@ class ReceiverDashboardController extends GetxController {
           payload: {
             'latitude': position.latitude,
             'longitude': position.longitude,
-            'updated_at': nowIso,
+            'accuracy': position.accuracy,
+            'updated_at': fixIso,
           },
         );
-        debugPrint("📡 Broadcasted live location via WebSocket");
+        debugPrint("📡 Broadcasted location via WebSocket (fix=$fixIso)");
       } catch (e) {
         debugPrint("⚠️ Realtime broadcast error: $e");
       }
@@ -969,11 +1299,22 @@ class ReceiverDashboardController extends GetxController {
         Get.find<ActivityController>().markActive(syncToServer: false);
       }
 
-      // 3. Throttled, dirty-checked, distance-filtered Postgres backup write
-      await _syncLocationToPostgres(user.id, position.latitude, position.longitude);
+      // 3. Throttled, dirty-checked, distance-filtered Postgres backup write (with real fix time)
+      await _syncLocationToPostgres(
+        user.id,
+        position.latitude,
+        position.longitude,
+        fixTimestampUtc: fixTimestampUtc,
+      );
 
-      // 4. Foreground geofence evaluation (native handles background alerts)
-      await _checkSafeZone(position.latitude, position.longitude);
+      // 4. Foreground geofence evaluation (skip stale cached fixes!)
+      if (isFreshFix) {
+        await _checkSafeZone(
+          position.latitude,
+          position.longitude,
+          accuracyMeters: position.accuracy,
+        );
+      }
 
       debugPrint("📍 Location tick completed (next=${AdaptiveLocationPolicy.intervalForMode(_trackingMode, config: trackingConfig).inSeconds}s)");
     } catch (e) {
@@ -984,11 +1325,39 @@ class ReceiverDashboardController extends GetxController {
     }
   }
 
-  Future<void> _checkSafeZone(double lat, double lng) async {
+  Future<void> _loadSafeZoneStateIfNeeded(String userId) async {
+    if (_safeZoneStateLoaded) return;
+    _safeZoneStateLoaded = true;
+    try {
+      final stateKey = CacheService.userKey(userId, 'safe_zone_state');
+      final cached = CacheService.instance.get<Map<String, dynamic>>(
+        stateKey,
+        fromJson: (j) => Map<String, dynamic>.from(j as Map),
+      );
+      if (cached != null) {
+        _safeZoneState = SafeZoneEvalState.fromJson(cached.data);
+        _hasExitedSafeZone = _safeZoneState.isOutside;
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _persistSafeZoneState(String userId) async {
+    try {
+      final stateKey = CacheService.userKey(userId, 'safe_zone_state');
+      await CacheService.instance.set(stateKey, _safeZoneState.toJson());
+    } catch (_) {}
+  }
+
+  Future<void> _checkSafeZone(
+    double lat,
+    double lng, {
+    double? accuracyMeters,
+  }) async {
     final user = supabase.auth.currentUser;
     if (user == null) return;
 
     try {
+      await _loadSafeZoneStateIfNeeded(user.id);
       final cacheKey = CacheService.userKey(user.id, 'geofence');
 
       // 1. Read from local in-memory cache first
@@ -1018,12 +1387,14 @@ class ReceiverDashboardController extends GetxController {
             .maybeSingle();
 
         if (res == null) {
-          // Cache negative result with TTL to avoid repeated queries when no geofence exists
           _cachedGeofence = {'empty': true};
           _geofenceCachedAt = DateTime.now();
           _nativeGeofenceRegisteredWithBg = false;
+          _hasExitedSafeZone = false;
+          _safeZoneState = const SafeZoneEvalState(geofenceId: '');
           try {
             await CacheService.instance.set(cacheKey, {'empty': true});
+            await CacheService.instance.remove(CacheService.userKey(user.id, 'safe_zone_state'));
           } catch (_) {}
           await NativeGeofenceService.removeGeofence();
           return;
@@ -1041,42 +1412,68 @@ class ReceiverDashboardController extends GetxController {
         return;
       }
 
-      // Escalate tracking mode in real time on Safe Zone breach/return.
       final double sLat = (_cachedGeofence!['latitude'] as num).toDouble();
       final double sLng = (_cachedGeofence!['longitude'] as num).toDouble();
-      final int radius = (_cachedGeofence!['radius'] as num).toInt();
-      final distance = Geolocator.distanceBetween(lat, lng, sLat, sLng);
-      final nowOutside = distance > radius;
+      final num? rawRadius = _cachedGeofence!['radius'] as num?;
+      final String geofenceId = _cachedGeofence!['id']?.toString() ?? 'gf_${user.id}';
 
-      if (nowOutside) {
+      final eval = SafeZoneEvaluator.evaluate(
+        geofenceId: geofenceId,
+        centerLat: sLat,
+        centerLng: sLng,
+        rawRadiusMeters: rawRadius,
+        fixLat: lat,
+        fixLng: lng,
+        accuracyMeters: accuracyMeters,
+        currentState: _safeZoneState,
+        now: DateTime.now(),
+      );
+
+      if (eval.invalidZone) {
+        debugPrint("⚠️ Ignoring invalid geofence config (id=$geofenceId, r=$rawRadius)");
+        return;
+      }
+      if (eval.ignoredForLowAccuracy) {
+        debugPrint("⚠️ Skipping Safe Zone eval due to low GPS accuracy (${accuracyMeters?.round()}m)");
+        return;
+      }
+
+      final previousOutside = _safeZoneState.isOutside;
+      _safeZoneState = eval.nextState;
+      _hasExitedSafeZone = eval.nextState.isOutside;
+      unawaited(_persistSafeZoneState(user.id));
+
+      if (_hasExitedSafeZone) {
         _setTrackingMode(TrackingMode.breach);
-      } else if (_hasExitedSafeZone) {
+      } else if (previousOutside) {
         _stationaryStreak = 0;
         _setTrackingMode(TrackingMode.moving);
       }
 
       // When native Android GeofencingClient is active with background permission,
-      // avoid sending duplicate exit alerts from the foreground Dart timer.
+      // avoid sending duplicate transition alerts from the foreground Dart timer.
       if (_nativeGeofenceRegisteredWithBg) {
-        _hasExitedSafeZone = nowOutside;
         return;
       }
 
-      if (nowOutside) {
-        if (!_hasExitedSafeZone) {
-          _hasExitedSafeZone = true;
-          final caregiverId = await _getCaregiverId();
-          if (caregiverId != null) {
-            await FcmService.sendNotification(
-              receiverId: caregiverId,
-              title: "Safe Zone Alert!",
-              body: "The receiver has left the safe zone.",
-              type: "location_alert"
-            );
-          }
+      if (eval.shouldNotify && eval.transition != SafeZoneTransition.none) {
+        final caregiverIds = await _getCaregiverIds();
+        if (caregiverIds.isNotEmpty) {
+          final isExit = eval.transition == SafeZoneTransition.exit;
+          await _notifyAllCaregivers(
+            caregiverIds: caregiverIds,
+            title: isExit ? "Safe Zone Alert!" : "Safe Zone Update",
+            body: isExit
+                ? "The receiver has left the safe zone."
+                : "The receiver has returned to the safe zone.",
+            type: "location_alert",
+            extraData: {
+              'transition': isExit ? 'EXIT' : 'ENTER',
+              'is_outside': isExit.toString(),
+              'geofence_id': geofenceId,
+            },
+          );
         }
-      } else {
-        _hasExitedSafeZone = false;
       }
     } catch (e) {
       debugPrint("Geofence check error: $e");
@@ -1088,7 +1485,48 @@ class ReceiverDashboardController extends GetxController {
 
   final Health _health = Health();
 
-  Future<void> startStepTracking() async {
+  String _hcPromptedKey(String userId) =>
+      CacheService.userKey(userId, 'health_connect_prompted');
+  String _hcOsRequestedKey(String userId) =>
+      CacheService.userKey(userId, 'health_connect_os_requested');
+
+  bool _hasPromptedHealthConnect(String userId) {
+    final cached = CacheService.instance.get<Map<String, dynamic>>(
+      _hcPromptedKey(userId),
+      fromJson: (j) => Map<String, dynamic>.from(j as Map),
+    );
+    return cached?.data['prompted'] == true;
+  }
+
+  Future<void> _markHealthConnectPrompted(String userId) async {
+    _healthDialogShown = true;
+    await CacheService.instance.set(_hcPromptedKey(userId), {'prompted': true});
+  }
+
+  bool _hasRequestedHealthConnectOs(String userId) {
+    final cached = CacheService.instance.get<Map<String, dynamic>>(
+      _hcOsRequestedKey(userId),
+      fromJson: (j) => Map<String, dynamic>.from(j as Map),
+    );
+    return cached?.data['requested'] == true;
+  }
+
+  Future<void> _markHealthConnectOsRequested(String userId) async {
+    await CacheService.instance.set(_hcOsRequestedKey(userId), {'requested': true});
+  }
+
+  void _setHealthConnectDisconnected({
+    required String message,
+    required String subtitle,
+    required String actionLabel,
+  }) {
+    hasHealthConnectIssue.value = true;
+    healthConnectStatusMessage.value = message;
+    healthConnectSubtitle.value = subtitle;
+    healthConnectActionLabel.value = actionLabel;
+  }
+
+  Future<void> startStepTracking({bool interactive = false}) async {
     if (_stepsStarted || _isStartingSteps || isClosed) return;
     _isStartingSteps = true;
 
@@ -1098,19 +1536,61 @@ class ReceiverDashboardController extends GetxController {
       return;
     }
 
+    final shouldAutoPrompt =
+        interactive && !_healthDialogShown && !_hasPromptedHealthConnect(user.id);
+
     try {
-      // Request permission for reading step data
+      // Check Health Connect SDK availability via structured API (not brittle error strings).
+      final sdkStatus = await _health.getHealthConnectSdkStatus();
+      if (sdkStatus != null && sdkStatus != HealthConnectSdkStatus.sdkAvailable) {
+        final needsUpdate = sdkStatus ==
+            HealthConnectSdkStatus.sdkUnavailableProviderUpdateRequired;
+        _setHealthConnectDisconnected(
+          message: needsUpdate
+              ? "Health Connect needs an update"
+              : "Step tracking is off",
+          subtitle: needsUpdate
+              ? "Optional · Tap to update"
+              : "Optional · Health Connect not installed",
+          actionLabel: needsUpdate ? "Update" : "Install",
+        );
+        if (shouldAutoPrompt && !isClosed) {
+          await _markHealthConnectPrompted(user.id);
+          await showHealthConnectDialog(needsUpdate: needsUpdate);
+        }
+        return;
+      }
+
+      // Check existing permission first without interrupting the user.
       final types = [HealthDataType.STEPS];
+      final alreadyGranted = await _health.hasPermissions(types);
+      bool granted = alreadyGranted == true;
 
-      bool requested = await _health.requestAuthorization(types);
+      if (!granted) {
+        if (shouldAutoPrompt && !isClosed) {
+          await _markHealthConnectPrompted(user.id);
+          final disclosed = await _showHealthConnectDisclosure();
+          if (disclosed && !isClosed) {
+            await _markHealthConnectOsRequested(user.id);
+            granted = await _health.requestAuthorization(types);
+          }
+        }
+      }
 
-      if (!requested) {
-        debugPrint("❌ Health permission denied");
+      if (!granted) {
+        _setHealthConnectDisconnected(
+          message: "Step tracking is off",
+          subtitle: "Optional · Tap to allow in Health Connect",
+          actionLabel: "Enable",
+        );
+        debugPrint("ℹ️ Health Connect step access not enabled");
         return;
       }
 
       if (isClosed) return;
 
+      hasHealthConnectIssue.value = false;
+      healthConnectStatusMessage.value = "";
       _stepsStarted = true;
       debugPrint("✅ Health permission granted");
 
@@ -1123,14 +1603,69 @@ class ReceiverDashboardController extends GetxController {
       debugPrint("🚶 Health step tracking started");
     } catch (e) {
       debugPrint("❌ Health step tracking error: $e");
+      _setHealthConnectDisconnected(
+        message: "Step tracking unavailable",
+        subtitle: "Optional · Tap to check Health Connect",
+        actionLabel: "Open",
+      );
 
-      if (!_healthDialogShown &&
-          e.toString().contains("Health Connect is not available")) {
-        _healthDialogShown = true;
-        showHealthConnectDialog();
+      if (shouldAutoPrompt &&
+          !isClosed &&
+          e.toString().toLowerCase().contains("health connect")) {
+        await _markHealthConnectPrompted(user.id);
+        await showHealthConnectDialog();
       }
     } finally {
       _isStartingSteps = false;
+    }
+  }
+
+  /// Triggered when the care receiver explicitly taps the Health Connect banner.
+  /// Navigates directly to Health Connect permissions when available and already
+  /// prompted, or opens the matching install/disclosure dialog otherwise.
+  Future<void> openHealthConnectPermissions() async {
+    final user = supabase.auth.currentUser;
+    if (user == null || isClosed) return;
+
+    try {
+      final sdkStatus = await _health.getHealthConnectSdkStatus();
+      if (sdkStatus != null && sdkStatus != HealthConnectSdkStatus.sdkAvailable) {
+        await _markHealthConnectPrompted(user.id);
+        await showHealthConnectDialog(
+          needsUpdate: sdkStatus ==
+              HealthConnectSdkStatus.sdkUnavailableProviderUpdateRequired,
+        );
+        return;
+      }
+
+      final types = [HealthDataType.STEPS];
+      final alreadyGranted = await _health.hasPermissions(types);
+      if (alreadyGranted == true) {
+        await startStepTracking(interactive: false);
+        return;
+      }
+
+      // If we already triggered the OS prompt before, Android may suppress it
+      // silently — jump directly to Health Connect's permissions screen instead.
+      if (_hasRequestedHealthConnectOs(user.id)) {
+        await openHealthConnectPermissionsScreen();
+        return;
+      }
+
+      await _markHealthConnectPrompted(user.id);
+      final disclosed = await _showHealthConnectDisclosure();
+      if (!disclosed || isClosed) return;
+
+      await _markHealthConnectOsRequested(user.id);
+      final granted = await _health.requestAuthorization(types);
+      if (granted) {
+        await startStepTracking(interactive: false);
+      } else {
+        await openHealthConnectPermissionsScreen();
+      }
+    } catch (e) {
+      debugPrint("Health Connect open permissions error: $e");
+      await openHealthConnectPermissionsScreen();
     }
   }
 
@@ -1165,7 +1700,7 @@ class ReceiverDashboardController extends GetxController {
     try {
       final now = DateTime.now();
       final midnight = DateTime(now.year, now.month, now.day);
-      final dateKey = midnight.toIso8601String().substring(0, 10);
+      final dateKey = DateFormat('yyyy-MM-dd').format(midnight);
 
       // Hydrate last-synced snapshot from disk cache once so restarts skip unchanged writes.
       final cacheKey = CacheService.userKey(user.id, 'steps_sync_state');
@@ -1182,7 +1717,41 @@ class ReceiverDashboardController extends GetxController {
         } catch (_) {}
       }
 
-      final steps = await _health.getTotalStepsInInterval(midnight, now) ?? 0;
+      // Midnight rollover: flush yesterday's final step total once so steps walked
+      // between the last evening tick and 23:59 are not lost.
+      if (_lastSyncedStepDate != null && _lastSyncedStepDate != dateKey) {
+        final prevDate = DateTime.tryParse(_lastSyncedStepDate!);
+        if (prevDate != null) {
+          final prevStart = DateTime(prevDate.year, prevDate.month, prevDate.day);
+          final prevEnd = prevStart
+              .add(const Duration(days: 1))
+              .subtract(const Duration(milliseconds: 1));
+          try {
+            final prevSteps = await _health.getTotalStepsInInterval(prevStart, prevEnd);
+            if (prevSteps != null && prevSteps >= 0 && prevSteps != _lastSyncedSteps) {
+              await supabase.from('steps_data').upsert(
+                {
+                  'user_id': user.id,
+                  'date': _lastSyncedStepDate!,
+                  'steps': prevSteps,
+                  'updated_at': DateTime.now().toUtc().toIso8601String(),
+                },
+                onConflict: 'user_id,date',
+              );
+              debugPrint("🌙 Flushed final prior-day steps for $_lastSyncedStepDate: $prevSteps");
+            }
+          } catch (e) {
+            debugPrint("⚠️ Prior-day step rollover flush failed: $e");
+          }
+        }
+      }
+
+      final rawSteps = await _health.getTotalStepsInInterval(midnight, now);
+      if (rawSteps == null) {
+        debugPrint("ℹ️ Health Connect returned null steps (no data source yet); skipping 0 overwrite");
+        return;
+      }
+      final steps = rawSteps;
       debugPrint("🚶 Today's steps from Health API: $steps");
 
       if (!shouldSyncSteps(
@@ -1244,6 +1813,7 @@ class ReceiverDashboardController extends GetxController {
     try {
       // Always request a FRESH high-accuracy GPS fix first for SOS (never stale cache first).
       Position? position;
+      bool usedLastKnown = false;
       try {
         position = await Geolocator.getCurrentPosition(
           locationSettings: LocationSettings(
@@ -1255,6 +1825,7 @@ class ReceiverDashboardController extends GetxController {
         debugPrint("⚠️ Fresh high-accuracy SOS fix timed out/failed ($locErr); trying last known fallback");
         try {
           position = await Geolocator.getLastKnownPosition();
+          usedLastKnown = position != null;
         } catch (_) {}
       }
 
@@ -1262,11 +1833,17 @@ class ReceiverDashboardController extends GetxController {
           AdaptiveLocationPolicy.isValidLatLng(position.latitude, position.longitude);
       final double lat = hasLocation ? position.latitude : 0.0;
       final double lng = hasLocation ? position.longitude : 0.0;
-      final String msg = hasLocation
-          ? 'Emergency SOS triggered'
-          : 'Emergency SOS triggered (Location unavailable)';
+      String msg = 'Emergency SOS triggered';
+      if (!hasLocation) {
+        msg = 'Emergency SOS triggered (Location unavailable)';
+      } else if (usedLastKnown) {
+        final ageMins = DateTime.now().toUtc().difference(position.timestamp.toUtc()).inMinutes;
+        if (ageMins > 5) {
+          msg = 'Emergency SOS triggered (Last known location: ${ageMins}m old)';
+        }
+      }
 
-      if (kDebugMode) debugPrint("📍 SOS location: $lat, $lng (valid=$hasLocation)");
+      if (kDebugMode) debugPrint("📍 SOS location: $lat, $lng (valid=$hasLocation, cached=$usedLastKnown)");
 
       await supabase.from('sos_alerts').insert({
         'user_id': user.id,
@@ -1276,15 +1853,17 @@ class ReceiverDashboardController extends GetxController {
         'handled': false,
       });
 
-      // Notify caregiver separately so FCM failure doesn't falsely report DB insert failure.
+      // Notify ALL linked caregivers separately so FCM failure doesn't falsely report DB insert failure.
       try {
-        final caregiverId = await _getCaregiverId();
-        if (caregiverId != null && caregiverId.isNotEmpty) {
-          await FcmService.sendNotification(
-            receiverId: caregiverId,
+        final caregiverIds = await _getCaregiverIds();
+        if (caregiverIds.isNotEmpty) {
+          await _notifyAllCaregivers(
+            caregiverIds: caregiverIds,
             title: "EMERGENCY SOS",
             body: hasLocation
-                ? "Receiver has triggered an SOS alert!"
+                ? (usedLastKnown
+                    ? "Receiver triggered an SOS alert (using cached location)."
+                    : "Receiver has triggered an SOS alert!")
                 : "Receiver triggered an SOS alert (location unavailable).",
             type: "sos",
           );
@@ -1297,25 +1876,30 @@ class ReceiverDashboardController extends GetxController {
         Get.find<ActivityController>().markActive(syncToServer: false);
       }
 
+      final sosMessage = hasLocation
+          ? "Alert sent to caregiver(s). For immediate emergencies, call ${AppConfig.emergencyNumber}."
+          : "Alert sent (GPS unavailable). For immediate emergencies, call ${AppConfig.emergencyNumber}.";
+      UserErrorMessages.announce(Get.context, 'SOS Request Sent. $sosMessage');
       Get.snackbar(
-        "SOS Sent",
-        hasLocation
-            ? "Caregiver has been notified with your location"
-            : "Caregiver alerted (GPS unavailable)",
+        "SOS Request Sent",
+        sosMessage,
         backgroundColor: Colors.red.shade600,
         colorText: Colors.white,
         snackPosition: SnackPosition.BOTTOM,
-        duration: const Duration(seconds: 3),
+        duration: const Duration(seconds: 4),
       );
     } catch (e) {
-      debugPrint("❌ SOS INSERT FAILED: $e");
+      debugPrint("❌ SOS INSERT FAILED: ${e.runtimeType}");
+      final failMsg =
+          "Could not send alert. Please call ${AppConfig.emergencyNumber} / emergency services directly.";
+      UserErrorMessages.announce(Get.context, 'SOS Failed. $failMsg');
       Get.snackbar(
         "SOS Failed",
-        "Could not send alert. Please call emergency services directly.",
+        failMsg,
         backgroundColor: Colors.red.shade700,
         colorText: Colors.white,
         snackPosition: SnackPosition.BOTTOM,
-        duration: const Duration(seconds: 5),
+        duration: const Duration(seconds: 6),
       );
     } finally {
       _isSendingSOS = false;
@@ -1334,34 +1918,47 @@ class ReceiverDashboardController extends GetxController {
     final user = supabase.auth.currentUser;
     if (user == null) return;
 
-    final today = DateFormat('yyyy-MM-dd').format(DateTime.now());
+    final nowLocal = DateTime.now();
+    final today = DateFormat('yyyy-MM-dd').format(nowLocal);
 
+    // Fetch the most recent mood entry (not just today's local date) so the
+    // 2-hour cooldown cannot be bypassed right after midnight (MOOD-01).
     final res = await supabase
         .from('mood_tracking')
-        .select('mood, updated_at')
+        .select('mood, mood_date, updated_at')
         .eq('user_id', user.id)
-        .eq('mood_date', today)
+        .order('updated_at', ascending: false)
+        .limit(1)
         .maybeSingle();
 
-    if (res != null) {
-      selectedMood.value = res['mood'];
-      moodSubmittedToday.value = true;
+    if (res != null && res['mood'] != null) {
+      final parsedUpdated =
+          AdaptiveLocationPolicy.parseServerTimestampToLocal(
+        res['updated_at']?.toString(),
+      );
+      final isToday = res['mood_date']?.toString() == today;
+      if (isToday) {
+        selectedMood.value = res['mood'].toString();
+        moodSubmittedToday.value = true;
+      } else {
+        moodSubmittedToday.value = false;
+      }
 
-      _lastMoodSubmissionTime =
-          DateTime.parse(res['updated_at']).toLocal();
-
-      final diff =
-      DateTime.now().difference(_lastMoodSubmissionTime!);
-
-      //  Only show dialog if 2+ hours passed
-      shouldShowMoodDialog.value = diff.inHours >= 2;
-
-      debugPrint(
-          "🙂 Mood exists | Last updated ${diff.inMinutes} mins ago");
+      if (parsedUpdated != null) {
+        _lastMoodSubmissionTime = parsedUpdated;
+        final diff = nowLocal.difference(parsedUpdated);
+        // If clock jumped backwards (negative diff), still allow prompt only after new day.
+        shouldShowMoodDialog.value =
+            diff.isNegative ? !isToday : diff.inMinutes >= 120;
+        debugPrint(
+            "🙂 Mood exists (isToday=$isToday) | Last updated ${diff.inMinutes} mins ago");
+      } else {
+        shouldShowMoodDialog.value = !isToday;
+      }
     } else {
       moodSubmittedToday.value = false;
-      shouldShowMoodDialog.value = true; // First time today
-      debugPrint("🙂 No mood yet today → dialog allowed");
+      shouldShowMoodDialog.value = true; // First time
+      debugPrint("🙂 No mood yet → dialog allowed");
     }
   }
 
@@ -1371,31 +1968,38 @@ class ReceiverDashboardController extends GetxController {
     final user = supabase.auth.currentUser;
     if (user == null) return;
 
+    // Snapshot state so optimistic UI rolls back completely on failure (MOOD-01).
+    final prevMood = selectedMood.value;
+    final prevSubmitted = moodSubmittedToday.value;
+    final prevShowDialog = shouldShowMoodDialog.value;
+    final prevSubmissionTime = _lastMoodSubmissionTime;
+
     isSubmittingMood.value = true;
     try {
-      final today = DateFormat('yyyy-MM-dd').format(DateTime.now());
+      final now = DateTime.now();
+      final today = DateFormat('yyyy-MM-dd').format(now);
 
       selectedMood.value = mood;
       moodSubmittedToday.value = true;
       shouldShowMoodDialog.value = false;
-      _lastMoodSubmissionTime = DateTime.now();
+      _lastMoodSubmissionTime = now;
 
       await supabase.from('mood_tracking').upsert(
         {
           'user_id': user.id,
           'mood': mood,
           'mood_date': today,
-          'updated_at': DateTime.now().toUtc().toIso8601String(),
+          'updated_at': now.toUtc().toIso8601String(),
         },
         onConflict: 'user_id,mood_date',
-      );
+      ).timeout(_networkTimeout);
 
-      // Notify Caregiver without failing mood submission if FCM fails
+      // Notify ALL linked caregivers without failing mood submission if FCM fails
       try {
-        final caregiverId = await _getCaregiverId();
-        if (caregiverId != null) {
-          await FcmService.sendNotification(
-            receiverId: caregiverId,
+        final caregiverIds = await _getCaregiverIds();
+        if (caregiverIds.isNotEmpty) {
+          await _notifyAllCaregivers(
+            caregiverIds: caregiverIds,
             title: "Mood Update",
             body: "Receiver is feeling $mood",
             type: "mood_update",
@@ -1405,12 +2009,13 @@ class ReceiverDashboardController extends GetxController {
         debugPrint("⚠️ Mood FCM notification failed: $fcmErr");
       }
 
-      if (Get.isDialogOpen == true) {
-        Get.back();
-      }
       debugPrint("🙂 Mood updated → $mood");
     } catch (e) {
-      debugPrint("❌ Mood submit failed: $e");
+      selectedMood.value = prevMood;
+      moodSubmittedToday.value = prevSubmitted;
+      shouldShowMoodDialog.value = prevShowDialog;
+      _lastMoodSubmissionTime = prevSubmissionTime;
+      debugPrint("❌ Mood submit failed (rolled back): $e");
       Get.snackbar(
         "Could Not Save Mood",
         "Please check your connection and try again.",
@@ -1460,11 +2065,60 @@ class ReceiverDashboardController extends GetxController {
     await NotificationService.syncFcmToken();
   }
 
-  Future<String?> _getCaregiverId() async {
+  /// Returns ALL linked caregiver IDs for the current receiver (never uses
+  /// `.maybeSingle()` so multi-caregiver accounts never drop alerts with PGRST116).
+  Future<List<String>> _getCaregiverIds() async {
     final uid = supabase.auth.currentUser?.id;
-    if (uid == null) return null;
-    final res = await supabase.from('care_links').select('caregiver_id').eq('receiver_id', uid).maybeSingle();
-    return res?['caregiver_id'];
+    if (uid == null) return const [];
+    final rows = await supabase
+        .from('care_links')
+        .select('caregiver_id')
+        .eq('receiver_id', uid);
+    final ids = <String>[];
+    for (final row in rows) {
+      final cid = row['caregiver_id']?.toString();
+      if (cid != null && cid.isNotEmpty && !ids.contains(cid)) {
+        ids.add(cid);
+      }
+    }
+    _cachedCaregiverIds = ids;
+    _cachedCaregiverId = ids.isNotEmpty ? ids.first : null;
+    return ids;
+  }
+
+  Future<String?> _getCaregiverId() async {
+    final ids = await _getCaregiverIds();
+    return ids.isNotEmpty ? ids.first : null;
+  }
+
+  /// Fans out an FCM notification to every linked caregiver with per-recipient
+  /// error isolation. Returns `true` when every send succeeded.
+  Future<bool> _notifyAllCaregivers({
+    required List<String> caregiverIds,
+    required String title,
+    required String body,
+    required String type,
+    Map<String, String>? extraData,
+  }) async {
+    if (caregiverIds.isEmpty) return false;
+    final results = await Future.wait(
+      caregiverIds.map((cid) async {
+        try {
+          final res = await FcmService.sendNotification(
+            receiverId: cid,
+            title: title,
+            body: body,
+            type: type,
+            extraData: extraData,
+          );
+          return res.success;
+        } catch (e) {
+          debugPrint("⚠️ Failed notifying caregiver $cid ($type): $e");
+          return false;
+        }
+      }),
+    );
+    return results.every((ok) => ok);
   }
 
   Future<void> refreshQuickData() async {

@@ -95,6 +95,10 @@ class _ContextStripState extends State<ContextStrip>
       if (!mounted || !_pageController.hasClients || widget.items.length <= 1) {
         return;
       }
+      // Do not auto-advance while TalkBack / screen reader navigation is active.
+      if (MediaQuery.accessibleNavigationOf(context)) {
+        return;
+      }
 
       _currentIndex = (_currentIndex + 1) % widget.items.length;
       _pageController.animateToPage(
@@ -122,12 +126,13 @@ class _ContextStripState extends State<ContextStrip>
   @override
   Widget build(BuildContext context) {
     if (widget.items.isEmpty) return const SizedBox.shrink();
+    final scale = MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 2.2);
 
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
         SizedBox(
-          height: 86,
+          height: 86 * scale,
           child: PageView.builder(
             controller: _pageController,
             itemCount: widget.items.length,
@@ -144,24 +149,27 @@ class _ContextStripState extends State<ContextStrip>
         const SizedBox(height: 10),
 
         /// Navigation dots (centered, dynamic)
-        Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: List.generate(
-            widget.items.length,
+        if (widget.items.length > 1)
+          ExcludeSemantics(
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: List.generate(
+                widget.items.length,
                 (index) => AnimatedContainer(
-              duration: const Duration(milliseconds: 300),
-              margin: const EdgeInsets.symmetric(horizontal: 4),
-              width: _currentIndex == index ? 10 : 6,
-              height: 6,
-              decoration: BoxDecoration(
-                color: _currentIndex == index
-                    ? Colors.teal
-                    : Colors.teal.withValues(alpha: 0.3),
-                borderRadius: BorderRadius.circular(6),
+                  duration: const Duration(milliseconds: 300),
+                  margin: const EdgeInsets.symmetric(horizontal: 4),
+                  width: _currentIndex == index ? 10 : 6,
+                  height: 6,
+                  decoration: BoxDecoration(
+                    color: _currentIndex == index
+                        ? Colors.teal
+                        : Colors.teal.withValues(alpha: 0.3),
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                ),
               ),
             ),
           ),
-        ),
       ],
     );
   }
@@ -193,7 +201,7 @@ class _ContextCard extends StatelessWidget {
           ),
           padding: const EdgeInsets.symmetric(
             horizontal: 16,
-            vertical: 14,
+            vertical: 12,
           ),
           child: Row(
             children: [
@@ -210,6 +218,8 @@ class _ContextCard extends StatelessWidget {
                   children: [
                     Text(
                       item.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
                         fontSize: 15,
                         fontWeight: FontWeight.w600,
@@ -218,7 +228,7 @@ class _ContextCard extends StatelessWidget {
                     const SizedBox(height: 2),
                     Text(
                       item.subtitle,
-                      maxLines: 1,
+                      maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         fontSize: 13,

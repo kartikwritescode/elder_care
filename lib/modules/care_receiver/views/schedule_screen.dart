@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
+import '../../../app/widgets/eldercare_loaders.dart';
 import 'package:intl/intl.dart';
 
 import '../../../app/utils/sound_utils.dart';
@@ -34,6 +35,7 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     final size = MediaQuery.sizeOf(context);
     final w = size.width;
     final h = size.height;
+    final topInset = MediaQuery.paddingOf(context).top;
 
     return Scaffold(
       extendBodyBehindAppBar: true,
@@ -57,10 +59,11 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
 
           /// CONTENT
           SafeArea(
+            top: false,
             child: Obx(() {
               return Column(
                 children: [
-                  _scheduleHeader(w, h),
+                  _scheduleHeader(w, h, topInset),
                   const SizedBox(height: 12),
                   _dateSelector(w, h),
                   const SizedBox(height: 8),
@@ -86,7 +89,7 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
 
   // HEADER
 
-  Widget _scheduleHeader(double w, double h) {
+  Widget _scheduleHeader(double w, double h, double topInset) {
     final completed = controller.completedCount;
     final total = controller.totalCount;
     final percent = total == 0 ? 0.0 : completed / total;
@@ -94,7 +97,7 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     return Container(
       padding: EdgeInsets.fromLTRB(
         w * 0.05,
-        h * 0.035,
+        topInset + h * 0.035,
         w * 0.05,
         h * 0.028,
       ),
@@ -119,11 +122,14 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
                   ),
                 ),
                 SizedBox(height: h * 0.008),
-                Text(
-                  "$completed / $total completed",
-                  style: GoogleFonts.nunito(
-                    fontWeight: FontWeight.w700,
-                    color: Colors.black54,
+                Semantics(
+                  liveRegion: true,
+                  child: Text(
+                    "$completed / $total completed",
+                    style: GoogleFonts.nunito(
+                      fontWeight: FontWeight.w700,
+                      color: Colors.black54,
+                    ),
                   ),
                 ),
                 SizedBox(height: h * 0.01),
@@ -160,38 +166,61 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
               .add(Duration(days: i));
           final isSelected =
               _isSameCalendarDay(controller.selectedDate.value, date);
+          final readableDate = DateFormat.MMMMEEEEd().format(date);
 
-          return GestureDetector(
+          return Semantics(
+            button: true,
+            selected: isSelected,
+            label: readableDate,
+            excludeSemantics: true,
             onTap: () {
               controller.selectedDate.value = date;
               controller.loadForCurrentUser(date);
             },
-            child: Container(
-              width: w * 0.15,
-              margin: EdgeInsets.only(right: w * 0.03),
-              decoration: BoxDecoration(
-                color: isSelected ? kTeal : Colors.white,
-                borderRadius: BorderRadius.circular(18),
-                border: Border.all(color: kTeal),
-              ),
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Text(
-                    DateFormat.E().format(date),
-                    style: GoogleFonts.nunito(
-                      color: isSelected ? Colors.white : Colors.black54,
+            child: GestureDetector(
+              onTap: () {
+                controller.selectedDate.value = date;
+                controller.loadForCurrentUser(date);
+              },
+              child: Container(
+                width: w * 0.15,
+                margin: EdgeInsets.only(right: w * 0.03),
+                decoration: BoxDecoration(
+                  color: isSelected ? kTeal : Colors.white,
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(color: kTeal),
+                ),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Flexible(
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          DateFormat.E().format(date),
+                          maxLines: 1,
+                          style: GoogleFonts.nunito(
+                            color: isSelected ? Colors.white : Colors.black54,
+                          ),
+                        ),
+                      ),
                     ),
-                  ),
-                  Text(
-                    date.day.toString(),
-                    style: GoogleFonts.nunito(
-                      fontSize: w * 0.045,
-                      fontWeight: FontWeight.bold,
-                      color: isSelected ? Colors.white : Colors.black,
+                    Flexible(
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          date.day.toString(),
+                          maxLines: 1,
+                          style: GoogleFonts.nunito(
+                            fontSize: w * 0.045,
+                            fontWeight: FontWeight.bold,
+                            color: isSelected ? Colors.white : Colors.black,
+                          ),
+                        ),
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
           );
@@ -204,7 +233,7 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
 
   Widget _scheduleBody(double w, double h) {
     if (controller.loading.value) {
-      return const Center(child: CircularProgressIndicator());
+      return const Center(child: ShieldSilkDrawLoader(size: 76));
     }
 
     if (controller.timeline.isEmpty) {

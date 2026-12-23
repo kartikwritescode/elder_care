@@ -4,6 +4,10 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
 
+import 'package:intl/intl.dart';
+import '../../../core/services/alarm_sync_service.dart';
+import '../../../app/widgets/eldercare_loaders.dart';
+import '../../../core/services/native_alarm_service.dart';
 import '../../events/views/eventssection.dart';
 import '../../tasks/controllers/task_controller.dart';
 import '../../tasks/views/task_section.dart';
@@ -36,7 +40,7 @@ class _ReceiverDashboardScreenState extends State<ReceiverDashboardScreen> {
     }
 
     _moodWorker = ever(controller.shouldShowMoodDialog, (bool show) {
-      if (show && !_dialogShown && mounted) {
+      if (show && !_dialogShown && !controller.isSubmittingMood.value && mounted) {
         _scheduleMoodDialog();
       } else if (!show) {
         _dialogShown = false;
@@ -79,9 +83,10 @@ class _ReceiverDashboardScreenState extends State<ReceiverDashboardScreen> {
     }
 
     if (Get.isRegistered<TaskController>()) {
+      final todayKey = DateFormat('yyyy-MM-dd').format(now);
       final pendingTasks = Get.find<TaskController>()
           .tasks
-          .where((t) => !t.isCompleted)
+          .where((t) => !t.isCompletedOnDate(todayKey))
           .length;
       if (pendingTasks > 0) {
         items.add(
@@ -154,13 +159,12 @@ class _ReceiverDashboardScreenState extends State<ReceiverDashboardScreen> {
           ),
           child: Obx(
                 () => controller.isLoading.value
-                ? const Center(child: CircularProgressIndicator())
+                ? const Center(child: ShieldSilkDrawLoader(size: 76))
                 : SingleChildScrollView(
               padding: EdgeInsets.only(
                 // horizontal: w * 0.01,
                 top: h * 0.04,
-                bottom: kBottomNavigationBarHeight*0.2
-
+                bottom: kBottomNavigationBarHeight * 0.2,
               ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -175,8 +179,232 @@ class _ReceiverDashboardScreenState extends State<ReceiverDashboardScreen> {
                   /// DEVICE STATUS
                   ReceiverStatusChips(),
 
+                  /// VISIBLE SHARING INDICATOR + PAUSE/RESUME CONTROL (REL-09)
+                  Obx(() {
+                    final consented = controller.hasTrackingConsent.value;
+                    final paused = controller.isSharingPaused.value;
+                    final sharing =
+                        controller.isSharingLocation.value && !paused && consented;
+                    final Color bgColor = sharing
+                        ? const Color(0xFFECF5F2)
+                        : const Color(0xFFF2F6F5);
+                    final Color borderColor = sharing
+                        ? const Color(0xFFC2DDD4)
+                        : const Color(0xFFD9E6E2);
+                    final Color fgColor = sharing
+                        ? const Color(0xFF2F5D58)
+                        : const Color(0xFF4F625E);
+                    final String label = !consented
+                        ? "Sharing off (consent needed)"
+                        : (paused
+                            ? "Location sharing paused"
+                            : "Sharing location with caregiver");
+                    final String btnText = !consented
+                        ? "Review"
+                        : (paused ? "Resume" : "Pause");
+
+                    return Padding(
+                      padding: EdgeInsets.fromLTRB(w * 0.05, 10, w * 0.05, 0),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 9,
+                        ),
+                        decoration: BoxDecoration(
+                          color: bgColor,
+                          borderRadius: BorderRadius.circular(16),
+                          border: Border.all(color: borderColor),
+                        ),
+                        child: Row(
+                          children: [
+                            Container(
+                              width: 32,
+                              height: 32,
+                              decoration: BoxDecoration(
+                                color: Colors.white.withValues(alpha: 0.85),
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              child: Icon(
+                                sharing
+                                    ? Icons.location_on_rounded
+                                    : Icons.location_off_rounded,
+                                size: 17,
+                                color: fgColor,
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                label,
+                                style: GoogleFonts.nunito(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w700,
+                                  color: fgColor,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            _bannerActionButton(
+                              label: btnText,
+                              fgColor: fgColor,
+                              borderColor: borderColor,
+                              onPressed: () => controller.togglePauseSharing(),
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  }),
+
+                  /// ACTIONABLE LOCATION ISSUE BANNER
+                  Obx(() {
+                    if (!controller.hasLocationIssue.value) {
+                      return const SizedBox.shrink();
+                    }
+                    return Semantics(
+                      liveRegion: true,
+                      child: Padding(
+                        padding: EdgeInsets.fromLTRB(w * 0.05, 8, w * 0.05, 0),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 10,
+                          ),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFFBF4E9),
+                            borderRadius: BorderRadius.circular(16),
+                            border: Border.all(color: const Color(0xFFE8CFA8)),
+                          ),
+                          child: Row(
+                            children: [
+                              Container(
+                                width: 32,
+                                height: 32,
+                                decoration: BoxDecoration(
+                                  color: Colors.white.withValues(alpha: 0.8),
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                child: const Icon(
+                                  Icons.warning_amber_rounded,
+                                  size: 18,
+                                  color: Color(0xFF9A5B13),
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Text(
+                                  controller.locationStatusMessage.value,
+                                  style: GoogleFonts.nunito(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w700,
+                                    color: const Color(0xFF7C4F16),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              _bannerActionButton(
+                                label: "Fix",
+                                fgColor: const Color(0xFF7C4F16),
+                                borderColor: const Color(0xFFE2CFAF),
+                                onPressed: () =>
+                                    controller.openLocationPermissionSettings(),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    );
+                  }),
+
+                  /// OPTIONAL HEALTH CONNECT / STEP TRACKING STATUS BAR
+                  Obx(() {
+                    if (!controller.hasHealthConnectIssue.value) {
+                      return const SizedBox.shrink();
+                    }
+                    return Padding(
+                      padding: EdgeInsets.fromLTRB(w * 0.05, 8, w * 0.05, 0),
+                      child: Material(
+                        color: const Color(0xFFF3F7F6),
+                        borderRadius: BorderRadius.circular(16),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(16),
+                          onTap: () => controller.openHealthConnectPermissions(),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 10,
+                            ),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(16),
+                              border:
+                                  Border.all(color: const Color(0xFFD9E6E2)),
+                            ),
+                            child: Row(
+                              children: [
+                                Container(
+                                  width: 32,
+                                  height: 32,
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xFFE6F3EF),
+                                    borderRadius: BorderRadius.circular(10),
+                                  ),
+                                  child: const Icon(
+                                    Icons.directions_walk_rounded,
+                                    size: 18,
+                                    color: Color(0xFF2F5D58),
+                                  ),
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        controller
+                                            .healthConnectStatusMessage.value,
+                                        style: GoogleFonts.nunito(
+                                          fontSize: 13,
+                                          fontWeight: FontWeight.w800,
+                                          color: const Color(0xFF2F5D58),
+                                        ),
+                                      ),
+                                      Text(
+                                        controller.healthConnectSubtitle.value,
+                                        style: GoogleFonts.nunito(
+                                          fontSize: 11.5,
+                                          fontWeight: FontWeight.w600,
+                                          color: const Color(0xFF637470),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                _bannerActionButton(
+                                  label:
+                                      controller.healthConnectActionLabel.value,
+                                  fgColor: const Color(0xFF2F5D58),
+                                  borderColor: const Color(0xFFC5D9D3),
+                                  onPressed: () =>
+                                      controller.openHealthConnectPermissions(),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    );
+                  }),
 
                   SizedBox(height: h * 0.01),
+
+                  // Alarm readiness alert banner (only visible if phone cannot reliably ring)
+                  Obx(() {
+                    final r = AlarmSyncService.latestReadiness.value;
+                    if (r == null || r.isHealthy) return const SizedBox.shrink();
+                    return _buildAlarmReadinessBanner(r);
+                  }),
 
                   // Real dynamic items derived from actual events & tasks (no hardcoded alerts)
                   Obx(() => ContextStrip(items: _buildRealContextItems())),
@@ -207,6 +435,128 @@ class _ReceiverDashboardScreenState extends State<ReceiverDashboardScreen> {
     );
   }
 
+  Widget _bannerActionButton({
+    required String label,
+    required Color fgColor,
+    required Color borderColor,
+    required VoidCallback onPressed,
+  }) {
+    return Material(
+      color: Colors.white,
+      borderRadius: BorderRadius.circular(10),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(10),
+        onTap: onPressed,
+        child: Container(
+          constraints: const BoxConstraints(minHeight: 34),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: borderColor),
+          ),
+          alignment: Alignment.center,
+          child: Text(
+            label,
+            style: GoogleFonts.nunito(
+              fontSize: 12,
+              fontWeight: FontWeight.w800,
+              color: fgColor,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildAlarmReadinessBanner(AlarmReadiness r) {
+    const fgColor = Color(0xFF8A5A1A);
+    const borderColor = Color(0xFFE2CFAF);
+    final actions = <Widget>[];
+
+    void addAction(String label, VoidCallback onPressed) {
+      actions.add(
+        _bannerActionButton(
+          label: label,
+          fgColor: fgColor,
+          borderColor: borderColor,
+          onPressed: onPressed,
+        ),
+      );
+    }
+
+    if (r.isAlarmMuted) {
+      addAction('Unmute Alarm', NativeAlarmService.openAlarmVolumeSettings);
+    }
+    if (!r.exactAlarmGranted) {
+      addAction('Allow Exact', NativeAlarmService.openExactAlarmSettings);
+    }
+    if (!r.fullScreenGranted) {
+      addAction('Full-Screen', NativeAlarmService.openFullScreenIntentSettings);
+    }
+    if (!r.notificationsGranted) {
+      addAction('Notifications', NativeAlarmService.openNotificationSettings);
+    }
+    if (!r.batteryOptExempt) {
+      addAction('Battery Settings', NativeAlarmService.checkBatteryOptimizations);
+    }
+
+    return Container(
+      margin: EdgeInsets.fromLTRB(Get.width * 0.05, 8, Get.width * 0.05, 10),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: const Color(0xFFFBF4E9),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: const Color(0xFFE8CFA8)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 32,
+                height: 32,
+                decoration: BoxDecoration(
+                  color: Colors.white.withValues(alpha: 0.8),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: const Icon(
+                  Icons.notifications_active_outlined,
+                  size: 18,
+                  color: fgColor,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  'Alarms may not ring reliably',
+                  style: GoogleFonts.nunito(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w800,
+                    color: fgColor,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            r.issues.join(' • '),
+            style: GoogleFonts.nunito(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w600,
+              color: const Color(0xFF6B5B45),
+            ),
+          ),
+          if (actions.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Wrap(spacing: 8, runSpacing: 8, children: actions),
+          ],
+        ],
+      ),
+    );
+  }
+
   Widget ReceiverHeaderSection(double w , double h){
     return Padding(
       padding:  EdgeInsets.symmetric(horizontal: w*0.05),
@@ -217,17 +567,24 @@ class _ReceiverDashboardScreenState extends State<ReceiverDashboardScreen> {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Text(
-                controller.greeting,
-                style: GoogleFonts.nunito(
-                  fontSize: w * 0.045,
-                  color: Colors.black54,
-                  fontWeight: FontWeight.w600,
+              Flexible(
+                child: Text(
+                  controller.greeting,
+                  style: GoogleFonts.nunito(
+                    fontSize: w * 0.045,
+                    color: Colors.black54,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ),
-              IconButton(onPressed: (){
-                //todo implement notif screen
-              }, icon:Icon(CupertinoIcons.bell))
+              IconButton(
+                tooltip: 'Notifications',
+                constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+                onPressed: () {
+                  //todo implement notif screen
+                },
+                icon: const Icon(CupertinoIcons.bell),
+              )
             ],
           ),
           Text(

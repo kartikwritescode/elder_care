@@ -85,15 +85,19 @@ class _CareIdDisplayScreenState extends State<CareIdDisplayScreen> {
                   },
                 ),
               ),
-              Column(
+              SingleChildScrollView(
+                padding: EdgeInsets.only(top: h * 0.08, bottom: 24),
+                child: Column(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
             /// LOGO (same style as login)
-            Image.asset(
-              'assets/images/eldercare_logo.png',
-              height: h * 0.17,
+            ExcludeSemantics(
+              child: Image.asset(
+                'assets/images/eldercare_logo.png',
+                height: (h * 0.16).clamp(96.0, 160.0),
+              ),
             ),
-            SizedBox(height: h * 0.015),
+            const SizedBox(height: 12),
 
             Text(
               "Your One-Time Invite Code",
@@ -105,7 +109,7 @@ class _CareIdDisplayScreenState extends State<CareIdDisplayScreen> {
               textAlign: TextAlign.center,
             ),
 
-            SizedBox(height: h * 0.01),
+            const SizedBox(height: 8),
 
             Text(
               "Share this single-use code with your caregiver. It expires in 30 minutes and requires your approval.",
@@ -116,76 +120,88 @@ class _CareIdDisplayScreenState extends State<CareIdDisplayScreen> {
               textAlign: TextAlign.center,
             ),
 
-            SizedBox(height: h * 0.035),
+            const SizedBox(height: 24),
 
             /// INVITE CODE CARD
             Obx(() {
               final invite = _careLinkController.activeInvite.value;
               final displayCode = invite?.formattedCode ?? 'Generating...';
-              return GestureDetector(
-                onTap: invite == null
-                    ? null
-                    : () {
-                        Clipboard.setData(ClipboardData(text: invite.code));
-                        Get.snackbar("Copied!", "Invite code copied to clipboard.",
-                            snackPosition: SnackPosition.BOTTOM);
-                      },
-                child: Card(
-                  elevation: 12,
-                  shadowColor: Colors.black26,
-                  color: Colors.white.withAlpha(120),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(w * 0.06),
-                  ),
-                  child: Padding(
-                    padding: EdgeInsets.symmetric(
-                      horizontal: w * 0.06,
-                      vertical: h * 0.03,
+              return Semantics(
+                button: invite != null,
+                label: invite == null
+                    ? 'Generating invite code'
+                    : 'Invite code ${invite.formattedCode}. Double tap to copy.',
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(24),
+                  onTap: invite == null
+                      ? null
+                      : () {
+                          Clipboard.setData(ClipboardData(text: invite.code));
+                          Get.snackbar("Copied!", "Invite code copied to clipboard.",
+                              snackPosition: SnackPosition.BOTTOM);
+                        },
+                  child: Card(
+                    elevation: 12,
+                    shadowColor: Colors.black26,
+                    color: Colors.white.withAlpha(120),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(w * 0.06),
                     ),
-                    child: Column(
-                      children: [
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Flexible(
-                              child: Text(
-                                displayCode,
-                                style: GoogleFonts.nunito(
-                                  fontSize: w * 0.06,
-                                  fontWeight: FontWeight.bold,
-                                  color: const Color(0xFF7AB7A7),
-                                  letterSpacing: 2,
+                    child: Padding(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: w * 0.06,
+                        vertical: h * 0.03,
+                      ),
+                      child: Column(
+                        children: [
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  displayCode,
+                                  textAlign: TextAlign.center,
+                                  style: GoogleFonts.nunito(
+                                    fontSize: w * 0.06,
+                                    fontWeight: FontWeight.bold,
+                                    color: const Color(0xFF7AB7A7),
+                                    letterSpacing: 2,
+                                  ),
                                 ),
                               ),
-                            ),
-                            if (invite != null) ...[
-                              SizedBox(width: w * 0.03),
-                              Icon(Icons.copy,
-                                  color: Colors.grey.shade600, size: w * 0.06),
+                              if (invite != null) ...[
+                                SizedBox(width: w * 0.03),
+                                Icon(Icons.copy,
+                                    color: Colors.grey.shade600, size: w * 0.06),
+                              ],
                             ],
-                          ],
-                        ),
-                        const SizedBox(height: 8),
-                        TextButton.icon(
-                          onPressed: _careLinkController.isLoading.value
-                              ? null
-                              : () => _careLinkController.createInvite(),
-                          icon: const Icon(Icons.refresh, size: 18),
-                          label: const Text("Generate New Code"),
-                        ),
-                      ],
+                          ),
+                          const SizedBox(height: 10),
+                          TextButton.icon(
+                            style: TextButton.styleFrom(
+                              minimumSize: const Size(48, 48),
+                            ),
+                            onPressed: _careLinkController.isLoading.value
+                                ? null
+                                : () => _careLinkController.createInvite(),
+                            icon: const Icon(Icons.refresh, size: 18),
+                            label: const Text("Generate New Code"),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ),
               );
             }),
 
-            SizedBox(height: h * 0.025),
+            const SizedBox(height: 20),
 
             Obx(() {
               final requests = _careLinkController.pendingConsents;
               if (requests.isEmpty) {
                 return TextButton.icon(
+                  style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
                   onPressed: () => _careLinkController.fetchPendingConsents(),
                   icon: const Icon(Icons.sync, size: 18),
                   label: const Text("Check for caregiver requests"),
@@ -203,6 +219,7 @@ class _CareIdDisplayScreenState extends State<CareIdDisplayScreen> {
                         children: [
                           IconButton(
                             tooltip: 'Reject',
+                            constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
                             icon: const Icon(Icons.close, color: Colors.redAccent),
                             onPressed: () => _careLinkController.respondToConsent(
                               req.consentId,
@@ -211,6 +228,7 @@ class _CareIdDisplayScreenState extends State<CareIdDisplayScreen> {
                           ),
                           IconButton(
                             tooltip: 'Approve',
+                            constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
                             icon: const Icon(Icons.check_circle, color: Colors.green),
                             onPressed: () async {
                               final ok = await _careLinkController.respondToConsent(
@@ -230,18 +248,18 @@ class _CareIdDisplayScreenState extends State<CareIdDisplayScreen> {
               );
             }),
 
-            SizedBox(height: h * 0.03),
+            const SizedBox(height: 24),
 
             /// BUTTON (SAME STYLE AS LOGIN BUTTON)
             SizedBox(
               width: double.infinity,
-              height: h * 0.065,
               child: ElevatedButton(
                 onPressed: () => Get.offAll(() => const MainScaffold()),
                 style: ElevatedButton.styleFrom(
-                  backgroundColor:  Color(0xFF7AB7A7),
+                  backgroundColor: const Color(0xFF7AB7A7),
                   foregroundColor: Colors.white,
                   elevation: 6,
+                  minimumSize: Size(double.infinity, h * 0.065),
                   textStyle: GoogleFonts.nunito(
                     fontSize: w * 0.045,
                     fontWeight: FontWeight.bold,
@@ -250,12 +268,13 @@ class _CareIdDisplayScreenState extends State<CareIdDisplayScreen> {
                     borderRadius: BorderRadius.circular(w * 0.04),
                   ),
                 ),
-                child: Text("Continue to Dashboard"),
+                child: const Text("Continue to Dashboard"),
               ),
             ),
 
-            SizedBox(height: h * 0.04),
+            const SizedBox(height: 24),
                 ],
+              ),
               ),
             ],
           ),

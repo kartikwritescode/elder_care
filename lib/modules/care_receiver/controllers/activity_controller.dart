@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:get/get.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import '../../../core/services/adaptive_location_policy.dart';
 
 class ActivityController extends GetxController {
   final SupabaseClient? _supabase;
@@ -104,7 +105,12 @@ class ActivityController extends GetxController {
         return;
       }
 
-      final last = DateTime.parse(rawTime.endsWith('Z') ? rawTime : '${rawTime}Z').toLocal();
+      final last = AdaptiveLocationPolicy.parseServerTimestampToLocal(rawTime);
+      if (last == null) {
+        isOnline.value = false;
+        lastSeenText.value = 'Offline';
+        return;
+      }
       _lastActivityAt = last;
       _recompute();
     } catch (_) {

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
+import '../../../app/widgets/eldercare_loaders.dart';
 import 'package:google_fonts/google_fonts.dart';
 import '../../../app/utils/battery_utils.dart';
 import '../controllers/activity_controller.dart';
@@ -88,15 +89,20 @@ class _ReceiverStatusChipsState extends State<ReceiverStatusChips>
             children: [
               ///  DEVICE STATUS
               Expanded(
-                child: _chip(
-                  h,
-                  icon: Icons.circle,
-                  iconColor: connected ? Colors.green : Colors.red,
+                child: Semantics(
                   label: connected
-                      ? "Connected"
-                      : activity.lastSeenText.value,
+                      ? 'Device status: Connected'
+                      : 'Device status: ${activity.lastSeenText.value}',
+                  excludeSemantics: true,
+                  child: _chip(
+                    h,
+                    icon: Icons.circle,
+                    iconColor: connected ? Colors.green : Colors.red,
+                    label: connected
+                        ? "Connected"
+                        : activity.lastSeenText.value,
+                  ),
                 ),
-
               ),
 
               const SizedBox(width: 8),
@@ -104,7 +110,10 @@ class _ReceiverStatusChipsState extends State<ReceiverStatusChips>
               ///  BATTERY
               Expanded(
                 child: Semantics(
-                  label: "Battery level $battery percent",
+                  label: controller.isCharging.value
+                      ? "Battery level $battery percent, charging"
+                      : "Battery level $battery percent",
+                  excludeSemantics: true,
                   child: _chip(
                     h,
                     icon: BatteryStyle.iconForState(
@@ -121,39 +130,47 @@ class _ReceiverStatusChipsState extends State<ReceiverStatusChips>
 
               /// ⟳ LAST SYNC
               Expanded(
-                child: GestureDetector(
+                child: Semantics(
+                  button: true,
+                  label: isSyncing.value
+                      ? "Syncing status"
+                      : "${_readableSyncLabel(lastSync, now.value)}. Double tap to refresh.",
+                  excludeSemantics: true,
                   onTap: isSyncing.value
                       ? null
                       : () async {
-                    isSyncing.value = true;
-
-                    await controller.refreshQuickData();
-
-                    debugPrint(
-                        "⏱ Last sync updated: ${controller.lastDeviceSync}");
-
-                    isSyncing.value = false;
-                  },
-                  child: _chip(
-                    h,
-                    icon: Icons.sync,
-                    iconColor: Colors.blueGrey,
-                    label: _adaptiveSyncLabel(
-                      lastSync,
-                      now.value,
-                    ),
-                    trailing: isSyncing.value
-                        ? const SizedBox(
-                      height: 14,
-                      width: 14,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2,
+                          isSyncing.value = true;
+                          await controller.refreshQuickData();
+                          debugPrint(
+                              "⏱ Last sync updated: ${controller.lastDeviceSync}");
+                          isSyncing.value = false;
+                        },
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(20),
+                    onTap: isSyncing.value
+                        ? null
+                        : () async {
+                            isSyncing.value = true;
+                            await controller.refreshQuickData();
+                            debugPrint(
+                                "⏱ Last sync updated: ${controller.lastDeviceSync}");
+                            isSyncing.value = false;
+                          },
+                    child: _chip(
+                      h,
+                      icon: Icons.sync,
+                      iconColor: Colors.blueGrey,
+                      label: _adaptiveSyncLabel(
+                        lastSync,
+                        now.value,
                       ),
-                    )
-                        : const Icon(
-                      Icons.refresh,
-                      size: 14,
-                      color: Colors.blueGrey,
+                      trailing: isSyncing.value
+                          ? const ShieldSilkDrawLoader(size: 20)
+                          : const Icon(
+                              Icons.refresh,
+                              size: 14,
+                              color: Colors.blueGrey,
+                            ),
                     ),
                   ),
                 ),
@@ -178,10 +195,11 @@ class _ReceiverStatusChipsState extends State<ReceiverStatusChips>
         final isTight = constraints.maxWidth < 90;
 
         return Container(
-          height: h * 0.04,
+          constraints: BoxConstraints(minHeight: h * 0.04),
           width: double.infinity,
           padding: EdgeInsets.symmetric(
             horizontal: isTight ? 8 : 12,
+            vertical: 6,
           ),
           decoration: BoxDecoration(
             color: Colors.white.withValues(alpha: 0.9),
@@ -225,5 +243,15 @@ class _ReceiverStatusChipsState extends State<ReceiverStatusChips>
     if (diff.inMinutes < 1) return "Now";
     if (diff.inMinutes < 60) return "${diff.inMinutes}m";
     return "${diff.inHours}h";
+  }
+
+  String _readableSyncLabel(DateTime? last, DateTime now) {
+    if (last == null) return "Not synced yet";
+    final diff = now.difference(last);
+    if (diff.inMinutes < 1) return "Last synced just now";
+    if (diff.inMinutes < 60) {
+      return "Last synced ${diff.inMinutes} ${diff.inMinutes == 1 ? 'minute' : 'minutes'} ago";
+    }
+    return "Last synced ${diff.inHours} ${diff.inHours == 1 ? 'hour' : 'hours'} ago";
   }
 }

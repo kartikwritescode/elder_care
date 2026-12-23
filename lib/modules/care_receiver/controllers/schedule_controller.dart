@@ -8,7 +8,9 @@ import '../../../../core/models/task_model.dart';
 import '../../../../core/models/timeline_item.dart';
 import '../../../../core/repositories/event_repository.dart';
 import '../../../../core/repositories/task_repository.dart';
+import '../../../../core/services/fcm_service.dart';
 import '../../../../core/services/native_alarm_service.dart';
+import '../../../../core/services/reciever_service.dart';
 import '../../events/controllers/events_controller.dart';
 import '../../tasks/controllers/task_controller.dart';
 
@@ -71,7 +73,7 @@ class ScheduleController extends GetxController {
     required List<EventModel> events,
   }) {
     final startOfDay = DateTime(day.year, day.month, day.day);
-    final endOfDay = startOfDay.add(const Duration(days: 1));
+    final endOfDay = DateTime(day.year, day.month, day.day + 1);
     final dayKey = DateFormat('yyyy-MM-dd').format(startOfDay);
 
     final taskItems = <TimelineItem>[];
@@ -181,7 +183,7 @@ class ScheduleController extends GetxController {
 
     try {
       final startOfDay = DateTime(day.year, day.month, day.day);
-      final endOfDay = startOfDay.add(const Duration(days: 1));
+      final endOfDay = DateTime(day.year, day.month, day.day + 1);
 
       final tasks = await _taskRepo.getTasks(user.id);
       if (generation != _requestGeneration) return;
@@ -250,10 +252,27 @@ class ScheduleController extends GetxController {
         }
       }
 
-      // Cancel native alarm only after DB write succeeds (for one-time tasks)
-      if (saved.repeatType == 'none' && saved.alarmEnabled && saved.id != null) {
-        await NativeAlarmService.cancel(saved.id!.toString());
+      // Cancel native alarm (or stop active ring/snooze for repeating tasks) only after DB write succeeds.
+      if (saved.id != null) {
+        if (saved.repeatType == 'none' && saved.alarmEnabled) {
+          await NativeAlarmService.cancel(saved.id!.toString());
+        } else if (saved.repeatType != 'none') {
+          await NativeAlarmService.stopActiveAlarm(saved.id!.toString());
+        }
       }
+
+      // Notify caregiver immediately that today's dose was completed.
+      try {
+        final caregiverId = await ReceiverService.getLinkedCaregiverId();
+        if (caregiverId != null && caregiverId.isNotEmpty) {
+          await FcmService.sendNotification(
+            receiverId: caregiverId,
+            title: 'Dose Taken',
+            body: 'Receiver completed: ${saved.title}',
+            type: 'task_completed',
+          );
+        }
+      } catch (_) {}
 
       final index = timeline.indexWhere(
         (t) => t.id == item.id && t.type == item.type,
