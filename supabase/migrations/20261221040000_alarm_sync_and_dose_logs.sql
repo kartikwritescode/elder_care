@@ -170,7 +170,7 @@ BEGIN
     RAISE EXCEPTION 'Invalid dose action: %', p_action USING ERRCODE = '22023';
   END IF;
 
-  -- Idempotency check by client_event_id
+  -- Idempotency check by client_event_id (race-safe with unique_violation handler below)
   IF p_client_event_id IS NOT NULL THEN
     SELECT * INTO v_row FROM public.dose_logs WHERE client_event_id = p_client_event_id;
     IF FOUND THEN
@@ -235,27 +235,44 @@ BEGIN
        RETURNING * INTO v_row;
     END IF;
   ELSE
-    INSERT INTO public.dose_logs (
-      task_id, receiver_id, caregiver_id, scheduled_for, local_date,
-      title_snapshot, dosage_snapshot, instructions_snapshot,
-      status, snooze_count, snoozed_until, acted_at, last_event_at, client_event_id
-    ) VALUES (
-      v_task.id,
-      v_task.receiver_id,
-      v_caregiver_id,
-      p_scheduled_for,
-      COALESCE(p_local_date, (p_scheduled_for AT TIME ZONE 'UTC')::DATE),
-      COALESCE(NULLIF(trim(p_title_snapshot), ''), v_task.title),
-      v_task.dosage,
-      v_task.instructions,
-      v_effective_status,
-      COALESCE(p_snooze_count, 0),
-      CASE WHEN v_effective_status = 'snoozed' THEN p_acted_at + interval '10 minutes' ELSE NULL END,
-      CASE WHEN v_effective_status IN ('taken', 'dismissed', 'skipped') THEN p_acted_at ELSE NULL END,
-      now(),
-      p_client_event_id
-    )
-    RETURNING * INTO v_row;
+    BEGIN
+      INSERT INTO public.dose_logs (
+        task_id, receiver_id, caregiver_id, scheduled_for, local_date,
+        title_snapshot, dosage_snapshot, instructions_snapshot,
+        status, snooze_count, snoozed_until, acted_at, last_event_at, client_event_id
+      ) VALUES (
+        v_task.id,
+        v_task.receiver_id,
+        v_caregiver_id,
+        p_scheduled_for,
+        COALESCE(p_local_date, (p_scheduled_for AT TIME ZONE 'UTC')::DATE),
+        COALESCE(NULLIF(trim(p_title_snapshot), ''), v_task.title),
+        v_task.dosage,
+        v_task.instructions,
+        v_effective_status,
+        COALESCE(p_snooze_count, 0),
+        CASE WHEN v_effective_status = 'snoozed' THEN p_acted_at + interval '10 minutes' ELSE NULL END,
+        CASE WHEN v_effective_status IN ('taken', 'dismissed', 'skipped') THEN p_acted_at ELSE NULL END,
+        now(),
+        p_client_event_id
+      )
+      RETURNING * INTO v_row;
+    EXCEPTION WHEN unique_violation THEN
+      IF p_client_event_id IS NOT NULL THEN
+        SELECT * INTO v_row FROM public.dose_logs WHERE client_event_id = p_client_event_id;
+        IF FOUND THEN
+          RETURN v_row;
+        END IF;
+      END IF;
+      SELECT * INTO v_row
+        FROM public.dose_logs
+       WHERE task_id = p_task_id
+         AND scheduled_for = p_scheduled_for;
+      IF FOUND THEN
+        RETURN v_row;
+      END IF;
+      RAISE;
+    END;
   END IF;
 
   -- Keep legacy tasks.completed_dates / is_completed synchronized atomically.
@@ -279,6 +296,56 @@ $$;
 
 REVOKE ALL ON FUNCTION public.record_dose_event(BIGINT, TIMESTAMPTZ, DATE, TEXT, TIMESTAMPTZ, INT, UUID, TEXT) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.record_dose_event(BIGINT, TIMESTAMPTZ, DATE, TEXT, TIMESTAMPTZ, INT, UUID, TEXT) TO authenticated, service_role;
+
+-- Companion status-reporting wrapper so clients can distinguish a newly
+-- inserted/advanced event from a duplicate client_event_id replay before
+-- sending caregiver FCM notifications.
+CREATE OR REPLACE FUNCTION public.record_dose_event_with_status(
+  p_task_id BIGINT,
+  p_scheduled_for TIMESTAMPTZ,
+  p_local_date DATE,
+  p_action TEXT,
+  p_acted_at TIMESTAMPTZ DEFAULT now(),
+  p_snooze_count INT DEFAULT 0,
+  p_client_event_id UUID DEFAULT NULL,
+  p_title_snapshot TEXT DEFAULT NULL
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_already_exists BOOLEAN := false;
+  v_row public.dose_logs;
+BEGIN
+  IF p_client_event_id IS NOT NULL THEN
+    SELECT EXISTS (
+      SELECT 1 FROM public.dose_logs WHERE client_event_id = p_client_event_id
+    ) INTO v_already_exists;
+  END IF;
+
+  v_row := public.record_dose_event(
+    p_task_id,
+    p_scheduled_for,
+    p_local_date,
+    p_action,
+    p_acted_at,
+    p_snooze_count,
+    p_client_event_id,
+    p_title_snapshot
+  );
+
+  RETURN jsonb_build_object(
+    'dose_log', to_jsonb(v_row),
+    'inserted', NOT v_already_exists,
+    'duplicate', v_already_exists
+  );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.record_dose_event_with_status(BIGINT, TIMESTAMPTZ, DATE, TEXT, TIMESTAMPTZ, INT, UUID, TEXT) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.record_dose_event_with_status(BIGINT, TIMESTAMPTZ, DATE, TEXT, TIMESTAMPTZ, INT, UUID, TEXT) TO authenticated, service_role;
 
 -- ============================================================================
 -- 5. MATERIALIZE UPCOMING DOSES RPC (for pg_cron every 5-15 min)

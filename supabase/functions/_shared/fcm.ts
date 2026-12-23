@@ -168,6 +168,9 @@ export async function sendFcmMessage(params: FcmSendParams): Promise<void> {
     collapseKey,
   } = params;
 
+  const isAlarmChannel =
+    channelId === "alarm_channel" || channelId === "missed_alarm_channel";
+
   const message: Record<string, unknown> = {
     token: fcmToken,
     data,
@@ -179,7 +182,7 @@ export async function sendFcmMessage(params: FcmSendParams): Promise<void> {
         ? {
           notification: {
             channel_id: channelId,
-            sound: "default",
+            ...(isAlarmChannel ? {} : { sound: "default" }),
           },
         }
         : {}),
