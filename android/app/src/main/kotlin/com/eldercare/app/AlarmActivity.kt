@@ -41,6 +41,8 @@ class AlarmActivity : ComponentActivity() {
     private var currentMaxSnoozes: Int = AlarmScheduler.DEFAULT_MAX_SNOOZES
     private var currentSnoozeMinutes: Int = AlarmScheduler.DEFAULT_SNOOZE_MINUTES
     private var currentIsSOS: Boolean = false
+    private var currentSosAlertId: String? = null
+    private var currentSosBody: String? = null
 
     private val alarmBroadcastReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -111,7 +113,13 @@ class AlarmActivity : ComponentActivity() {
 
         btnStop?.setOnClickListener {
             Log.d("ALARM_DEBUG", "Alarm dismissed by user: $currentAlarmId")
-            if (!currentIsSOS && currentRootTaskId != "unknown") {
+            if (currentIsSOS) {
+                val sosId = currentSosAlertId
+                if (!sosId.isNullOrEmpty()) {
+                    AlarmScheduler.addPendingHandledSosId(this, sosId)
+                    AlarmSyncHelper.markSosAlertHandledAsync(this, sosId)
+                }
+            } else if (currentRootTaskId != "unknown") {
                 AlarmScheduler.cancelSnoozesOnly(this, currentRootTaskId)
                 AlarmScheduler.enqueueDoseEvent(
                     context = this,
@@ -210,16 +218,24 @@ class AlarmActivity : ComponentActivity() {
         currentMaxSnoozes = source.getIntExtra("max_snoozes", AlarmScheduler.DEFAULT_MAX_SNOOZES).coerceIn(0, 10)
         currentSnoozeMinutes = source.getIntExtra("snooze_minutes", AlarmScheduler.DEFAULT_SNOOZE_MINUTES).coerceIn(1, 60)
         currentIsSOS = source.getBooleanExtra("is_sos", false)
+        currentSosAlertId = source.getStringExtra("sos_alert_id")?.trim()?.takeIf { it.isNotEmpty() && it != "null" }
+        currentSosBody = source.getStringExtra("sos_body")?.trim()?.takeIf { it.isNotEmpty() && it != "null" }
 
         val now = Date(nowMs)
         tvTime?.text = SimpleDateFormat("HH:mm", Locale.getDefault()).format(now)
         tvDate?.text = SimpleDateFormat("EEEE, MMM dd", Locale.getDefault()).format(now)
 
         if (currentIsSOS) {
-            tvTitle?.text = getString(R.string.alarm_emergency_sos_title)
+            tvTitle?.text = currentTitle.takeIf { it.isNotBlank() && it != "Task Reminder" }
+                ?: getString(R.string.alarm_emergency_sos_title)
             tvTitle?.setTextColor(0xFFFF0000.toInt())
             tvDosage?.visibility = View.GONE
-            tvInstructions?.visibility = View.GONE
+            if (!currentSosBody.isNullOrEmpty()) {
+                tvInstructions?.text = currentSosBody
+                tvInstructions?.visibility = View.VISIBLE
+            } else {
+                tvInstructions?.visibility = View.GONE
+            }
             btnSnooze?.visibility = View.GONE
             btnTake?.visibility = View.GONE
         } else {

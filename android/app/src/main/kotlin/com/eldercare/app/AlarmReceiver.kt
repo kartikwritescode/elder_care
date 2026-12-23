@@ -12,10 +12,15 @@ import androidx.core.app.NotificationCompat
 class AlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val pendingResult = goAsync()
+        var finishInCallback = false
         try {
             val action = intent.action
             if (action == ACTION_MARK_TAKEN) {
                 handleMarkTakenAction(context, intent)
+                return
+            }
+            if (action == ACTION_DISMISS_SOS) {
+                finishInCallback = handleDismissSosAction(context, intent, pendingResult)
                 return
             }
 
@@ -79,8 +84,47 @@ class AlarmReceiver : BroadcastReceiver() {
         } catch (e: Exception) {
             Log.e("AlarmReceiver", "Error handling broadcast", e)
         } finally {
-            pendingResult.finish()
+            if (!finishInCallback) {
+                pendingResult.finish()
+            }
         }
+    }
+
+    private fun handleDismissSosAction(
+        context: Context,
+        intent: Intent,
+        pendingResult: PendingResult
+    ): Boolean {
+        val alarmId = intent.getStringExtra("alarm_id")?.trim()?.takeIf { it.isNotEmpty() } ?: "SOS"
+        val sosAlertId = intent.getStringExtra("sos_alert_id")?.trim()?.takeIf { it.isNotEmpty() }
+
+        Log.i("AlarmReceiver", "SOS DISMISS tapped (alarmId=$alarmId, sosAlertId=$sosAlertId)")
+
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        nm?.cancel(AlarmScheduler.requestCodeFor("alarm_service_notif", alarmId))
+        nm?.cancel(AlarmScheduler.requestCodeFor("fcm_fs_notif", alarmId))
+        nm?.cancel(AlarmScheduler.requestCodeFor("missed_notif", AlarmScheduler.rootAlarmId(alarmId)))
+
+        val stopService = Intent(context, AlarmService::class.java).apply {
+            action = AlarmService.ACTION_STOP_ALARM
+            putExtra("alarm_id", alarmId)
+        }
+        try {
+            context.startService(stopService)
+        } catch (_: Exception) {}
+
+        if (sosAlertId != null) {
+            // Queue locally first so offline dismisses never re-trigger on app reopen,
+            // then PATCH handled=true in background while keeping receiver alive via goAsync.
+            AlarmScheduler.addPendingHandledSosId(context, sosAlertId)
+            AlarmSyncHelper.markSosAlertHandledAsync(context, sosAlertId) {
+                try {
+                    pendingResult.finish()
+                } catch (_: Exception) {}
+            }
+            return true
+        }
+        return false
     }
 
     private fun handleMarkTakenAction(context: Context, intent: Intent) {
@@ -202,5 +246,6 @@ class AlarmReceiver : BroadcastReceiver() {
     companion object {
         const val ALARM_CHANNEL = "alarm_channel"
         const val ACTION_MARK_TAKEN = "com.eldercare.app.ACTION_MARK_TAKEN"
+        const val ACTION_DISMISS_SOS = "com.eldercare.app.ACTION_DISMISS_SOS"
     }
 }

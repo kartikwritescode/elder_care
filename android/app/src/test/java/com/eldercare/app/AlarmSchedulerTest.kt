@@ -2,6 +2,9 @@ package com.eldercare.app
 
 import org.json.JSONArray
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Calendar
@@ -141,6 +144,114 @@ class AlarmSchedulerTest {
         assertEquals(1, cal.get(Calendar.DAY_OF_MONTH))
         assertEquals(23, cal.get(Calendar.HOUR_OF_DAY))
         assertEquals(55, cal.get(Calendar.MINUTE))
+    }
+
+    @Test
+    fun resolveSyncTriggerTime_skipsExpiredOneTimeAndExpiredTomorrowTasks() {
+        val tz = TimeZone.getTimeZone("UTC")
+        val now = calendarMillis(tz, 2026, Calendar.DECEMBER, 23, 18, 0)
+
+        // Ancient Jun 2026 one-time task -> null (never passed to syncSnapshot / never emits missed)
+        val juneOneTime = calendarMillis(tz, 2026, Calendar.JUNE, 15, 9, 0)
+        assertNull(
+            AlarmSyncHelper.resolveSyncTriggerTime(
+                repeatType = "none",
+                parsedMs = juneOneTime,
+                repeatDays = JSONArray(),
+                nowMs = now,
+                timeZone = tz,
+                localHour = 9,
+                localMinute = 0
+            )
+        )
+
+        // Expired 10 min ago one-time task (past PAST_GRACE_MS=5min) -> null
+        val tenMinAgo = now - (10 * 60 * 1000L)
+        assertNull(
+            AlarmSyncHelper.resolveSyncTriggerTime(
+                repeatType = "none",
+                parsedMs = tenMinAgo,
+                repeatDays = JSONArray(),
+                nowMs = now,
+                timeZone = tz,
+                localHour = 17,
+                localMinute = 50
+            )
+        )
+
+        // One-time task 2 min ago (within PAST_GRACE_MS=5min) -> kept
+        val twoMinAgo = now - (2 * 60 * 1000L)
+        assertEquals(
+            twoMinAgo,
+            AlarmSyncHelper.resolveSyncTriggerTime(
+                repeatType = "none",
+                parsedMs = twoMinAgo,
+                repeatDays = JSONArray(),
+                nowMs = now,
+                timeZone = tz,
+                localHour = 17,
+                localMinute = 58
+            )
+        )
+
+        // Expired tomorrow task whose Day-2 also passed -> null
+        val julyTomorrow = calendarMillis(tz, 2026, Calendar.JULY, 1, 9, 0)
+        assertNull(
+            AlarmSyncHelper.resolveSyncTriggerTime(
+                repeatType = "tomorrow",
+                parsedMs = julyTomorrow,
+                repeatDays = JSONArray(),
+                nowMs = now,
+                timeZone = tz,
+                localHour = 9,
+                localMinute = 0
+            )
+        )
+
+        // Tomorrow task whose Day-1 passed earlier today -> advances to Day-2 tomorrow
+        val todayMorning = calendarMillis(tz, 2026, Calendar.DECEMBER, 23, 9, 0)
+        val day2 = AlarmSyncHelper.resolveSyncTriggerTime(
+            repeatType = "tomorrow",
+            parsedMs = todayMorning,
+            repeatDays = JSONArray(),
+            nowMs = now,
+            timeZone = tz,
+            localHour = 9,
+            localMinute = 0
+        )
+        assertNotNull(day2)
+        val day2Cal = Calendar.getInstance(tz).apply { timeInMillis = day2!! }
+        assertEquals(24, day2Cal.get(Calendar.DAY_OF_MONTH))
+        assertEquals(9, day2Cal.get(Calendar.HOUR_OF_DAY))
+    }
+
+    @Test
+    fun parseDuplicateFlag_detectsDuplicateRpcResponses() {
+        assertTrue(AlarmSyncHelper.parseDuplicateFlag("""{"duplicate":true,"inserted":false}"""))
+        assertTrue(AlarmSyncHelper.parseDuplicateFlag("""{"is_duplicate":true}"""))
+        assertTrue(AlarmSyncHelper.parseDuplicateFlag("""{"inserted":false}"""))
+        assertFalse(AlarmSyncHelper.parseDuplicateFlag("""{"inserted":true,"duplicate":false}"""))
+        assertFalse(AlarmSyncHelper.parseDuplicateFlag("""{"id":"abc","status":"taken"}"""))
+        assertFalse(AlarmSyncHelper.parseDuplicateFlag(""))
+    }
+
+    @Test
+    fun shouldSkipRedundantSync_skipsAfterMatchingScheduleAlarm() {
+        MyFirebaseMessagingService.recordScheduledVersion("326", 123456L)
+        assertTrue(
+            MyFirebaseMessagingService.shouldSkipRedundantSync(
+                taskId = "326",
+                updatedAtMs = 123500L,
+                minVersion = 123456L
+            )
+        )
+        assertFalse(
+            MyFirebaseMessagingService.shouldSkipRedundantSync(
+                taskId = "999",
+                updatedAtMs = 999999L,
+                minVersion = 0L
+            )
+        )
     }
 
     private fun calendarMillis(

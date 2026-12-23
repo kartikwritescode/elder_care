@@ -12,12 +12,12 @@ import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.app.NotificationCompat
-import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import org.json.JSONArray
 
-class MainActivity : FlutterActivity() {
+class MainActivity : FlutterFragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         MyFirebaseMessagingService.ensureNotificationChannels(this)
@@ -139,6 +139,12 @@ class MainActivity : FlutterActivity() {
                 "stopActiveAlarm" -> {
                     val alarmId = call.argument<String>("alarmId")
                     try {
+                        if (!alarmId.isNullOrBlank()) {
+                            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                            nm?.cancel(AlarmScheduler.requestCodeFor("alarm_service_notif", alarmId))
+                            nm?.cancel(AlarmScheduler.requestCodeFor("fcm_fs_notif", alarmId))
+                            nm?.cancel(AlarmScheduler.requestCodeFor("missed_notif", AlarmScheduler.rootAlarmId(alarmId)))
+                        }
                         val stopIntent = Intent(this, AlarmService::class.java).apply {
                             action = if (alarmId.isNullOrBlank()) AlarmService.ACTION_STOP_ALL else AlarmService.ACTION_STOP_ALARM
                             if (!alarmId.isNullOrBlank()) putExtra("alarm_id", alarmId)
@@ -147,8 +153,61 @@ class MainActivity : FlutterActivity() {
                     } catch (_: Exception) {}
                     result.success(null)
                 }
+                "isAlarmActive" -> {
+                    val alarmId = call.argument<String>("alarmId")
+                    result.success(AlarmService.isAlarmActive(alarmId))
+                }
+                "setForegroundSosActive" -> {
+                    isForegroundSosActive = call.argument<Boolean>("active") ?: false
+                    result.success(null)
+                }
+                "getPendingHandledSosIds" -> {
+                    result.success(AlarmScheduler.getPendingHandledSosIds(this).toList())
+                }
+                "clearPendingHandledSosIds" -> {
+                    val ids = call.argument<List<String>>("ids") ?: emptyList()
+                    AlarmScheduler.clearPendingHandledSosIds(this, ids.toSet())
+                    result.success(null)
+                }
                 "clearAllAlarms" -> {
                     AlarmScheduler.clearAll(this)
+                    result.success(null)
+                }
+                "claimPendingDoseEvents" -> {
+                    val leaseMs = call.argument<Number>("leaseMs")?.toLong()
+                        ?: AlarmScheduler.DEFAULT_OUTBOX_LEASE_MS
+                    val arr: JSONArray = AlarmScheduler.claimPendingDoseEvents(this, leaseMs)
+                    val list = mutableListOf<Map<String, Any?>>()
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        list.add(
+                            mapOf(
+                                "client_event_id" to obj.optString("client_event_id"),
+                                "alarm_id" to obj.optString("alarm_id"),
+                                "root_task_id" to obj.optString("root_task_id"),
+                                "title" to obj.optString("title"),
+                                "scheduled_for_ms" to obj.optLong("scheduled_for_ms"),
+                                "local_date" to obj.optString("local_date"),
+                                "action" to obj.optString("action"),
+                                "acted_at_ms" to obj.optLong("acted_at_ms"),
+                                "snooze_count" to obj.optInt("snooze_count")
+                            )
+                        )
+                    }
+                    result.success(list)
+                }
+                "releaseDoseEventClaims" -> {
+                    val ids = call.argument<List<String>>("clientEventIds") ?: emptyList()
+                    AlarmScheduler.releaseDoseEventClaims(this, ids.toSet())
+                    result.success(null)
+                }
+                "tryClaimDoseNotification" -> {
+                    val clientEventId = call.argument<String>("clientEventId") ?: ""
+                    result.success(AlarmScheduler.tryClaimDoseNotification(this, clientEventId))
+                }
+                "releaseDoseNotificationClaim" -> {
+                    val clientEventId = call.argument<String>("clientEventId") ?: ""
+                    AlarmScheduler.releaseDoseNotificationClaim(this, clientEventId)
                     result.success(null)
                 }
                 "getPendingDoseEvents" -> {
@@ -199,6 +258,10 @@ class MainActivity : FlutterActivity() {
                 }
                 "getAlarmReadiness" -> {
                     result.success(AlarmScheduler.getAlarmReadiness(this))
+                }
+                "ensureNotificationChannels" -> {
+                    MyFirebaseMessagingService.ensureNotificationChannels(this)
+                    result.success(true)
                 }
                 "checkBatteryOptimizations" -> {
                     checkBatteryOptimizations()
@@ -326,6 +389,18 @@ class MainActivity : FlutterActivity() {
                 }
                 "consumePendingEvents" -> {
                     result.success(GeofencePrefs.consumePendingEvents(this))
+                }
+                "peekPendingEvents" -> {
+                    result.success(GeofencePrefs.peekPendingEvents(this))
+                }
+                "ackPendingEvents" -> {
+                    val ids = call.argument<List<String>>("ids") ?: emptyList()
+                    GeofencePrefs.ackPendingEvents(this, ids.toSet())
+                    result.success(null)
+                }
+                "scheduleHeartbeatNow" -> {
+                    HeartbeatWorker.triggerOnce(this)
+                    result.success(null)
                 }
                 else -> {
                     result.notImplemented()
@@ -495,6 +570,8 @@ class MainActivity : FlutterActivity() {
         @Volatile
         private var geofenceChannel: MethodChannel? = null
         var isAppInForeground = false
+        @Volatile
+        var isForegroundSosActive = false
 
         fun dispatchGeofenceTransitionToFlutter(payload: Map<String, Any?>) {
             val channel = geofenceChannel ?: return

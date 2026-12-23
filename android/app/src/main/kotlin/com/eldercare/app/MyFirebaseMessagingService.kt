@@ -48,7 +48,18 @@ class MyFirebaseMessagingService : FlutterFirebaseMessagingService() {
         when (type) {
             "sync_schedules" -> {
                 if (!matchesActiveUser(data["receiver_id"], "sync_schedules")) return
-                Log.i("FCM_DEBUG", "Reconciling native alarm schedule from server")
+                if (isForeground()) {
+                    Log.d("FCM_DEBUG", "Skipping native sync_schedules in foreground (Flutter owns reconciliation)")
+                    return
+                }
+                val taskId = data["task_id"]?.trim().orEmpty()
+                val updatedAtMs = data["updated_at_ms"]?.toLongOrNull() ?: 0L
+                val minVersion = data["min_version"]?.toLongOrNull() ?: 0L
+                if (shouldSkipRedundantSync(taskId, updatedAtMs, minVersion)) {
+                    Log.d("FCM_DEBUG", "Skipping redundant native sync_schedules for task=$taskId")
+                    return
+                }
+                Log.i("FCM_DEBUG", "Reconciling native alarm schedule from server (background)")
                 AlarmSyncHelper.syncSchedulesFromServerAsync(this)
             }
             "schedule_alarm" -> {
@@ -97,10 +108,11 @@ class MyFirebaseMessagingService : FlutterFirebaseMessagingService() {
                         snoozeMinutes = snoozeMinutes,
                         scheduledForMs = alarmTime
                     ),
-                    skipIfPast = true
+                    skipIfPast = true,
+                    emitMissedIfPast = false
                 )
-                if (!scheduled) {
-                    AlarmSyncHelper.flushOutboxAsync(this)
+                if (scheduled) {
+                    recordScheduledVersion(alarmId, updatedAtMs)
                 }
             }
             "cancel_alarm" -> {
@@ -195,7 +207,15 @@ class MyFirebaseMessagingService : FlutterFirebaseMessagingService() {
             "sos" -> {
                 val sosTitle = data["title"]?.trim()?.takeIf { it.isNotEmpty() }
                     ?: "EMERGENCY ALERT"
-                triggerUrgentSosAlarm(sosTitle)
+                val receiverName = data["receiver_name"]?.trim()?.takeIf { it.isNotEmpty() }
+                val sosBody = data["body"]?.trim()?.takeIf { it.isNotEmpty() }
+                val sosAlertId = data["sos_alert_id"]?.trim()?.takeIf { it.isNotEmpty() }
+                triggerUrgentSosAlarm(
+                    title = sosTitle,
+                    body = sosBody,
+                    receiverName = receiverName,
+                    sosAlertId = sosAlertId
+                )
             }
             "chat" -> {
                 if (remoteMessage.notification == null && !isForeground()) {
@@ -259,7 +279,10 @@ class MyFirebaseMessagingService : FlutterFirebaseMessagingService() {
         title: String,
         dosage: String?,
         instructions: String?,
-        isSOS: Boolean
+        isSOS: Boolean,
+        customBody: String? = null,
+        sosAlertId: String? = null,
+        receiverName: String? = null
     ) {
         val safeTitle = if (title.isNotBlank()) title.trim() else (if (isSOS) "EMERGENCY ALERT" else "Medicine Reminder")
         val notifId = AlarmScheduler.requestCodeFor("fcm_fs_notif", alarmId)
@@ -271,6 +294,9 @@ class MyFirebaseMessagingService : FlutterFirebaseMessagingService() {
             putExtra("dosage", dosage)
             putExtra("instructions", instructions)
             putExtra("is_sos", isSOS)
+            putExtra("sos_alert_id", sosAlertId)
+            putExtra("sos_body", customBody)
+            putExtra("receiver_name", receiverName)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         }
 
@@ -281,7 +307,11 @@ class MyFirebaseMessagingService : FlutterFirebaseMessagingService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val body = if (isSOS) "EMERGENCY - Tap to Respond" else (dosage ?: instructions ?: "Time for your task")
+        val body = if (isSOS) {
+            customBody?.trim()?.takeIf { it.isNotEmpty() } ?: "EMERGENCY - Tap to Respond"
+        } else {
+            dosage ?: instructions ?: "Time for your task"
+        }
         val builder = NotificationCompat.Builder(this, ALARM_CHANNEL)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(safeTitle)
@@ -331,18 +361,58 @@ class MyFirebaseMessagingService : FlutterFirebaseMessagingService() {
         manager.notify(notifId, builder.build())
     }
 
-    private fun triggerUrgentSosAlarm(title: String) {
+    private fun triggerUrgentSosAlarm(
+        title: String,
+        body: String? = null,
+        receiverName: String? = null,
+        sosAlertId: String? = null
+    ) {
+        if (isForeground() && MainActivity.isForegroundSosActive) {
+            Log.i("FCM_DEBUG", "Foreground SOS dialog/siren already active; posting silent notification only.")
+            AlarmService.postSilentSosNotification(
+                this,
+                ActiveAlarmItem(
+                    alarmId = "SOS",
+                    rootTaskId = "SOS",
+                    title = title,
+                    dosage = null,
+                    instructions = null,
+                    scheduledForMs = System.currentTimeMillis(),
+                    snoozeCount = 0,
+                    maxSnoozes = 0,
+                    snoozeMinutes = 0,
+                    isSOS = true,
+                    sosAlertId = sosAlertId,
+                    sosBody = body,
+                    receiverName = receiverName
+                )
+            )
+            return
+        }
+
         val serviceIntent = Intent(this, AlarmService::class.java).apply {
             putExtra("alarm_id", "SOS")
             putExtra("root_task_id", "SOS")
             putExtra("alarm_title", title)
+            putExtra("sos_body", body)
+            putExtra("receiver_name", receiverName)
+            putExtra("sos_alert_id", sosAlertId)
             putExtra("is_sos", true)
         }
         try {
             ContextCompat.startForegroundService(this, serviceIntent)
         } catch (e: Exception) {
             Log.w("FCM_DEBUG", "AlarmService FGS start failed for SOS; falling back", e)
-            showFullScreenAlarm("SOS", title, null, null, true)
+            showFullScreenAlarm(
+                alarmId = "SOS",
+                title = title,
+                dosage = null,
+                instructions = null,
+                isSOS = true,
+                customBody = body,
+                sosAlertId = sosAlertId,
+                receiverName = receiverName
+            )
         }
     }
 
@@ -391,7 +461,44 @@ class MyFirebaseMessagingService : FlutterFirebaseMessagingService() {
 
     companion object {
         const val ALARM_CHANNEL = "alarm_channel"
+        private const val SYNC_DEDUP_WINDOW_MS = 10_000L
         private val tokenSyncExecutor = Executors.newSingleThreadExecutor()
+        @Volatile
+        private var lastScheduledTaskId: String = ""
+        @Volatile
+        private var lastScheduledVersionMs: Long = 0L
+        @Volatile
+        private var lastScheduledAtMs: Long = 0L
+        @Volatile
+        private var lastSyncKey: String = ""
+        @Volatile
+        private var lastSyncAtMs: Long = 0L
+
+        internal fun recordScheduledVersion(alarmId: String, updatedAtMs: Long?) {
+            lastScheduledTaskId = AlarmScheduler.rootAlarmId(alarmId)
+            lastScheduledVersionMs = updatedAtMs ?: 0L
+            lastScheduledAtMs = System.currentTimeMillis()
+        }
+
+        internal fun shouldSkipRedundantSync(
+            taskId: String,
+            updatedAtMs: Long,
+            minVersion: Long,
+            nowMs: Long = System.currentTimeMillis()
+        ): Boolean {
+            if (taskId.isNotBlank() && taskId == lastScheduledTaskId) {
+                val withinWindow = (nowMs - lastScheduledAtMs) in 0..SYNC_DEDUP_WINDOW_MS
+                val versionMatches = minVersion > 0L && lastScheduledVersionMs >= minVersion
+                if (withinWindow || versionMatches) return true
+            }
+            val key = "$taskId:${if (minVersion > 0L) minVersion else updatedAtMs}"
+            if (key == lastSyncKey && (nowMs - lastSyncAtMs) in 0..SYNC_DEDUP_WINDOW_MS) {
+                return true
+            }
+            lastSyncKey = key
+            lastSyncAtMs = nowMs
+            return false
+        }
 
         /**
          * Creates all Android 8+ notification channels used by native FCM, AlarmService,
@@ -412,7 +519,10 @@ class MyFirebaseMessagingService : FlutterFirebaseMessagingService() {
                 lockscreenVisibility = Notification.VISIBILITY_PUBLIC
                 setSound(
                     Settings.System.DEFAULT_ALARM_ALERT_URI,
-                    AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).build()
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ALARM)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
                 )
             }
             val alarmSilentChannel = NotificationChannel(
@@ -435,6 +545,13 @@ class MyFirebaseMessagingService : FlutterFirebaseMessagingService() {
                 enableVibration(true)
                 setBypassDnd(true)
                 lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                setSound(
+                    Settings.System.DEFAULT_ALARM_ALERT_URI,
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ALARM)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                )
             }
             val chatChannel = NotificationChannel(
                 "chat_channel",

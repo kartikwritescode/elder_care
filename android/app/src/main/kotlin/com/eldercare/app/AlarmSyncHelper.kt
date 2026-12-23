@@ -9,6 +9,7 @@ import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -56,6 +57,85 @@ object AlarmSyncHelper {
         }
     }
 
+    fun markSosAlertHandledAsync(
+        context: Context,
+        sosAlertId: String,
+        onComplete: (() -> Unit)? = null
+    ) {
+        val cleanId = sosAlertId.trim()
+        if (cleanId.isEmpty()) {
+            onComplete?.invoke()
+            return
+        }
+        val appContext = context.applicationContext
+        executor.execute {
+            try {
+                markSosAlertHandledBlocking(appContext, cleanId)
+            } catch (e: Exception) {
+                Log.w(TAG, "markSosAlertHandledAsync error for $cleanId", e)
+                AlarmScheduler.addPendingHandledSosId(appContext, cleanId)
+            } finally {
+                onComplete?.invoke()
+            }
+        }
+    }
+
+    fun markSosAlertHandledBlocking(context: Context, sosAlertId: String): Boolean {
+        val cleanId = sosAlertId.trim()
+        if (cleanId.isEmpty()) return false
+
+        val rawAuth = GeofencePrefs.getAuthContext(context)
+        if (rawAuth == null) {
+            Log.w(TAG, "No auth context available to mark SOS $cleanId handled; queuing locally")
+            AlarmScheduler.addPendingHandledSosId(context, cleanId)
+            return false
+        }
+
+        val auth = refreshTokenIfNeeded(context, rawAuth) ?: rawAuth
+        var conn: HttpURLConnection? = null
+        return try {
+            val encodedId = URLEncoder.encode(cleanId, "UTF-8")
+            val url = URL("${auth.supabaseUrl}/rest/v1/sos_alerts?id=eq.$encodedId")
+            val body = JSONObject().put("handled", true).toString()
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "PATCH"
+                connectTimeout = 6_000
+                readTimeout = 6_000
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("apikey", auth.supabaseAnonKey)
+                setRequestProperty("Authorization", "Bearer ${auth.accessToken}")
+                setRequestProperty("Prefer", "return=minimal")
+                doOutput = true
+                OutputStreamWriter(outputStream, Charsets.UTF_8).use { it.write(body) }
+            }
+            val code = conn.responseCode
+            when {
+                code in 200..299 -> {
+                    Log.i(TAG, "Marked sos_alerts id=$cleanId handled=true (HTTP $code)")
+                    AlarmScheduler.clearPendingHandledSosIds(context, setOf(cleanId))
+                    true
+                }
+                code == 400 || code == 404 -> {
+                    // Row no longer exists or ID invalid; clear stale local pending state.
+                    Log.w(TAG, "sos_alerts PATCH returned HTTP $code for id=$cleanId; clearing stale pending state")
+                    AlarmScheduler.clearPendingHandledSosIds(context, setOf(cleanId))
+                    false
+                }
+                else -> {
+                    Log.w(TAG, "sos_alerts PATCH returned HTTP $code for id=$cleanId; queuing for retry")
+                    AlarmScheduler.addPendingHandledSosId(context, cleanId)
+                    false
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed PATCHing sos_alerts id=$cleanId; queuing for retry", e)
+            AlarmScheduler.addPendingHandledSosId(context, cleanId)
+            false
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
     private fun refreshTokenIfNeeded(context: Context, auth: SupabaseAuthContext): SupabaseAuthContext? {
         val now = System.currentTimeMillis()
         if (auth.tokenExpiresAtMs > now + 30_000L) return auth
@@ -98,56 +178,85 @@ object AlarmSyncHelper {
         }
     }
 
+    private data class DoseRpcResult(val ok: Boolean, val isDuplicate: Boolean = false)
+
     private fun flushOutboxBlocking(context: Context) {
-        val pending = AlarmScheduler.getPendingDoseEvents(context)
+        val pending = AlarmScheduler.claimPendingDoseEvents(context)
         if (pending.length() == 0) return
 
-        val rawAuth = GeofencePrefs.getAuthContext(context) ?: return
-        val auth = refreshTokenIfNeeded(context, rawAuth) ?: return
+        val claimedIds = mutableSetOf<String>()
+        for (i in 0 until pending.length()) {
+            val eid = pending.optJSONObject(i)?.optString("client_event_id").orEmpty()
+            if (eid.isNotBlank()) claimedIds.add(eid)
+        }
         val confirmedIds = mutableSetOf<String>()
 
-        for (i in 0 until pending.length()) {
-            val event = pending.optJSONObject(i) ?: continue
-            val clientEventId = event.optString("client_event_id")
-            val rootTaskId = event.optString("root_task_id")
-            val action = event.optString("action")
-            val title = event.optString("title", "Medication")
-            val scheduledForMs = event.optLong("scheduled_for_ms", System.currentTimeMillis())
-            val localDate = event.optString("local_date", AlarmScheduler.formatLocalDate(scheduledForMs))
-            val actedAtMs = event.optLong("acted_at_ms", System.currentTimeMillis())
-            val snoozeCount = event.optInt("snooze_count", 0)
+        try {
+            val rawAuth = GeofencePrefs.getAuthContext(context) ?: return
+            val auth = refreshTokenIfNeeded(context, rawAuth) ?: return
 
-            val taskIdLong = rootTaskId.toLongOrNull()
-            val rpcOk = if (taskIdLong != null) {
-                callRecordDoseEventRpc(
-                    auth = auth,
-                    taskId = taskIdLong,
-                    scheduledForIso = toUtcIso(scheduledForMs),
-                    localDate = localDate,
-                    action = action,
-                    actedAtIso = toUtcIso(actedAtMs),
-                    snoozeCount = snoozeCount,
-                    clientEventId = clientEventId,
-                    title = title
-                )
-            } else {
-                // Non-numeric ID (e.g., event_<id> or UUID alarm_instances) -> try alarm_instances ack.
-                acknowledgeLegacyAlarmInstance(auth, rootTaskId, toUtcIso(actedAtMs))
+            for (i in 0 until pending.length()) {
+                val event = pending.optJSONObject(i) ?: continue
+                val clientEventId = event.optString("client_event_id")
+                val rootTaskId = event.optString("root_task_id")
+                val action = event.optString("action")
+                val title = event.optString("title", "Medication")
+                val scheduledForMs = event.optLong("scheduled_for_ms", System.currentTimeMillis())
+                val localDate = event.optString("local_date", AlarmScheduler.formatLocalDate(scheduledForMs))
+                val actedAtMs = event.optLong("acted_at_ms", System.currentTimeMillis())
+                val snoozeCount = event.optInt("snooze_count", 0)
+
+                val taskIdLong = rootTaskId.toLongOrNull()
+                val rpcResult = if (taskIdLong != null) {
+                    callRecordDoseEventRpc(
+                        auth = auth,
+                        taskId = taskIdLong,
+                        scheduledForIso = toUtcIso(scheduledForMs),
+                        localDate = localDate,
+                        action = action,
+                        actedAtIso = toUtcIso(actedAtMs),
+                        snoozeCount = snoozeCount,
+                        clientEventId = clientEventId,
+                        title = title
+                    )
+                } else {
+                    // Non-numeric ID (e.g., event_<id> or UUID alarm_instances) -> try alarm_instances ack.
+                    DoseRpcResult(ok = acknowledgeLegacyAlarmInstance(auth, rootTaskId, toUtcIso(actedAtMs)))
+                }
+
+                // Notify caregiver exactly once per client_event_id and only after confirmed new write.
+                if (rpcResult.ok && !rpcResult.isDuplicate && !auth.caregiverId.isNullOrBlank()) {
+                    if (AlarmScheduler.tryClaimDoseNotification(context, clientEventId)) {
+                        val sent = notifyCaregiverBestEffort(
+                            auth = auth,
+                            caregiverId = auth.caregiverId,
+                            title = title,
+                            action = action,
+                            alarmId = rootTaskId,
+                            snoozeCount = snoozeCount,
+                            clientEventId = clientEventId
+                        )
+                        if (!sent) {
+                            AlarmScheduler.releaseDoseNotificationClaim(context, clientEventId)
+                        }
+                    } else {
+                        Log.i(TAG, "Skipping duplicate caregiver push for client_event_id=$clientEventId")
+                    }
+                }
+
+                if (rpcResult.ok && clientEventId.isNotBlank()) {
+                    confirmedIds.add(clientEventId)
+                }
             }
-
-            // Notify caregiver immediately on taken / snoozed / missed / dismissed.
-            if (!auth.caregiverId.isNullOrBlank()) {
-                notifyCaregiverBestEffort(auth, auth.caregiverId, title, action, rootTaskId, snoozeCount)
+        } finally {
+            if (confirmedIds.isNotEmpty()) {
+                AlarmScheduler.clearPendingDoseEvents(context, confirmedIds)
+                Log.i(TAG, "Flushed ${confirmedIds.size} dose event(s) natively")
             }
-
-            if (rpcOk && clientEventId.isNotBlank()) {
-                confirmedIds.add(clientEventId)
+            val unconfirmedIds = claimedIds - confirmedIds
+            if (unconfirmedIds.isNotEmpty()) {
+                AlarmScheduler.releaseDoseEventClaims(context, unconfirmedIds)
             }
-        }
-
-        if (confirmedIds.isNotEmpty()) {
-            AlarmScheduler.clearPendingDoseEvents(context, confirmedIds)
-            Log.i(TAG, "Flushed ${confirmedIds.size} dose event(s) natively")
         }
     }
 
@@ -161,7 +270,7 @@ object AlarmSyncHelper {
         snoozeCount: Int,
         clientEventId: String,
         title: String
-    ): Boolean {
+    ): DoseRpcResult {
         var conn: HttpURLConnection? = null
         return try {
             val url = URL("${auth.supabaseUrl}/rest/v1/rpc/record_dose_event")
@@ -186,17 +295,43 @@ object AlarmSyncHelper {
                 OutputStreamWriter(outputStream, Charsets.UTF_8).use { it.write(body) }
             }
             val code = conn.responseCode
-            if (code in 200..299) {
-                true
-            } else {
-                Log.w(TAG, "record_dose_event RPC returned HTTP $code; leaving event in outbox")
-                false
+            when {
+                code in 200..299 -> {
+                    val responseText = try {
+                        BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }
+                    } catch (_: Exception) {
+                        ""
+                    }
+                    val isDup = parseDuplicateFlag(responseText)
+                    DoseRpcResult(ok = true, isDuplicate = isDup)
+                }
+                code == HttpURLConnection.HTTP_CONFLICT -> {
+                    Log.i(TAG, "record_dose_event returned HTTP 409 (duplicate $clientEventId)")
+                    DoseRpcResult(ok = true, isDuplicate = true)
+                }
+                else -> {
+                    Log.w(TAG, "record_dose_event RPC returned HTTP $code; leaving event in outbox")
+                    DoseRpcResult(ok = false)
+                }
             }
         } catch (e: Exception) {
             Log.w(TAG, "record_dose_event RPC failed; leaving event in outbox", e)
-            false
+            DoseRpcResult(ok = false)
         } finally {
             conn?.disconnect()
+        }
+    }
+
+    internal fun parseDuplicateFlag(responseText: String): Boolean {
+        val trimmed = responseText.trim()
+        if (trimmed.isEmpty()) return false
+        return try {
+            val json = JSONObject(trimmed)
+            json.optBoolean("duplicate", false) ||
+                json.optBoolean("is_duplicate", false) ||
+                (json.has("inserted") && !json.optBoolean("inserted", true))
+        } catch (_: Exception) {
+            false
         }
     }
 
@@ -238,18 +373,19 @@ object AlarmSyncHelper {
         title: String,
         action: String,
         alarmId: String,
-        snoozeCount: Int
-    ) {
+        snoozeCount: Int,
+        clientEventId: String = ""
+    ): Boolean {
         val (type, notifTitle, notifBody) = when (action) {
             "taken" -> Triple("task_completed", "Dose Taken", "Care receiver took: $title")
             "snoozed" -> Triple("alarm_snoozed", "Dose Snoozed", "Care receiver snoozed $title (#$snoozeCount)")
             "missed" -> Triple("alarm_missed", "Missed Dose Alert!", "Care receiver missed: $title")
             "dismissed" -> Triple("alarm_dismissed", "Reminder Dismissed", "Care receiver dismissed $title without marking taken")
-            else -> return
+            else -> return false
         }
 
         var conn: HttpURLConnection? = null
-        try {
+        return try {
             val url = URL("${auth.supabaseUrl}/functions/v1/send-fcm")
             val payload = JSONObject().apply {
                 put("receiverId", caregiverId)
@@ -259,6 +395,7 @@ object AlarmSyncHelper {
                     put("title", notifTitle)
                     put("body", notifBody)
                     put("action", action)
+                    if (clientEventId.isNotBlank()) put("client_event_id", clientEventId)
                 })
                 put("notification", JSONObject().apply {
                     put("title", notifTitle)
@@ -277,10 +414,65 @@ object AlarmSyncHelper {
             }
             val code = conn.responseCode
             Log.d(TAG, "Caregiver alert ($type) HTTP $code")
+            code in 200..299
         } catch (e: Exception) {
             Log.w(TAG, "Caregiver alert ($type) failed", e)
+            false
         } finally {
             conn?.disconnect()
+        }
+    }
+
+    /**
+     * Resolves the next valid trigger time for a server-pulled task during reconciliation.
+     * Mirrors Dart's `AlarmSyncService.computeNextTriggerTime` so expired one-time tasks
+     * (and expired Day-2 `tomorrow` tasks) are skipped instead of emitting false `missed` alerts.
+     */
+    internal fun resolveSyncTriggerTime(
+        repeatType: String,
+        parsedMs: Long,
+        repeatDays: JSONArray,
+        nowMs: Long,
+        timeZone: TimeZone = TimeZone.getDefault(),
+        localHour: Int,
+        localMinute: Int
+    ): Long? {
+        val normalized = repeatType.lowercase(Locale.US).trim().ifBlank { "none" }
+        val minAllowed = nowMs - AlarmScheduler.PAST_GRACE_MS
+        return when (normalized) {
+            "none" -> if (parsedMs < minAllowed) null else parsedMs
+            "tomorrow" -> {
+                if (parsedMs >= minAllowed) {
+                    parsedMs
+                } else {
+                    val day2 = Calendar.getInstance(timeZone).apply {
+                        timeInMillis = parsedMs
+                        add(Calendar.DAY_OF_YEAR, 1)
+                        set(Calendar.HOUR_OF_DAY, localHour)
+                        set(Calendar.MINUTE, localMinute)
+                        set(Calendar.SECOND, 0)
+                        set(Calendar.MILLISECOND, 0)
+                    }.timeInMillis
+                    if (day2 < minAllowed) null else day2
+                }
+            }
+            "daily", "weekly", "custom" -> {
+                val candidate = if (parsedMs < minAllowed) {
+                    AlarmScheduler.calculateNextOccurrence(
+                        lastTime = parsedMs,
+                        repeatType = normalized,
+                        repeatDays = repeatDays,
+                        nowMillis = nowMs,
+                        timeZone = timeZone,
+                        localHour = localHour,
+                        localMinute = localMinute
+                    )
+                } else {
+                    parsedMs
+                }
+                if (candidate <= 0L) null else candidate
+            }
+            else -> null
         }
     }
 
@@ -321,19 +513,17 @@ object AlarmSyncHelper {
             val maxSnoozes = row.optInt("max_snoozes", AlarmScheduler.DEFAULT_MAX_SNOOZES).coerceIn(0, 10)
             val snoozeMinutes = row.optInt("snooze_minutes", AlarmScheduler.DEFAULT_SNOOZE_MINUTES).coerceIn(1, 60)
 
-            var nextTrigger = parsedMs
-            if (repeatType != "none" && repeatType != "tomorrow" && nextTrigger < now - AlarmScheduler.PAST_GRACE_MS) {
-                nextTrigger = AlarmScheduler.calculateNextOccurrence(
-                    lastTime = parsedMs,
-                    repeatType = repeatType,
-                    repeatDays = repeatDaysArr,
-                    nowMillis = now,
-                    timeZone = TimeZone.getDefault(),
-                    localHour = localHour,
-                    localMinute = localMinute
-                )
-            }
-            if (nextTrigger <= 0L) continue
+            val nextTrigger = resolveSyncTriggerTime(
+                repeatType = repeatType,
+                parsedMs = parsedMs,
+                repeatDays = repeatDaysArr,
+                nowMs = now,
+                timeZone = TimeZone.getDefault(),
+                localHour = localHour,
+                localMinute = localMinute
+            ) ?: continue
+
+            val remainingOccurrences = if (repeatType == "tomorrow" && nextTrigger != parsedMs) 0 else null
 
             records.add(
                 AlarmScheduleRecord(
@@ -347,6 +537,7 @@ object AlarmSyncHelper {
                     localHour = localHour,
                     localMinute = localMinute,
                     timezoneId = TimeZone.getDefault().id,
+                    remainingOccurrences = remainingOccurrences,
                     updatedAtMs = updatedAtMs,
                     maxSnoozes = maxSnoozes,
                     snoozeMinutes = snoozeMinutes,
@@ -366,6 +557,7 @@ object AlarmSyncHelper {
                 val row = eventsArr.optJSONObject(i) ?: continue
                 val id = row.opt("id")?.toString() ?: continue
                 val eventTimeMs = parseIsoToMillis(row.optString("event_time")) ?: continue
+                if (eventTimeMs < now - AlarmScheduler.PAST_GRACE_MS) continue
                 val title = row.optString("title", "Event Reminder").ifBlank { "Event Reminder" }
                 val notes = if (row.has("notes") && !row.isNull("notes")) row.optString("notes").takeIf { it.isNotBlank() } else null
                 val cal = Calendar.getInstance().apply { timeInMillis = eventTimeMs }

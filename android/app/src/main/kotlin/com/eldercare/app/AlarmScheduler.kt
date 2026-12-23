@@ -50,16 +50,23 @@ object AlarmScheduler {
     private const val KEY_ALARMS = "active_alarms"
     private const val KEY_DOSE_OUTBOX = "dose_outbox"
     private const val KEY_PENDING_TAKEN_IDS = "pending_taken_ids"
+    private const val KEY_PENDING_HANDLED_SOS_IDS = "pending_handled_sos_ids"
+    private const val MAX_PENDING_HANDLED_SOS = 50
     private const val KEY_TOMBSTONES = "cancelled_versions"
     private const val KEY_ACTED_OCCURRENCES = "acted_occurrences"
+    private const val KEY_OUTBOX_IN_FLIGHT = "outbox_in_flight_ids"
+    private const val KEY_SENT_DOSE_NOTIF_IDS = "sent_dose_notif_ids"
 
     const val DEFAULT_MAX_SNOOZES = 3
     const val DEFAULT_SNOOZE_MINUTES = 10
     const val PAST_GRACE_MS = 5 * 60 * 1000L // 5 minutes
+    const val DEFAULT_OUTBOX_LEASE_MS = 30_000L
     private const val MAX_OUTBOX_EVENTS = 200
     private const val MAX_ACTED_OCCURRENCES = 200
+    private const val MAX_SENT_DOSE_NOTIF_IDS = 200
     private const val MAX_TOMBSTONES = 300
     private const val ADVANCE_LEAD_MS = 10 * 60 * 1000L
+    private val outboxLock = Any()
 
     /**
      * Generates collision-resistant PendingIntent / notification request codes
@@ -292,7 +299,8 @@ object AlarmScheduler {
     fun scheduleRecord(
         context: Context,
         record: AlarmScheduleRecord,
-        skipIfPast: Boolean = false
+        skipIfPast: Boolean = false,
+        emitMissedIfPast: Boolean = true
     ): Boolean {
         val now = System.currentTimeMillis()
         val normalizedId = if (isSnoozeId(record.id)) snoozeIdFor(record.id) else record.id.trim()
@@ -317,17 +325,21 @@ object AlarmScheduler {
         if (effectiveTrigger < now - PAST_GRACE_MS) {
             if (normalizedRepeat == "none" || (normalizedRepeat == "tomorrow" && (effectiveRemaining ?: 0) <= 0)) {
                 if (skipIfPast) {
-                    Log.w(TAG, "Skipping past one-time alarm $normalizedId ($effectiveTrigger); logging missed.")
-                    enqueueDoseEvent(
-                        context = context,
-                        alarmId = normalizedId,
-                        rootTaskId = rootId,
-                        title = cleanTitle,
-                        scheduledForMs = effectiveTrigger,
-                        action = "missed",
-                        actedAtMs = now,
-                        snoozeCount = record.snoozeCount
-                    )
+                    if (emitMissedIfPast) {
+                        Log.w(TAG, "Skipping past one-time alarm $normalizedId ($effectiveTrigger); logging missed.")
+                        enqueueDoseEvent(
+                            context = context,
+                            alarmId = normalizedId,
+                            rootTaskId = rootId,
+                            title = cleanTitle,
+                            scheduledForMs = effectiveTrigger,
+                            action = "missed",
+                            actedAtMs = now,
+                            snoozeCount = record.snoozeCount
+                        )
+                    } else {
+                        Log.d(TAG, "Skipping past one-time alarm $normalizedId ($effectiveTrigger) during sync without emitting missed.")
+                    }
                     return false
                 }
             } else {
@@ -586,7 +598,7 @@ object AlarmScheduler {
         }
 
         for (record in snapshot) {
-            val ok = scheduleRecord(context, record, skipIfPast = true)
+            val ok = scheduleRecord(context, record, skipIfPast = true, emitMissedIfPast = false)
             if (ok) scheduled++ else skippedPast++
         }
 
@@ -598,6 +610,54 @@ object AlarmScheduler {
      * Cancels every persisted alarm, advance notification, and snooze, stops any
      * active ringing AlarmService, and wipes both CE and DE alarm stores.
      */
+    @JvmStatic
+    fun addPendingHandledSosId(context: Context, sosAlertId: String) {
+        val clean = sosAlertId.trim()
+        if (clean.isEmpty() || !isUserUnlocked(context)) return
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val arr = parseJsonArraySafe(prefs.getString(KEY_PENDING_HANDLED_SOS_IDS, "[]"))
+        for (i in 0 until arr.length()) {
+            if (arr.optString(i) == clean) return
+        }
+        arr.put(clean)
+        val trimmed = JSONArray()
+        val start = (arr.length() - MAX_PENDING_HANDLED_SOS).coerceAtLeast(0)
+        for (i in start until arr.length()) trimmed.put(arr.getString(i))
+        prefs.edit().putString(KEY_PENDING_HANDLED_SOS_IDS, trimmed.toString()).commit()
+    }
+
+    @JvmStatic
+    fun getPendingHandledSosIds(context: Context): Set<String> {
+        if (!isUserUnlocked(context)) return emptySet()
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val arr = parseJsonArraySafe(prefs.getString(KEY_PENDING_HANDLED_SOS_IDS, "[]"))
+        val out = linkedSetOf<String>()
+        for (i in 0 until arr.length()) {
+            val id = arr.optString(i).trim()
+            if (id.isNotEmpty()) out.add(id)
+        }
+        return out
+    }
+
+    @JvmStatic
+    fun clearPendingHandledSosIds(context: Context, idsToClear: Set<String>) {
+        if (idsToClear.isEmpty() || !isUserUnlocked(context)) return
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val arr = parseJsonArraySafe(prefs.getString(KEY_PENDING_HANDLED_SOS_IDS, "[]"))
+        val remaining = JSONArray()
+        for (i in 0 until arr.length()) {
+            val id = arr.optString(i).trim()
+            if (id.isNotEmpty() && !idsToClear.contains(id)) {
+                remaining.put(id)
+            }
+        }
+        if (remaining.length() == 0) {
+            prefs.edit().remove(KEY_PENDING_HANDLED_SOS_IDS).commit()
+        } else {
+            prefs.edit().putString(KEY_PENDING_HANDLED_SOS_IDS, remaining.toString()).commit()
+        }
+    }
+
     @JvmStatic
     fun clearAll(context: Context) {
         try {
@@ -976,35 +1036,39 @@ object AlarmScheduler {
 
         if (!isUserUnlocked(context)) {
             // Buffer in DPS until unlocked.
-            val dps = dpsPrefs(context)
-            val arr = parseJsonArraySafe(dps.getString(KEY_DOSE_OUTBOX, "[]"))
-            arr.put(event)
-            dps.edit().putString(KEY_DOSE_OUTBOX, trimOutbox(arr).toString()).commit()
+            synchronized(outboxLock) {
+                val dps = dpsPrefs(context)
+                val arr = parseJsonArraySafe(dps.getString(KEY_DOSE_OUTBOX, "[]"))
+                arr.put(event)
+                dps.edit().putString(KEY_DOSE_OUTBOX, trimOutbox(arr).toString()).commit()
+            }
             return event
         }
 
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val arr = parseJsonArraySafe(prefs.getString(KEY_DOSE_OUTBOX, "[]"))
-        // Merge any DPS-buffered events first.
-        drainDpsOutboxInto(context, arr)
-        var duplicate = false
-        for (i in 0 until arr.length()) {
-            if (arr.optJSONObject(i)?.optString("client_event_id") == clientEventId) {
-                duplicate = true
-                break
+        synchronized(outboxLock) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val arr = parseJsonArraySafe(prefs.getString(KEY_DOSE_OUTBOX, "[]"))
+            // Merge any DPS-buffered events first.
+            drainDpsOutboxInto(context, arr)
+            var duplicate = false
+            for (i in 0 until arr.length()) {
+                if (arr.optJSONObject(i)?.optString("client_event_id") == clientEventId) {
+                    duplicate = true
+                    break
+                }
             }
-        }
-        if (!duplicate) {
-            arr.put(event)
-        }
-        prefs.edit().putString(KEY_DOSE_OUTBOX, trimOutbox(arr).toString()).commit()
+            if (!duplicate) {
+                arr.put(event)
+            }
+            prefs.edit().putString(KEY_DOSE_OUTBOX, trimOutbox(arr).toString()).commit()
 
-        // Keep legacy pending_taken_ids mirrored for backward compatibility on `taken`.
-        if (action == "taken" && normalizedRoot.isNotEmpty() && normalizedRoot != "unknown") {
-            val existingTaken = prefs.getStringSet(KEY_PENDING_TAKEN_IDS, emptySet())?.toMutableSet()
-                ?: mutableSetOf()
-            existingTaken.add(normalizedRoot)
-            prefs.edit().putStringSet(KEY_PENDING_TAKEN_IDS, existingTaken).commit()
+            // Keep legacy pending_taken_ids mirrored for backward compatibility on `taken`.
+            if (action == "taken" && normalizedRoot.isNotEmpty() && normalizedRoot != "unknown") {
+                val existingTaken = prefs.getStringSet(KEY_PENDING_TAKEN_IDS, emptySet())?.toMutableSet()
+                    ?: mutableSetOf()
+                existingTaken.add(normalizedRoot)
+                prefs.edit().putStringSet(KEY_PENDING_TAKEN_IDS, existingTaken).commit()
+            }
         }
 
         return event
@@ -1026,39 +1090,190 @@ object AlarmScheduler {
 
     @JvmStatic
     fun getPendingDoseEvents(context: Context): JSONArray {
-        if (!isUserUnlocked(context)) {
-            return parseJsonArraySafe(dpsPrefs(context).getString(KEY_DOSE_OUTBOX, "[]"))
+        synchronized(outboxLock) {
+            if (!isUserUnlocked(context)) {
+                return parseJsonArraySafe(dpsPrefs(context).getString(KEY_DOSE_OUTBOX, "[]"))
+            }
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val arr = parseJsonArraySafe(prefs.getString(KEY_DOSE_OUTBOX, "[]"))
+            drainDpsOutboxInto(context, arr)
+            return arr
         }
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val arr = parseJsonArraySafe(prefs.getString(KEY_DOSE_OUTBOX, "[]"))
-        drainDpsOutboxInto(context, arr)
-        return arr
+    }
+
+    /**
+     * Atomically claims pending `dose_outbox` entries not currently leased by another
+     * thread/isolate (native `AlarmSyncHelper` or Flutter `AlarmSyncService`).
+     * Persists lease expiration timestamps synchronously so concurrent flushers cannot
+     * double-send `record_dose_event` or Caregiver FCM notifications.
+     */
+    @JvmStatic
+    fun claimPendingDoseEvents(
+        context: Context,
+        leaseMs: Long = DEFAULT_OUTBOX_LEASE_MS,
+        nowMs: Long = System.currentTimeMillis()
+    ): JSONArray {
+        synchronized(outboxLock) {
+            val claimed = JSONArray()
+            if (!isUserUnlocked(context)) return claimed
+
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val arr = parseJsonArraySafe(prefs.getString(KEY_DOSE_OUTBOX, "[]"))
+            drainDpsOutboxInto(context, arr)
+            if (arr.length() == 0) return claimed
+
+            // Persist merged DPS events before leasing.
+            val inFlightObj = try {
+                JSONObject(prefs.getString(KEY_OUTBOX_IN_FLIGHT, "{}") ?: "{}")
+            } catch (_: Exception) {
+                JSONObject()
+            }
+
+            // Prune expired leases.
+            val activeInFlight = JSONObject()
+            val pendingIds = mutableSetOf<String>()
+            for (i in 0 until arr.length()) {
+                val eid = arr.optJSONObject(i)?.optString("client_event_id") ?: ""
+                if (eid.isNotBlank()) pendingIds.add(eid)
+            }
+            val keys = inFlightObj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val exp = inFlightObj.optLong(k, 0L)
+                if (exp > nowMs && k in pendingIds) {
+                    activeInFlight.put(k, exp)
+                }
+            }
+
+            val leaseUntil = nowMs + leaseMs.coerceAtLeast(1_000L)
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val eid = item.optString("client_event_id")
+                if (eid.isBlank()) {
+                    claimed.put(item)
+                    continue
+                }
+                if (activeInFlight.optLong(eid, 0L) > nowMs) {
+                    continue
+                }
+                activeInFlight.put(eid, leaseUntil)
+                claimed.put(item)
+            }
+
+            prefs.edit()
+                .putString(KEY_DOSE_OUTBOX, trimOutbox(arr).toString())
+                .putString(KEY_OUTBOX_IN_FLIGHT, activeInFlight.toString())
+                .commit()
+
+            return claimed
+        }
+    }
+
+    @JvmStatic
+    fun releaseDoseEventClaims(context: Context, clientEventIds: Set<String>) {
+        if (clientEventIds.isEmpty() || !isUserUnlocked(context)) return
+        synchronized(outboxLock) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val inFlightObj = try {
+                JSONObject(prefs.getString(KEY_OUTBOX_IN_FLIGHT, "{}") ?: "{}")
+            } catch (_: Exception) {
+                JSONObject()
+            }
+            var changed = false
+            for (eid in clientEventIds) {
+                if (inFlightObj.has(eid)) {
+                    inFlightObj.remove(eid)
+                    changed = true
+                }
+            }
+            if (changed) {
+                prefs.edit().putString(KEY_OUTBOX_IN_FLIGHT, inFlightObj.toString()).commit()
+            }
+        }
+    }
+
+    /**
+     * Atomically reserves the right to send a Caregiver FCM notification for [clientEventId].
+     * Returns `false` if a notification for this exact event was already sent or reserved.
+     */
+    @JvmStatic
+    fun tryClaimDoseNotification(context: Context, clientEventId: String): Boolean {
+        if (clientEventId.isBlank()) return true
+        if (!isUserUnlocked(context)) return true
+        synchronized(outboxLock) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val arr = parseJsonArraySafe(prefs.getString(KEY_SENT_DOSE_NOTIF_IDS, "[]"))
+            for (i in 0 until arr.length()) {
+                if (arr.optString(i) == clientEventId) return false
+            }
+            arr.put(clientEventId)
+            val trimmed = JSONArray()
+            val start = (arr.length() - MAX_SENT_DOSE_NOTIF_IDS).coerceAtLeast(0)
+            for (i in start until arr.length()) trimmed.put(arr.getString(i))
+            prefs.edit().putString(KEY_SENT_DOSE_NOTIF_IDS, trimmed.toString()).commit()
+            return true
+        }
+    }
+
+    @JvmStatic
+    fun releaseDoseNotificationClaim(context: Context, clientEventId: String) {
+        if (clientEventId.isBlank() || !isUserUnlocked(context)) return
+        synchronized(outboxLock) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val arr = parseJsonArraySafe(prefs.getString(KEY_SENT_DOSE_NOTIF_IDS, "[]"))
+            val kept = JSONArray()
+            var changed = false
+            for (i in 0 until arr.length()) {
+                val id = arr.optString(i)
+                if (id == clientEventId) {
+                    changed = true
+                } else if (id.isNotBlank()) {
+                    kept.put(id)
+                }
+            }
+            if (changed) {
+                prefs.edit().putString(KEY_SENT_DOSE_NOTIF_IDS, kept.toString()).commit()
+            }
+        }
     }
 
     @JvmStatic
     fun clearPendingDoseEvents(context: Context, clientEventIds: Set<String>) {
         if (clientEventIds.isEmpty() || !isUserUnlocked(context)) return
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val arr = parseJsonArraySafe(prefs.getString(KEY_DOSE_OUTBOX, "[]"))
-        val kept = JSONArray()
-        val clearedRoots = mutableSetOf<String>()
-        for (i in 0 until arr.length()) {
-            val item = arr.optJSONObject(i) ?: continue
-            val eid = item.optString("client_event_id")
-            if (eid in clientEventIds) {
-                if (item.optString("action") == "taken") {
-                    clearedRoots.add(item.optString("root_task_id"))
+        synchronized(outboxLock) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val arr = parseJsonArraySafe(prefs.getString(KEY_DOSE_OUTBOX, "[]"))
+            val kept = JSONArray()
+            val clearedRoots = mutableSetOf<String>()
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val eid = item.optString("client_event_id")
+                if (eid in clientEventIds) {
+                    if (item.optString("action") == "taken") {
+                        clearedRoots.add(item.optString("root_task_id"))
+                    }
+                } else {
+                    kept.put(item)
                 }
-            } else {
-                kept.put(item)
             }
-        }
-        prefs.edit().putString(KEY_DOSE_OUTBOX, kept.toString()).commit()
-        if (clearedRoots.isNotEmpty()) {
-            val remainingTaken = prefs.getStringSet(KEY_PENDING_TAKEN_IDS, emptySet())
-                ?.toMutableSet() ?: mutableSetOf()
-            remainingTaken.removeAll(clearedRoots)
-            prefs.edit().putStringSet(KEY_PENDING_TAKEN_IDS, remainingTaken).commit()
+            val inFlightObj = try {
+                JSONObject(prefs.getString(KEY_OUTBOX_IN_FLIGHT, "{}") ?: "{}")
+            } catch (_: Exception) {
+                JSONObject()
+            }
+            for (eid in clientEventIds) {
+                inFlightObj.remove(eid)
+            }
+            prefs.edit()
+                .putString(KEY_DOSE_OUTBOX, kept.toString())
+                .putString(KEY_OUTBOX_IN_FLIGHT, inFlightObj.toString())
+                .commit()
+            if (clearedRoots.isNotEmpty()) {
+                val remainingTaken = prefs.getStringSet(KEY_PENDING_TAKEN_IDS, emptySet())
+                    ?.toMutableSet() ?: mutableSetOf()
+                remainingTaken.removeAll(clearedRoots)
+                prefs.edit().putStringSet(KEY_PENDING_TAKEN_IDS, remainingTaken).commit()
+            }
         }
     }
 

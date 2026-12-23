@@ -24,7 +24,10 @@ data class ActiveAlarmItem(
     val snoozeCount: Int,
     val maxSnoozes: Int,
     val snoozeMinutes: Int,
-    val isSOS: Boolean
+    val isSOS: Boolean,
+    val sosAlertId: String? = null,
+    val sosBody: String? = null,
+    val receiverName: String? = null
 )
 
 /**
@@ -91,6 +94,9 @@ class AlarmService : Service() {
         val snoozeCount = intent.getIntExtra("snooze_count", 0).coerceAtLeast(0)
         val maxSnoozes = intent.getIntExtra("max_snoozes", AlarmScheduler.DEFAULT_MAX_SNOOZES).coerceIn(0, 10)
         val snoozeMinutes = intent.getIntExtra("snooze_minutes", AlarmScheduler.DEFAULT_SNOOZE_MINUTES).coerceIn(1, 60)
+        val sosAlertId = intent.getStringExtra("sos_alert_id")?.trim()?.takeIf { it.isNotEmpty() && it != "null" }
+        val sosBody = intent.getStringExtra("sos_body")?.trim()?.takeIf { it.isNotEmpty() && it != "null" }
+        val receiverName = intent.getStringExtra("receiver_name")?.trim()?.takeIf { it.isNotEmpty() && it != "null" }
 
         val incoming = ActiveAlarmItem(
             alarmId = rawAlarmId,
@@ -102,8 +108,20 @@ class AlarmService : Service() {
             snoozeCount = snoozeCount,
             maxSnoozes = maxSnoozes,
             snoozeMinutes = snoozeMinutes,
-            isSOS = isSOS
+            isSOS = isSOS,
+            sosAlertId = sosAlertId,
+            sosBody = sosBody,
+            receiverName = receiverName
         )
+
+        if (isSOS && MainActivity.isAppInForeground && MainActivity.isForegroundSosActive) {
+            Log.i(TAG, "Foreground SOS alert already active; posting silent notification without competing siren.")
+            postSilentSosNotification(this, incoming)
+            if (activeAlarm == null && pendingQueue.isEmpty()) {
+                stopSelf()
+            }
+            return START_NOT_STICKY
+        }
 
         val current = activeAlarm
         if (current != null) {
@@ -144,12 +162,14 @@ class AlarmService : Service() {
 
     private fun startItem(item: ActiveAlarmItem, isPreempt: Boolean) {
         activeAlarm = item
+        activeAlarmId = item.alarmId
+        activeIsSos = item.isSOS
         val notifId = notificationIdFor(item.alarmId)
 
-        Log.d(TAG, "Starting alarm ${item.alarmId} (root=${item.rootTaskId}, isSOS=${item.isSOS})")
+        Log.d(TAG, "Starting alarm ${item.alarmId} (root=${item.rootTaskId}, isSOS=${item.isSOS}, sosAlertId=${item.sosAlertId})")
 
         // Enter foreground immediately before audio/vibration setup.
-        val notification = buildRingingNotification(item, notifId)
+        val notification = buildRingingNotification(this, item, notifId)
         startForeground(notifId, notification)
 
         acquireWakeLock()
@@ -172,6 +192,8 @@ class AlarmService : Service() {
             cancelNotification(finishedNotifId)
             cancelNotification(AlarmScheduler.requestCodeFor("missed_notif", current.rootTaskId))
             activeAlarm = null
+            activeAlarmId = null
+            activeIsSos = false
             advanceQueueOrStop()
             return
         }
@@ -199,6 +221,8 @@ class AlarmService : Service() {
         stopMediaAndVibration()
         cancelNotification(notificationIdFor(timedOut.alarmId))
         activeAlarm = null
+        activeAlarmId = null
+        activeIsSos = false
 
         if (!timedOut.isSOS) {
             // Persist `missed` in durable outbox and alert caregiver immediately.
@@ -238,6 +262,8 @@ class AlarmService : Service() {
         mainHandler.removeCallbacks(autoStopRunnable)
         val currentId = activeAlarm?.alarmId
         activeAlarm = null
+        activeAlarmId = null
+        activeIsSos = false
         val queuedIds = pendingQueue.map { it.alarmId }
         pendingQueue.clear()
 
@@ -261,89 +287,10 @@ class AlarmService : Service() {
         MyFirebaseMessagingService.ensureNotificationChannels(this)
     }
 
-    private fun buildRingingNotification(item: ActiveAlarmItem, notifId: Int): Notification {
-        ensureChannels()
-
-        val fullScreenIntent = Intent(this, AlarmActivity::class.java).apply {
-            putExtra("alarm_id", item.alarmId)
-            putExtra("root_task_id", item.rootTaskId)
-            putExtra("alarm_title", item.title)
-            putExtra("dosage", item.dosage)
-            putExtra("instructions", item.instructions)
-            putExtra("scheduled_for_ms", item.scheduledForMs)
-            putExtra("snooze_count", item.snoozeCount)
-            putExtra("max_snoozes", item.maxSnoozes)
-            putExtra("snooze_minutes", item.snoozeMinutes)
-            putExtra("is_sos", item.isSOS)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_USER_ACTION)
-        }
-
-        val fullScreenPendingIntent = PendingIntent.getActivity(
-            this,
-            notifId,
-            fullScreenIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val stopIntent = Intent(this, AlarmService::class.java).apply {
-            action = ACTION_STOP_ALARM
-            putExtra("alarm_id", item.alarmId)
-        }
-        val stopPendingIntent = PendingIntent.getService(
-            this,
-            AlarmScheduler.requestCodeFor("alarm_stop", item.alarmId),
-            stopIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val contentText = buildString {
-            if (item.isSOS) {
-                append("EMERGENCY ALERT - Tap to Respond")
-            } else {
-                append(item.title)
-                if (!item.dosage.isNullOrBlank()) append(" • ${item.dosage}")
-                if (!item.instructions.isNullOrBlank()) append(" (${item.instructions})")
-            }
-        }
-
-        val builder = NotificationCompat.Builder(this, ALARM_SILENT_CHANNEL)
-            .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle(if (item.isSOS) "EMERGENCY ALERT" else item.title)
-            .setContentText(contentText)
-            .setPriority(NotificationCompat.PRIORITY_MAX)
-            .setCategory(NotificationCompat.CATEGORY_ALARM)
-            .setFullScreenIntent(fullScreenPendingIntent, true)
-            .setContentIntent(fullScreenPendingIntent)
-            .setOngoing(true)
-            .setAutoCancel(false)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-
-        if (!item.isSOS) {
-            val takenIntent = Intent(this, AlarmReceiver::class.java).apply {
-                action = AlarmReceiver.ACTION_MARK_TAKEN
-                putExtra("alarm_id", item.alarmId)
-                putExtra("root_task_id", item.rootTaskId)
-                putExtra("alarm_title", item.title)
-                putExtra("scheduled_for_ms", item.scheduledForMs)
-                putExtra("snooze_count", item.snoozeCount)
-            }
-            val takenPendingIntent = PendingIntent.getBroadcast(
-                this,
-                AlarmScheduler.requestCodeFor("alarm_taken_notif", item.alarmId),
-                takenIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
-            builder.addAction(android.R.drawable.checkbox_on_background, "TAKE NOW", takenPendingIntent)
-        }
-        builder.addAction(android.R.drawable.ic_menu_close_clear_cancel, "DISMISS", stopPendingIntent)
-
-        return builder.build()
-    }
-
     private fun postQueuedNotification(item: ActiveAlarmItem) {
         val notifId = notificationIdFor(item.alarmId)
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(notifId, buildRingingNotification(item, notifId))
+        nm.notify(notifId, buildRingingNotification(this, item, notifId))
     }
 
     private fun showPersistentMissedNotification(item: ActiveAlarmItem) {
@@ -361,14 +308,18 @@ class AlarmService : Service() {
         )
 
         val body = buildString {
-            append(item.title)
-            if (!item.dosage.isNullOrBlank()) append(" • ${item.dosage}")
-            append(" — unanswered. Tap TAKE NOW if you took it.")
+            if (item.isSOS) {
+                append(item.sosBody?.takeIf { it.isNotBlank() } ?: "EMERGENCY ALERT - unanswered.")
+            } else {
+                append(item.title)
+                if (!item.dosage.isNullOrBlank()) append(" • ${item.dosage}")
+                append(" — unanswered. Tap TAKE NOW if you took it.")
+            }
         }
 
         val builder = NotificationCompat.Builder(this, MISSED_CHANNEL)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle(if (item.isSOS) "Missed EMERGENCY ALERT" else "Missed Reminder: ${item.title}")
+            .setContentTitle(if (item.isSOS) "Missed ${item.title}" else "Missed Reminder: ${item.title}")
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -394,6 +345,21 @@ class AlarmService : Service() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             builder.addAction(android.R.drawable.checkbox_on_background, "TAKE NOW", takenPi)
+        } else {
+            val dismissIntent = Intent(this, AlarmReceiver::class.java).apply {
+                action = AlarmReceiver.ACTION_DISMISS_SOS
+                putExtra("alarm_id", item.alarmId)
+                if (!item.sosAlertId.isNullOrBlank()) {
+                    putExtra("sos_alert_id", item.sosAlertId)
+                }
+            }
+            val dismissPi = PendingIntent.getBroadcast(
+                this,
+                AlarmScheduler.requestCodeFor("missed_sos_dismiss", item.alarmId),
+                dismissIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            builder.addAction(android.R.drawable.ic_menu_close_clear_cancel, "DISMISS", dismissPi)
         }
 
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -413,6 +379,9 @@ class AlarmService : Service() {
             putExtra("max_snoozes", item.maxSnoozes)
             putExtra("snooze_minutes", item.snoozeMinutes)
             putExtra("is_sos", item.isSOS)
+            putExtra("sos_alert_id", item.sosAlertId)
+            putExtra("sos_body", item.sosBody)
+            putExtra("receiver_name", item.receiverName)
         }
         sendBroadcast(updateIntent)
     }
@@ -598,6 +567,8 @@ class AlarmService : Service() {
     override fun onDestroy() {
         mainHandler.removeCallbacks(autoStopRunnable)
         activeAlarm = null
+        activeAlarmId = null
+        activeIsSos = false
         pendingQueue.clear()
         try {
             stopMediaAndVibration()
@@ -621,5 +592,157 @@ class AlarmService : Service() {
         const val ACTION_STOP_ALL = "com.eldercare.app.STOP_ALL_ALARMS"
         const val MAX_RING_DURATION_MS = 2 * 60 * 1000L // 2 minutes max ring
         const val MAX_WAKE_LOCK_MS = MAX_RING_DURATION_MS + 15_000L
+
+        @Volatile
+        private var activeAlarmId: String? = null
+
+        @Volatile
+        private var activeIsSos: Boolean = false
+
+        @JvmStatic
+        fun isAlarmActive(alarmId: String? = null): Boolean {
+            val current = activeAlarmId ?: return false
+            if (alarmId.isNullOrBlank()) return true
+            if (alarmId == "SOS") return activeIsSos || current == "SOS"
+            return current == alarmId || AlarmScheduler.rootAlarmId(current) == AlarmScheduler.rootAlarmId(alarmId)
+        }
+
+        @JvmStatic
+        fun buildRingingNotification(
+            context: Context,
+            item: ActiveAlarmItem,
+            notifId: Int,
+            includeFullScreenIntent: Boolean = true
+        ): Notification {
+            MyFirebaseMessagingService.ensureNotificationChannels(context)
+
+            val fullScreenIntent = Intent(context, AlarmActivity::class.java).apply {
+                putExtra("alarm_id", item.alarmId)
+                putExtra("root_task_id", item.rootTaskId)
+                putExtra("alarm_title", item.title)
+                putExtra("dosage", item.dosage)
+                putExtra("instructions", item.instructions)
+                putExtra("scheduled_for_ms", item.scheduledForMs)
+                putExtra("snooze_count", item.snoozeCount)
+                putExtra("max_snoozes", item.maxSnoozes)
+                putExtra("snooze_minutes", item.snoozeMinutes)
+                putExtra("is_sos", item.isSOS)
+                putExtra("sos_alert_id", item.sosAlertId)
+                putExtra("sos_body", item.sosBody)
+                putExtra("receiver_name", item.receiverName)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_USER_ACTION)
+            }
+
+            val fullScreenPendingIntent = PendingIntent.getActivity(
+                context,
+                notifId,
+                fullScreenIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val stopPendingIntent = if (item.isSOS) {
+                val dismissIntent = Intent(context, AlarmReceiver::class.java).apply {
+                    action = AlarmReceiver.ACTION_DISMISS_SOS
+                    putExtra("alarm_id", item.alarmId)
+                    if (!item.sosAlertId.isNullOrBlank()) {
+                        putExtra("sos_alert_id", item.sosAlertId)
+                    }
+                }
+                PendingIntent.getBroadcast(
+                    context,
+                    AlarmScheduler.requestCodeFor("alarm_stop_sos", item.alarmId),
+                    dismissIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+            } else {
+                val stopIntent = Intent(context, AlarmService::class.java).apply {
+                    action = ACTION_STOP_ALARM
+                    putExtra("alarm_id", item.alarmId)
+                }
+                PendingIntent.getService(
+                    context,
+                    AlarmScheduler.requestCodeFor("alarm_stop", item.alarmId),
+                    stopIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+            }
+
+            val contentTitle = if (item.isSOS) {
+                val raw = item.title.trim()
+                when {
+                    raw.isEmpty() -> "EMERGENCY ALERT"
+                    !item.receiverName.isNullOrBlank() &&
+                        !raw.contains(item.receiverName, ignoreCase = true) ->
+                        "$raw — ${item.receiverName}"
+                    else -> raw
+                }
+            } else {
+                item.title
+            }
+
+            val contentText = buildString {
+                if (item.isSOS) {
+                    val body = item.sosBody?.trim()
+                    if (!body.isNullOrEmpty()) {
+                        append(body)
+                    } else if (!item.receiverName.isNullOrBlank()) {
+                        append("${item.receiverName} triggered an SOS alert - Tap to Respond")
+                    } else {
+                        append("EMERGENCY ALERT - Tap to Respond")
+                    }
+                } else {
+                    append(item.title)
+                    if (!item.dosage.isNullOrBlank()) append(" • ${item.dosage}")
+                    if (!item.instructions.isNullOrBlank()) append(" (${item.instructions})")
+                }
+            }
+
+            val builder = NotificationCompat.Builder(context, ALARM_SILENT_CHANNEL)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle(contentTitle)
+                .setContentText(contentText)
+                .setPriority(NotificationCompat.PRIORITY_MAX)
+                .setCategory(NotificationCompat.CATEGORY_ALARM)
+                .setContentIntent(fullScreenPendingIntent)
+                .setOngoing(true)
+                .setAutoCancel(false)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+
+            if (item.isSOS) {
+                builder.setStyle(NotificationCompat.BigTextStyle().bigText(contentText))
+            }
+
+            if (includeFullScreenIntent) {
+                builder.setFullScreenIntent(fullScreenPendingIntent, true)
+            }
+
+            if (!item.isSOS) {
+                val takenIntent = Intent(context, AlarmReceiver::class.java).apply {
+                    action = AlarmReceiver.ACTION_MARK_TAKEN
+                    putExtra("alarm_id", item.alarmId)
+                    putExtra("root_task_id", item.rootTaskId)
+                    putExtra("alarm_title", item.title)
+                    putExtra("scheduled_for_ms", item.scheduledForMs)
+                    putExtra("snooze_count", item.snoozeCount)
+                }
+                val takenPendingIntent = PendingIntent.getBroadcast(
+                    context,
+                    AlarmScheduler.requestCodeFor("alarm_taken_notif", item.alarmId),
+                    takenIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                builder.addAction(android.R.drawable.checkbox_on_background, "TAKE NOW", takenPendingIntent)
+            }
+            builder.addAction(android.R.drawable.ic_menu_close_clear_cancel, "DISMISS", stopPendingIntent)
+
+            return builder.build()
+        }
+
+        @JvmStatic
+        fun postSilentSosNotification(context: Context, item: ActiveAlarmItem) {
+            val notifId = AlarmScheduler.requestCodeFor("alarm_service_notif", item.alarmId)
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            nm.notify(notifId, buildRingingNotification(context, item, notifId, includeFullScreenIntent = false))
+        }
     }
 }
