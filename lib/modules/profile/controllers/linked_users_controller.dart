@@ -6,6 +6,7 @@ import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import '../../../app/utils/app_snackbar.dart';
 import '../../../app/utils/user_error_messages.dart';
 import '../../../core/models/user_model.dart';
 import '../../../core/repositories/user_repository.dart';
@@ -236,12 +237,12 @@ class LinkedUsersController extends GetxController {
       ).timeout(const Duration(seconds: 15));
       final rows = res is List ? res : (res != null ? [res] : const []);
       if (rows.isEmpty) {
-        Get.snackbar("Error", "Could not submit invite request.");
+        AppSnackbar.show("Error", "Could not submit invite request.");
         return false;
       }
       final row = Map<String, dynamic>.from(rows.first as Map);
       if (row['ok'] != true) {
-        Get.snackbar(
+        AppSnackbar.show(
           "Could Not Connect",
           UserErrorMessages.friendlyError(
             row['error_message'] ?? 'invalid code',
@@ -251,14 +252,14 @@ class LinkedUsersController extends GetxController {
         return false;
       }
 
-      Get.snackbar(
+      AppSnackbar.show(
         "Request Sent",
         "Waiting for the care receiver to approve the link on their phone.",
       );
       return true;
     } catch (e) {
       if (kDebugMode) debugPrint("addLinkedUser error: $e");
-      Get.snackbar("Error", "Could not send link request.");
+      AppSnackbar.show("Error", "Could not send link request.");
       return false;
     } finally {
       isSubmittingInvite.value = false;
@@ -267,47 +268,78 @@ class LinkedUsersController extends GetxController {
 
   /// Receiver creates a fresh expiring invite code and shows it in a dialog.
   Future<void> showCreateInviteDialog() async {
-    final careLinkCtrl = Get.isRegistered<CareLinkController>()
-        ? Get.find<CareLinkController>()
-        : Get.put(CareLinkController(), permanent: true);
-    final invite = await careLinkCtrl.createInvite();
-    if (invite == null) return;
-    Get.dialog(
-      AlertDialog(
-        title: const Text("One-Time Invite Code"),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            SelectableText(
-              invite.formattedCode,
-              style: const TextStyle(
-                fontSize: 22,
-                fontWeight: FontWeight.bold,
-                letterSpacing: 2,
+    try {
+      final careLinkCtrl = Get.isRegistered<CareLinkController>()
+          ? Get.find<CareLinkController>()
+          : Get.put(CareLinkController(), permanent: true);
+      final invite = await careLinkCtrl.createInvite();
+      if (invite == null) return;
+      if (invite.code.trim().isEmpty) {
+        AppSnackbar.show(
+          "Error",
+          "Could not generate invite code. Please try again.",
+          backgroundColor: Colors.red,
+          colorText: Colors.white,
+        );
+        return;
+      }
+      if (Get.context == null) {
+        AppSnackbar.show(
+          "Invite Code Ready",
+          "Code: ${invite.formattedCode}",
+        );
+        return;
+      }
+      Get.dialog(
+        AlertDialog(
+          title: const Text("One-Time Invite Code"),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              SelectableText(
+                invite.formattedCode,
+                style: const TextStyle(
+                  fontSize: 22,
+                  fontWeight: FontWeight.bold,
+                  letterSpacing: 2,
+                ),
               ),
+              const SizedBox(height: 12),
+              const Text(
+                "Share this code with your caregiver. Expires in 30 minutes and requires your approval.",
+                textAlign: TextAlign.center,
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () {
+                Clipboard.setData(ClipboardData(text: invite.code));
+                AppSnackbar.show("Copied", "Invite code copied.");
+              },
+              child: const Text("Copy"),
             ),
-            const SizedBox(height: 12),
-            const Text(
-              "Share this code with your caregiver. Expires in 30 minutes and requires your approval.",
-              textAlign: TextAlign.center,
+            ElevatedButton(
+              onPressed: () => Get.back(),
+              child: const Text("Done"),
             ),
           ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () {
-              Clipboard.setData(ClipboardData(text: invite.code));
-              Get.snackbar("Copied", "Invite code copied.");
-            },
-            child: const Text("Copy"),
-          ),
-          ElevatedButton(
-            onPressed: () => Get.back(),
-            child: const Text("Done"),
-          ),
-        ],
-      ),
-    );
+      );
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint("showCreateInviteDialog error: $e");
+      }
+      AppSnackbar.show(
+        "Error",
+        UserErrorMessages.friendlyError(
+          e,
+          fallback: "Could not display invite code. Please try again.",
+        ),
+        backgroundColor: Colors.red,
+        colorText: Colors.white,
+      );
+    }
   }
 
   Future<void> fetchPendingConsents() async {
@@ -473,7 +505,7 @@ class LinkedUsersController extends GetxController {
       }
 
       if (deletedRows.isEmpty) {
-        Get.snackbar("Error", "Link could not be removed or was already deleted.");
+        AppSnackbar.show("Error", "Link could not be removed or was already deleted.");
         return;
       }
 
@@ -516,10 +548,10 @@ class LinkedUsersController extends GetxController {
         );
       }
 
-      Get.snackbar("Removed", "User unlinked successfully.");
+      AppSnackbar.show("Removed", "User unlinked successfully.");
     } catch (e) {
       debugPrint("removeLink error: $e");
-      Get.snackbar("Error", "Could not remove link.");
+      AppSnackbar.show("Error", "Could not remove link.");
     } finally {
       _removingIds.remove(user.id);
       isLoading.value = false;

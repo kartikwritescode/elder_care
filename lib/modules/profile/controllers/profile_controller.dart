@@ -14,6 +14,7 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../../core/repositories/user_repository.dart';
+import '../../../app/utils/app_snackbar.dart';
 import '../../../core/services/cloudinary_service.dart';
 import 'edit_profile_controller.dart';
 
@@ -61,7 +62,7 @@ class ProfileController extends GetxController {
       final File imageFile = File(picked.path);
       final validationError = CloudinaryService.validateImageFile(imageFile);
       if (validationError != null) {
-        Get.snackbar(
+        AppSnackbar.show(
           "Invalid Image",
           validationError,
           snackPosition: SnackPosition.BOTTOM,
@@ -74,7 +75,7 @@ class ProfileController extends GetxController {
       final url = await CloudinaryService.uploadImage(imageFile);
 
       if (url == null) {
-        Get.snackbar(
+        AppSnackbar.show(
           "Upload Failed",
           "Could not upload image",
           snackPosition: SnackPosition.BOTTOM,
@@ -101,7 +102,7 @@ class ProfileController extends GetxController {
         if (newPublicId != null) {
           unawaited(CloudinaryService.deleteImage(newPublicId));
         }
-        Get.snackbar(
+        AppSnackbar.show(
           "Error",
           "Failed to update profile image",
           snackPosition: SnackPosition.BOTTOM,
@@ -121,7 +122,7 @@ class ProfileController extends GetxController {
         authController.user.refresh();
       }
 
-      Get.snackbar(
+      AppSnackbar.show(
         "Success",
         "Profile image updated!",
         snackPosition: SnackPosition.BOTTOM,
@@ -135,7 +136,7 @@ class ProfileController extends GetxController {
           unawaited(CloudinaryService.deleteImage(newPublicId));
         }
       }
-      Get.snackbar(
+      AppSnackbar.show(
         "Could Not Update Photo",
         "Please check your internet connection and try picking your photo again.",
         snackPosition: SnackPosition.BOTTOM,

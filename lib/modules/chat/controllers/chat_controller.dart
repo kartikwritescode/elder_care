@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import '../../../app/utils/app_snackbar.dart';
 import '../../../core/models/message_model.dart';
 import '../../../core/services/cache_service.dart';
 import '../../../core/services/fcm_service.dart';
@@ -15,19 +16,39 @@ class ChatController extends GetxController {
   /// Tracks the currently visible chat ID inside MainScaffold tab 1 for banner suppression.
   static String? currentlyVisibleChatId;
   static String? _pausedVisibleChatId;
+  static bool isAppPaused = false;
 
   static const int pageSize = 50;
   static const int maxMessageLength = 4000;
   static const Duration _timeout = Duration(seconds: 15);
 
+  /// Atomically returns true if foreground push banners for [chatId] should be
+  /// suppressed (either marked visible, or active on tab 1 during a tab-switch
+  /// frame before the Realtime resubscribe finishes).
+  static bool shouldSuppressNotification(String? chatId) {
+    final trimmed = chatId?.trim();
+    if (trimmed == null || trimmed.isEmpty) return false;
+    if (currentlyVisibleChatId == trimmed) return true;
+    if (!isAppPaused &&
+        activeChatIds.contains(trimmed) &&
+        Get.isRegistered<NavController>() &&
+        Get.find<NavController>().selectedIndex.value == 1) {
+      currentlyVisibleChatId = trimmed;
+      return true;
+    }
+    return false;
+  }
+
   /// Called when the app moves to background so incoming messages are not marked seen.
   static void handleAppPaused() {
+    isAppPaused = true;
     _pausedVisibleChatId = currentlyVisibleChatId;
     currentlyVisibleChatId = null;
   }
 
   /// Called when the app returns to foreground to restore active chat visibility.
   static void handleAppResumed() {
+    isAppPaused = false;
     final prev = _pausedVisibleChatId;
     _pausedVisibleChatId = null;
     if (prev == null || !activeChatIds.contains(prev)) return;
@@ -169,7 +190,9 @@ class ChatController extends GetxController {
       final nav = Get.find<NavController>();
       _navWorker = ever<int>(nav.selectedIndex, (index) {
         if (index == 1) {
-          currentlyVisibleChatId = _chatId;
+          if (!isAppPaused) {
+            currentlyVisibleChatId = _chatId;
+          }
           resumeRealtime();
         } else {
           if (currentlyVisibleChatId == _chatId) {
@@ -389,7 +412,7 @@ class ChatController extends GetxController {
     if (trimmedText.isEmpty || isSending.value) return false;
     if (trimmedText.length > maxMessageLength) {
       if (!isClosed) {
-        Get.snackbar(
+        AppSnackbar.show(
           'Message Too Long',
           'Messages must be $maxMessageLength characters or fewer.',
           snackPosition: SnackPosition.BOTTOM,
@@ -503,7 +526,7 @@ class ChatController extends GetxController {
           );
           _persistFailedMessages(chatId);
         }
-        Get.snackbar(
+        AppSnackbar.show(
           'Message Not Sent',
           'Please check your connection and try again.',
           snackPosition: SnackPosition.BOTTOM,

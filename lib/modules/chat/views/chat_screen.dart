@@ -1,3 +1,4 @@
+import 'package:elder_care/app/utils/app_snackbar.dart';
 import 'package:elder_care/app/utils/phone_call.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
@@ -16,6 +17,7 @@ class ChatScreen extends StatefulWidget {
   final String? partnerImage;
   final String? partnerPhone;
   final double keyboardInset;
+  final Future<bool> Function(String phone)? callContact;
   const ChatScreen({
     super.key,
     required this.chatId,
@@ -24,6 +26,7 @@ class ChatScreen extends StatefulWidget {
     this.partnerImage,
     this.partnerPhone,
     required this.keyboardInset,
+    this.callContact,
   });
 
   @override
@@ -161,14 +164,23 @@ class _ChatScreenState extends State<ChatScreen> {
           IconButton(
             tooltip: 'Call contact',
             icon: const Icon(Icons.call),
-            onPressed: () {
-              if (widget.partnerPhone != null &&
-                  widget.partnerPhone!.isNotEmpty) {
-                makePhoneCall(widget.partnerPhone!);
-              } else {
-                Get.snackbar(
+            onPressed: () async {
+              final phone = widget.partnerPhone?.trim() ?? '';
+              if (phone.isEmpty) {
+                AppSnackbar.show(
                   "Call Unavailable",
                   "No phone number linked for this contact.",
+                  context: context,
+                );
+                return;
+              }
+              final launcher = widget.callContact ?? makePhoneCall;
+              final launched = await launcher(phone);
+              if (!launched && context.mounted) {
+                AppSnackbar.show(
+                  "Call Unavailable",
+                  "Could not open the phone dialer for this contact.",
+                  context: context,
                 );
               }
             },

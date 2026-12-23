@@ -4,6 +4,7 @@ import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../../../app/utils/app_snackbar.dart';
 import '../../../core/config/app_config.dart';
 
 class PoliciesScreen extends StatelessWidget {
@@ -17,7 +18,7 @@ class PoliciesScreen extends StatelessWidget {
     try {
       await launchUrl(uri, mode: LaunchMode.externalApplication);
     } catch (_) {
-      Get.snackbar(
+      AppSnackbar.show(
         'Could not open link',
         'Please visit $url in your browser.',
         snackPosition: SnackPosition.BOTTOM,

@@ -5,6 +5,7 @@ import 'package:get/get.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import '../../../app/utils/app_snackbar.dart';
 import '../../../../core/services/cloudinary_service.dart';
 import '../../auth/controllers/auth_controller.dart';
 
@@ -107,7 +108,7 @@ class EditProfileController extends GetxController {
       final file = File(picked.path);
       final validationError = CloudinaryService.validateImageFile(file);
       if (validationError != null) {
-        Get.snackbar(
+        AppSnackbar.show(
           "Invalid Image",
           validationError,
           snackPosition: SnackPosition.BOTTOM,
@@ -132,7 +133,7 @@ class EditProfileController extends GetxController {
     try {
       final uid = authController.user.value?.id;
       if (uid == null) {
-        Get.snackbar("Error", "User not found");
+        AppSnackbar.show("Error", "User not found");
         return;
       }
 
@@ -141,7 +142,7 @@ class EditProfileController extends GetxController {
       final phone = phoneController.text.trim();
 
       if (newName.isEmpty) {
-        Get.snackbar(
+        AppSnackbar.show(
           "Invalid name",
           "Please enter your full name.",
           snackPosition: SnackPosition.BOTTOM,
@@ -149,7 +150,7 @@ class EditProfileController extends GetxController {
         return;
       }
       if (newName.length > maxNameLength) {
-        Get.snackbar(
+        AppSnackbar.show(
           "Invalid name",
           "Name must be $maxNameLength characters or fewer.",
           snackPosition: SnackPosition.BOTTOM,
@@ -160,7 +161,7 @@ class EditProfileController extends GetxController {
       if (newEmail.isEmpty ||
           newEmail.length > maxEmailLength ||
           !AuthController.isValidEmail(newEmail)) {
-        Get.snackbar(
+        AppSnackbar.show(
           "Invalid email",
           "Please enter a valid email address.",
           snackPosition: SnackPosition.BOTTOM,
@@ -170,7 +171,7 @@ class EditProfileController extends GetxController {
 
       // Phone validation: digits only, 7–15 digits when provided.
       if (phone.isNotEmpty && !RegExp(r'^\d{7,15}$').hasMatch(phone)) {
-        Get.snackbar(
+        AppSnackbar.show(
           "Invalid phone number",
           "Please enter 7 to 15 digits without spaces or symbols.",
           snackPosition: SnackPosition.BOTTOM,
@@ -192,7 +193,7 @@ class EditProfileController extends GetxController {
         final validationError =
             CloudinaryService.validateImageFile(selectedImage.value!);
         if (validationError != null) {
-          Get.snackbar("Invalid Image", validationError);
+          AppSnackbar.show("Invalid Image", validationError);
           return;
         }
 
@@ -201,7 +202,7 @@ class EditProfileController extends GetxController {
         );
 
         if (uploadedUrl == null) {
-          Get.snackbar("Error", "Image upload failed");
+          AppSnackbar.show("Error", "Image upload failed");
           return;
         }
 
@@ -264,14 +265,14 @@ class EditProfileController extends GetxController {
 
       Get.back();
       if (emailUpdateError != null) {
-        Get.snackbar("Partial Update", emailUpdateError);
+        AppSnackbar.show("Partial Update", emailUpdateError);
       } else if (emailChangeRequested) {
-        Get.snackbar(
+        AppSnackbar.show(
           "Success",
           "Profile updated. Please confirm your new email from your inbox.",
         );
       } else {
-        Get.snackbar("Success", "Profile updated successfully");
+        AppSnackbar.show("Success", "Profile updated successfully");
       }
     } catch (e) {
       debugPrint("saveProfileChanges error: $e");
@@ -281,7 +282,7 @@ class EditProfileController extends GetxController {
           unawaited(CloudinaryService.deleteImage(newPublicId));
         }
       }
-      Get.snackbar("Error", "Could not save profile changes. Please try again.");
+      AppSnackbar.show("Error", "Could not save profile changes. Please try again.");
     } finally {
       isLoading.value = false;
     }

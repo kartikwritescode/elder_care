@@ -3,6 +3,7 @@ import 'package:elder_care/modules/auth/controllers/auth_controller.dart';
 import 'package:elder_care/modules/splash/views/loading_showcase_screen.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
 import '../../../app/widgets/app_cached_image.dart';
@@ -23,7 +24,11 @@ class ProfileScreen extends StatelessWidget {
     final h = Get.height;
     final w = Get.width;
 
-    return Scaffold(
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: SystemUiOverlayStyle.dark.copyWith(
+        statusBarColor: Colors.transparent,
+      ),
+      child: Scaffold(
       backgroundColor: Colors.white,
       extendBodyBehindAppBar: true,
 
@@ -75,99 +80,69 @@ class ProfileScreen extends StatelessWidget {
                   children: [
                     Center(
                       child: Semantics(
+                        container: true,
                         button: true,
                         label: 'Edit profile photo',
                         child: GestureDetector(
-                        onTap: controller.onEditProfileTap,
-                        child: Stack(
-                          clipBehavior: Clip.none,
-                          children: [
-                            /// HERO AVATAR WRAPPER
-                            Hero(
-                              tag: "profile-avatar",
-                              child: Container(
-                                padding: EdgeInsets.all(w * 0.006),
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  gradient: const LinearGradient(
-                                    colors: [Color(0xFFeaf4f2), Color(0xFFfdfaf6)],
-                                  ),
-                                  boxShadow: [
-                                    BoxShadow(
-                                      color: Colors.black12,
-                                      blurRadius: 12,
-                                      offset: Offset(0, 6),
+                          onTap: controller.onEditProfileTap,
+                          child: ExcludeSemantics(
+                            child: Stack(
+                              clipBehavior: Clip.none,
+                              children: [
+                                /// HERO AVATAR WRAPPER
+                                Hero(
+                                  tag: "profile-avatar",
+                                  child: Container(
+                                    padding: EdgeInsets.all(w * 0.006),
+                                    decoration: BoxDecoration(
+                                      shape: BoxShape.circle,
+                                      gradient: const LinearGradient(
+                                        colors: [Color(0xFFeaf4f2), Color(0xFFfdfaf6)],
+                                      ),
+                                      boxShadow: [
+                                        BoxShadow(
+                                          color: Colors.black12,
+                                          blurRadius: 12,
+                                          offset: Offset(0, 6),
+                                        ),
+                                      ],
                                     ),
-                                  ],
+                                    child: AppCachedAvatar(
+                                      radius: w * 0.18,
+                                      backgroundColor: Colors.grey.shade100,
+                                      imageUrl: (imageUrl != null && imageUrl.startsWith("http"))
+                                          ? imageUrl
+                                          : null,
+                                      localFile: (imageUrl != null && !imageUrl.startsWith("http") && imageUrl.isNotEmpty)
+                                          ? File(imageUrl)
+                                          : null,
+                                      iconFallback: Icons.person,
+                                      iconColor: Colors.grey,
+                                    ),
+                                  ),
                                 ),
-                                child: AppCachedAvatar(
-                                  radius: w * 0.18,
-                                  backgroundColor: Colors.grey.shade100,
-                                  imageUrl: (imageUrl != null && imageUrl.startsWith("http"))
-                                      ? imageUrl
-                                      : null,
-                                  localFile: (imageUrl != null && !imageUrl.startsWith("http") && imageUrl.isNotEmpty)
-                                      ? File(imageUrl)
-                                      : null,
-                                  iconFallback: Icons.person,
-                                  iconColor: Colors.grey,
-                                ),
-                              ),
+
+                                /// Upload Loader Overlay
+                                if (controller.isUploading.value)
+                                  Positioned.fill(
+                                    child: Container(
+                                      decoration: BoxDecoration(
+                                        shape: BoxShape.circle,
+                                        color: Colors.black.withValues(alpha: 0.35),
+                                      ),
+                                      child: Center(
+                                        child: ShieldSilkDrawLoader(
+                                          size: w * 0.14,
+                                          darkSurface: true,
+                                          color: Colors.white,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                              ],
                             ),
-
-                            /// Upload Loader Overlay
-                            if (controller.isUploading.value)
-                              Positioned.fill(
-                                child: Container(
-                                  decoration: BoxDecoration(
-                                    shape: BoxShape.circle,
-                                    color: Colors.black.withValues(alpha: 0.35),
-                                  ),
-                                  child: Center(
-                                    child: ShieldSilkDrawLoader(
-                                      size: w * 0.14,
-                                      darkSurface: true,
-                                      color: Colors.white,
-                                    ),
-                                  ),
-                                ),
-                              ),
-
-                            /// EDIT BUTTON
-                            // Positioned(
-                            //   bottom: 0,
-                            //   right: 0,
-                            //   child: GestureDetector(
-                            //     onTap: () {
-                            //       Get.to(() => EditProfileScreen(),
-                            //         transition: Transition.rightToLeftWithFade,
-                            //         duration: const Duration(milliseconds: 300),
-                            //       );
-                            //     },
-                            //     child: Container(
-                            //       width: w * 0.12,
-                            //       height: w * 0.12,
-                            //       decoration: BoxDecoration(
-                            //         color: Colors.white,
-                            //         shape: BoxShape.circle,
-                            //         boxShadow: [
-                            //           BoxShadow(
-                            //             color: Colors.black26,
-                            //             blurRadius: 6,
-                            //             offset: Offset(0, 3),
-                            //           )
-                            //         ],
-                            //       ),
-                            //       child: CircleAvatar(
-                            //         backgroundColor: const Color(0xFF7AB7A7),
-                            //         child: Icon(Icons.edit, color: Colors.white, size: w * 0.06),
-                            //       ),
-                            //     ),
-                            //   ),
-                            // ),
-                          ],
+                          ),
                         ),
-                      ),
                       ),
                     ),
 
@@ -175,14 +150,18 @@ class ProfileScreen extends StatelessWidget {
                     SizedBox(height: h * 0.025),
 
                     /// Name
-                    Hero(
-                      tag: "profile-name",
-                      child: Text(
-                        user?.fullName ?? "Loading...",
-                        style: GoogleFonts.nunito(
-                          fontSize: w * 0.055,
-                          fontWeight: FontWeight.w800,
-                          color: Colors.black87,
+                    Semantics(
+                      container: true,
+                      header: true,
+                      child: Hero(
+                        tag: "profile-name",
+                        child: Text(
+                          user?.fullName ?? "Loading...",
+                          style: GoogleFonts.nunito(
+                            fontSize: w * 0.055,
+                            fontWeight: FontWeight.w800,
+                            color: Colors.black87,
+                          ),
                         ),
                       ),
                     ),
@@ -190,51 +169,49 @@ class ProfileScreen extends StatelessWidget {
                     SizedBox(height: h * 0.006),
 
                     /// Email
-                    Text(
-                      user?.email ?? "",
-                      style: GoogleFonts.nunito(
-                        fontSize: w * 0.038,
-                        color: Colors.black54,
+                    Semantics(
+                      container: true,
+                      child: Text(
+                        user?.email ?? "",
+                        style: GoogleFonts.nunito(
+                          fontSize: w * 0.038,
+                          color: Colors.black54,
+                        ),
                       ),
                     ),
 
                     SizedBox(height: h * 0.01),
 
-                    /// Role + Care ID
-                    Wrap(
-                      alignment: WrapAlignment.center,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      spacing: w * 0.03,
-                      runSpacing: 6,
-                      children: [
-                        Container(
-                          padding: EdgeInsets.symmetric(
-                            horizontal: w * 0.03,
-                            vertical: h * 0.006,
-                          ),
-                          decoration: BoxDecoration(
-                            color: const Color(0xFFE9F8F5),
-                            borderRadius: BorderRadius.circular(20),
-                          ),
-                          child: Text(
-                            user?.role?.capitalizeFirst ?? "Role not set",
-                            style: GoogleFonts.nunito(
-                              color: const Color(0xFF007B6F),
-                              fontWeight: FontWeight.w700,
-                              fontSize: w * 0.039,
+                    /// Role chip (legacy static 6-digit Care ID removed; receivers
+                    /// use expiring 12-char invite codes in My Caregivers)
+                    Semantics(
+                      container: true,
+                      child: Wrap(
+                        alignment: WrapAlignment.center,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        spacing: w * 0.03,
+                        runSpacing: 6,
+                        children: [
+                          Container(
+                            padding: EdgeInsets.symmetric(
+                              horizontal: w * 0.03,
+                              vertical: h * 0.006,
+                            ),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFE9F8F5),
+                              borderRadius: BorderRadius.circular(20),
+                            ),
+                            child: Text(
+                              user?.role?.capitalizeFirst ?? "Role not set",
+                              style: GoogleFonts.nunito(
+                                color: const Color(0xFF007B6F),
+                                fontWeight: FontWeight.w700,
+                                fontSize: w * 0.039,
+                              ),
                             ),
                           ),
-                        ),
-
-                        if (user?.careId != null)
-                          Text(
-                            "•  Care ID: ${user!.careId}",
-                            style: GoogleFonts.nunito(
-                              color: Colors.black54,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                      ],
+                        ],
+                      ),
                     ),
                   ],
                 );
@@ -352,6 +329,7 @@ class ProfileScreen extends StatelessWidget {
           ),
         ),
       ),
+    ),
     );
   }
 
