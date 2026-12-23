@@ -6,8 +6,12 @@ import '../services/cache_service.dart';
 /// Repository for Events and Appointments.
 /// Implements stale-while-revalidate persistence to support offline and poor-network viewing.
 class EventRepository {
+  static const Duration _timeout = Duration(seconds: 15);
   final SupabaseClient? _supabase;
   final CacheService _cache;
+
+  /// Holds the most recent network/server error for status-aware error handling.
+  Object? lastError;
 
   EventRepository({
     SupabaseClient? supabase,
@@ -77,7 +81,7 @@ class EventRepository {
               .toUtc()
               .toIso8601String();
       final windowTo =
-          (to ?? DateTime(now.year, now.month, now.day).add(const Duration(days: 365)))
+          (to ?? DateTime(now.year + 10, now.month, now.day))
               .toUtc()
               .toIso8601String();
 
@@ -92,7 +96,9 @@ class EventRepository {
           .gte('event_time', windowFrom)
           .lt('event_time', windowTo)
           .order('event_time', ascending: true)
-          .range(fromIdx, toIdx);
+          .range(fromIdx, toIdx)
+          .timeout(_timeout);
+      lastError = null;
 
       final list = (res as List)
           .map((e) => EventModel.fromMap(Map<String, dynamic>.from(e)))
@@ -104,6 +110,7 @@ class EventRepository {
       }
       return list;
     } catch (e) {
+      lastError = e;
       debugPrint('⚠️ [EventRepository] Remote events fetch failed ($e). Using cached data.');
       if (cached != null) {
         return cached.data;
@@ -116,7 +123,13 @@ class EventRepository {
   Future<EventModel?> createEvent(EventModel event) async {
     if (_supabase == null) return null;
     try {
-      final res = await _supabase.from('events').insert(event.toMap()).select().single();
+      final res = await _supabase
+          .from('events')
+          .insert(event.toMap())
+          .select()
+          .single()
+          .timeout(_timeout);
+      lastError = null;
       final created = EventModel.fromMap(Map<String, dynamic>.from(res));
 
       final key = _cacheKey(event.receiverId);
@@ -136,6 +149,7 @@ class EventRepository {
 
       return created;
     } catch (e) {
+      lastError = e;
       debugPrint('❌ [EventRepository] createEvent error: $e');
     }
     return null;
@@ -156,7 +170,9 @@ class EventRepository {
           .eq('id', event.id!)
           .eq('receiver_id', event.receiverId)
           .select()
-          .maybeSingle();
+          .maybeSingle()
+          .timeout(_timeout);
+      lastError = null;
 
       if (res != null) {
         final updated = EventModel.fromMap(Map<String, dynamic>.from(res));
@@ -184,6 +200,7 @@ class EventRepository {
         return updated;
       }
     } catch (e) {
+      lastError = e;
       debugPrint('❌ [EventRepository] updateEvent error: $e');
     }
     return null;
@@ -199,7 +216,9 @@ class EventRepository {
           .delete()
           .eq('id', id)
           .eq('receiver_id', receiverId)
-          .select('id');
+          .select('id')
+          .timeout(_timeout);
+      lastError = null;
 
       if ((res as List).isEmpty) {
         return false;
@@ -220,6 +239,7 @@ class EventRepository {
       }
       return true;
     } catch (e) {
+      lastError = e;
       debugPrint('❌ [EventRepository] deleteEvent error: $e');
       return false;
     }

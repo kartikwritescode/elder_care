@@ -6,8 +6,12 @@ import '../services/cache_service.dart';
 /// Repository for Tasks and Medication schedules.
 /// Implements stale-while-revalidate persistence to support offline and poor-network viewing.
 class TaskRepository {
+  static const Duration _timeout = Duration(seconds: 15);
   final SupabaseClient? _supabase;
   final CacheService _cache;
+
+  /// Holds the most recent network/server error for status-aware error handling.
+  Object? lastError;
 
   TaskRepository({
     SupabaseClient? supabase,
@@ -99,10 +103,14 @@ class TaskRepository {
           .eq('receiver_id', receiverId)
           .or('repeat_type.neq.none,is_completed.eq.false,datetime.gte.$startOfTodayUtc')
           .order('datetime', ascending: true)
-          .range(fromIdx, toIdx);
+          .range(fromIdx, toIdx)
+          .timeout(_timeout);
+
+      lastError = null;
 
       final list = (res as List)
           .map((e) => TaskModel.fromMap(Map<String, dynamic>.from(e)))
+          .where((t) => t.deletedAt == null)
           .toList();
 
       // 3. Persist first page to cache
@@ -111,6 +119,7 @@ class TaskRepository {
       }
       return list;
     } catch (e) {
+      lastError = e;
       debugPrint('⚠️ [TaskRepository] Remote tasks fetch failed ($e). Using cached data.');
       if (cached != null) {
         return cached.data;
@@ -119,11 +128,33 @@ class TaskRepository {
     }
   }
 
-  /// Adds a task to Supabase and immediately updates local cache.
+  /// Adds a task to Supabase (with legacy-column fallback if migration is pending)
+  /// and immediately updates local cache.
   Future<TaskModel?> createTask(TaskModel model) async {
     if (_supabase == null) return null;
     try {
-      final res = await _supabase.from('tasks').insert(model.toMap()).select().limit(1);
+      List<dynamic> res;
+      try {
+        res = await _supabase
+            .from('tasks')
+            .insert(model.toMap())
+            .select()
+            .limit(1)
+            .timeout(_timeout);
+      } on PostgrestException catch (e) {
+        if (e.code == 'PGRST204' || e.code == '42703') {
+          debugPrint('[TaskRepository] Falling back to legacy columns on createTask');
+          res = await _supabase
+              .from('tasks')
+              .insert(model.toLegacyMap())
+              .select()
+              .limit(1)
+              .timeout(_timeout);
+        } else {
+          rethrow;
+        }
+      }
+      lastError = null;
       if (res.isNotEmpty) {
         final created = TaskModel.fromMap(Map<String, dynamic>.from(res.first));
 
@@ -145,22 +176,42 @@ class TaskRepository {
         return created;
       }
     } catch (e) {
+      lastError = e;
       debugPrint('❌ [TaskRepository] createTask error: $e');
     }
     return null;
   }
 
-  /// Updates an existing task on Supabase (scoped to `receiver_id`) and updates local cache.
+  /// Updates an existing task on Supabase (with legacy-column fallback) and updates local cache.
   Future<TaskModel?> updateTask(int taskId, TaskModel model) async {
     if (_supabase == null) return null;
     try {
-      final res = await _supabase
-          .from('tasks')
-          .update(model.toUpdateMap())
-          .eq('id', taskId)
-          .eq('receiver_id', model.receiverId)
-          .select()
-          .limit(1);
+      List<dynamic> res;
+      try {
+        res = await _supabase
+            .from('tasks')
+            .update(model.toUpdateMap())
+            .eq('id', taskId)
+            .eq('receiver_id', model.receiverId)
+            .select()
+            .limit(1)
+            .timeout(_timeout);
+      } on PostgrestException catch (e) {
+        if (e.code == 'PGRST204' || e.code == '42703') {
+          debugPrint('[TaskRepository] Falling back to legacy columns on updateTask');
+          res = await _supabase
+              .from('tasks')
+              .update(model.toLegacyUpdateMap())
+              .eq('id', taskId)
+              .eq('receiver_id', model.receiverId)
+              .select()
+              .limit(1)
+              .timeout(_timeout);
+        } else {
+          rethrow;
+        }
+      }
+      lastError = null;
       if (res.isNotEmpty) {
         final updated = TaskModel.fromMap(Map<String, dynamic>.from(res.first));
 
@@ -187,6 +238,7 @@ class TaskRepository {
         return updated;
       }
     } catch (e) {
+      lastError = e;
       debugPrint('❌ [TaskRepository] updateTask error: $e');
     }
     return null;
@@ -202,7 +254,9 @@ class TaskRepository {
           .delete()
           .eq('id', taskId)
           .eq('receiver_id', receiverId)
-          .select('id');
+          .select('id')
+          .timeout(_timeout);
+      lastError = null;
 
       if ((res as List).isEmpty) {
         return false;
@@ -223,6 +277,7 @@ class TaskRepository {
       }
       return true;
     } catch (e) {
+      lastError = e;
       debugPrint('❌ [TaskRepository] deleteTask error: $e');
       return false;
     }

@@ -27,13 +27,28 @@ class EventModel {
   }
 
   factory EventModel.fromMap(Map<String, dynamic> map) {
+    final rawId = map['id'];
+    final int? parsedId;
+    if (rawId is int) {
+      parsedId = rawId;
+    } else if (rawId is num) {
+      parsedId = rawId.toInt();
+    } else {
+      parsedId = int.tryParse(rawId?.toString() ?? '');
+    }
+
+    final rawEventTime = map['event_time']?.toString();
+    final parsedTime = rawEventTime != null
+        ? (DateTime.tryParse(rawEventTime)?.toLocal() ?? DateTime.now())
+        : DateTime.now();
+
     return EventModel(
-      id: map['id'],
-      title: map['title'] ?? '',
-      eventTime: DateTime.parse(map['event_time']).toLocal(),
-      category: map['category'] ?? 'General',
-      notes: map['notes'] ?? '',
-      receiverId: map['receiver_id'],
+      id: parsedId,
+      title: (map['title'] ?? '').toString(),
+      eventTime: parsedTime,
+      category: (map['category'] ?? 'General').toString(),
+      notes: (map['notes'] ?? '').toString(),
+      receiverId: (map['receiver_id'] ?? '').toString(),
     );
   }
 }

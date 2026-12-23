@@ -81,6 +81,30 @@ class AdaptiveLocationPolicy {
     return true;
   }
 
+  static final RegExp _tzSuffixPattern = RegExp(r'(Z|[+-]\d{2}:?\d{2})$');
+
+  /// Safely parses ISO-8601 timestamps from Supabase/PostgREST (`Z`, `+00:00`,
+  /// `+05:30`, or naive UTC without offset) into local time.
+  /// Never blindly appends `'Z'` to an already-offset string (fixes `+00:00Z`).
+  static DateTime? parseServerTimestampToLocal(String? raw) {
+    if (raw == null) return null;
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return null;
+    final normalized = _tzSuffixPattern.hasMatch(trimmed) ? trimmed : '${trimmed}Z';
+    return DateTime.tryParse(normalized)?.toLocal();
+  }
+
+  /// Returns true if [fixTimestamp] is recent enough to be treated as a live fix.
+  static bool isFixFresh(
+    DateTime? fixTimestamp, {
+    required DateTime now,
+    Duration maxAge = const Duration(minutes: 5),
+  }) {
+    if (fixTimestamp == null) return false;
+    final age = now.toUtc().difference(fixTimestamp.toUtc());
+    return !age.isNegative && age <= maxAge;
+  }
+
   static double distanceMeters(
     double lat1,
     double lng1,
@@ -169,7 +193,9 @@ class AdaptiveLocationPolicy {
   static LocationAccuracy accuracyForMode(TrackingMode mode) {
     switch (mode) {
       case TrackingMode.stationary:
-        return LocationAccuracy.low;
+        // Balanced accuracy (~30-100m) avoids 500-2000m cell-tower jumps that
+        // cause false Safe Zone exits while keeping battery draw low.
+        return LocationAccuracy.medium;
       case TrackingMode.moving:
         return LocationAccuracy.medium;
       case TrackingMode.breach:

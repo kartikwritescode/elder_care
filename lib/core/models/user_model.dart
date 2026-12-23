@@ -20,17 +20,16 @@ class UserModel {
   });
 
   factory UserModel.fromJson(Map<String, dynamic> json) {
+    final rawCreatedAt = json['created_at']?.toString();
     return UserModel(
-      id: json['id'],
-      fullName: json['full_name'],
-      email: json['email'],
-      role: json['role'],
-      phone: json['phone'],
-      careId: json['care_id'],
-      createdAt: json['created_at'] != null
-          ? DateTime.parse(json['created_at'])
-          : null,
-      profileImage: json['profile_image'],
+      id: (json['id'] ?? '').toString(),
+      fullName: json['full_name']?.toString(),
+      email: json['email']?.toString(),
+      role: json['role']?.toString(),
+      phone: json['phone']?.toString(),
+      careId: json['care_id']?.toString(),
+      createdAt: rawCreatedAt != null ? DateTime.tryParse(rawCreatedAt) : null,
+      profileImage: json['profile_image']?.toString(),
     );
   }
 
@@ -39,10 +38,10 @@ class UserModel {
       "id": id,
       "full_name": fullName,
       "email": email,
-      "phone":phone,
+      "phone": phone,
       "role": role,
       "care_id": careId,
-      "created_at": createdAt?.toIso8601String(),
+      "created_at": createdAt?.toUtc().toIso8601String(),
       "profile_image": profileImage,
     };
   }

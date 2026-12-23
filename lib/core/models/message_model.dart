@@ -40,4 +40,13 @@ class MessageModel {
       isSeen: json['is_seen'] == true,
     );
   }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'chat_id': chatId,
+        'sender_id': senderId,
+        'content': content,
+        'created_at': createdAt.toUtc().toIso8601String(),
+        'is_seen': isSeen,
+      };
 }

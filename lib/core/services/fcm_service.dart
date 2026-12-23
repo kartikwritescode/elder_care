@@ -35,15 +35,22 @@ class FcmSendResult {
 class FcmService {
   static final _supabase = Supabase.instance.client;
 
-  /// Sends a native alarm command to another device.
+  /// Sends a native alarm command to the linked receiver device.
   static Future<FcmSendResult> sendRemoteAlarm({
     required String receiverId,
     required String alarmId,
     required DateTime time,
     required String title,
+    String? dosage,
     String? instructions,
     String repeatType = 'none',
     List<String> repeatDays = const [],
+    int? localHour,
+    int? localMinute,
+    String? timezoneId,
+    int? updatedAtMs,
+    int maxSnoozes = 3,
+    int snoozeMinutes = 10,
     bool isCancel = false,
   }) async {
     return _invoke(
@@ -54,10 +61,39 @@ class FcmService {
         'receiver_id': receiverId,
         'alarm_time': time.millisecondsSinceEpoch.toString(),
         'title': title,
-        if (instructions != null) 'instructions': instructions,
+        if (dosage != null && dosage.trim().isNotEmpty) 'dosage': dosage.trim(),
+        if (instructions != null && instructions.trim().isNotEmpty)
+          'instructions': instructions.trim(),
         'repeat_type': repeatType,
         'repeat_days': jsonEncode(repeatDays),
+        'local_hour': (localHour ?? time.hour).toString(),
+        'local_minute': (localMinute ?? time.minute).toString(),
+        if (timezoneId != null && timezoneId.isNotEmpty)
+          'timezone_id': timezoneId,
+        'updated_at_ms':
+            (updatedAtMs ?? DateTime.now().millisecondsSinceEpoch).toString(),
+        'max_snoozes': maxSnoozes.toString(),
+        'snooze_minutes': snoozeMinutes.toString(),
         'click_action': 'FLUTTER_NOTIFICATION_CLICK',
+      },
+    );
+  }
+
+  /// Sends a data-only wake-up hint prompting the receiver to pull the
+  /// authoritative schedule from Supabase (source of truth).
+  static Future<FcmSendResult> sendScheduleSync({
+    required String receiverId,
+    String? taskId,
+    int? minVersion,
+  }) async {
+    return _invoke(
+      receiverId: receiverId,
+      data: {
+        'type': 'sync_schedules',
+        'receiver_id': receiverId,
+        if (taskId != null && taskId.isNotEmpty) 'task_id': taskId,
+        if (minVersion != null) 'min_version': minVersion.toString(),
+        'updated_at_ms': DateTime.now().millisecondsSinceEpoch.toString(),
       },
     );
   }
@@ -141,13 +177,13 @@ class FcmService {
       );
 
       if (response.status >= 200 && response.status < 300) {
-        debugPrint("✅ FCM sent to $receiverId");
+        debugPrint("FCM sent to $receiverId (${data['type']})");
         return FcmSendResult.ok(statusCode: response.status);
       }
 
       final errorMessage = _extractErrorMessage(response.data) ??
           'FCM Edge Function returned HTTP ${response.status}';
-      debugPrint("❌ FCM Edge Function error (${response.status}): $errorMessage");
+      debugPrint("FCM Edge Function error (${response.status}): $errorMessage");
       return FcmSendResult.failure(
         statusCode: response.status,
         error: errorMessage,
@@ -156,13 +192,13 @@ class FcmService {
       final errorMessage = _extractErrorMessage(e.details) ??
           e.reasonPhrase ??
           'FCM Edge Function failed (HTTP ${e.status})';
-      debugPrint("❌ FCM FunctionException (${e.status}): $errorMessage");
+      debugPrint("FCM FunctionException (${e.status}): $errorMessage");
       return FcmSendResult.failure(
         statusCode: e.status,
         error: errorMessage,
       );
     } catch (e) {
-      debugPrint("❌ FCM Send Error: $e");
+      debugPrint("FCM Send Error: $e");
       return FcmSendResult.failure(error: e.toString());
     }
   }

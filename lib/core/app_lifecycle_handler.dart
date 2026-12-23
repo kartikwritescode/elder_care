@@ -1,20 +1,26 @@
+import 'dart:async';
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
 import '../modules/care_receiver/controllers/activity_controller.dart';
 import '../modules/care_receiver/controllers/carereceiver_dashboard_controller.dart';
 import '../modules/caregiver/controllers/caregiver_dashboard_controller.dart';
 import '../modules/caregiver/controllers/location_controller.dart';
+import '../modules/chat/controllers/chat_controller.dart';
 import '../modules/dashboard/controllers/nav_controller.dart';
 import 'services/location_realtime_manager.dart';
+import 'services/notification_service.dart';
 
 class AppLifecycleHandler extends WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
+      unawaited(NotificationService.onAppResumed());
+      ChatController.handleAppResumed();
       LocationRealtimeManager.instance.reconnectAll();
       if (Get.isRegistered<CaregiverDashboardController>()) {
         final cg = Get.find<CaregiverDashboardController>();
         cg.fetchLatestLocation();
+        cg.fetchDeviceStatus();
         final rid = cg.receiverId.value;
         final isLocationTab = Get.isRegistered<NavController>() &&
             Get.find<NavController>().selectedIndex.value == 2;
@@ -35,6 +41,7 @@ class AppLifecycleHandler extends WidgetsBindingObserver {
     } else if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached ||
         state == AppLifecycleState.hidden) {
+      ChatController.handleAppPaused();
       if (Get.isRegistered<CaregiverDashboardController>()) {
         final rid = Get.find<CaregiverDashboardController>().receiverId.value;
         if (rid.isNotEmpty && Get.isRegistered<LocationController>(tag: rid)) {

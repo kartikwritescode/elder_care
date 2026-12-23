@@ -107,6 +107,16 @@ class LocationRealtimeManager {
     }
   }
 
+  /// Closes and removes subscriptions for a single [receiverId] without
+  /// affecting other linked receivers' realtime tracking streams.
+  void clearReceiver(String receiverId) {
+    final entry = _topics.remove(receiverId);
+    if (entry == null) return;
+    _detachChannel(entry);
+    entry.listeners.clear();
+    debugPrint('🧹 [LocationRealtimeManager] Cleared tracking:$receiverId');
+  }
+
   /// Removes all listeners and channels immediately (called on logout).
   void clearAll() {
     for (final entry in _topics.values) {

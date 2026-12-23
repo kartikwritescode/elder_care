@@ -50,6 +50,34 @@ class CloudinaryDeleteSignature {
 class CloudinaryService {
   static const _cloudName = constants.cloudName;
   static const Duration _timeout = Duration(seconds: 20);
+  static const int maxFileSizeBytes = 10 * 1024 * 1024; // 10 MB
+  static const Set<String> allowedExtensions = {
+    '.jpg',
+    '.jpeg',
+    '.png',
+    '.webp',
+  };
+
+  /// Validates file existence, allowed image extension, and max size before upload.
+  /// Returns an error message when invalid, or `null` if valid.
+  static String? validateImageFile(File imageFile) {
+    if (!imageFile.existsSync()) {
+      return 'Selected image file could not be found.';
+    }
+    final lowerPath = imageFile.path.toLowerCase();
+    final hasAllowedExt = allowedExtensions.any(lowerPath.endsWith);
+    if (!hasAllowedExt) {
+      return 'Only JPG, PNG, and WEBP images are supported.';
+    }
+    final length = imageFile.lengthSync();
+    if (length <= 0) {
+      return 'Selected image file is empty.';
+    }
+    if (length > maxFileSizeBytes) {
+      return 'Image must be 10 MB or smaller.';
+    }
+    return null;
+  }
 
   static SupabaseClient get _supabase => Supabase.instance.client;
 
@@ -168,6 +196,12 @@ class CloudinaryService {
   /// persisted to Supabase so failed DB updates never break avatars.
   static Future<String?> uploadImage(File imageFile) async {
     try {
+      final validationError = validateImageFile(imageFile);
+      if (validationError != null) {
+        debugPrint('CloudinaryService.uploadImage rejected: $validationError');
+        return null;
+      }
+
       final signResponse = await _supabase.functions
           .invoke(
             'cloudinary-sign',

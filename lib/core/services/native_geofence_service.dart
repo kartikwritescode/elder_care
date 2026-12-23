@@ -223,4 +223,43 @@ class NativeGeofenceService {
       return const [];
     }
   }
+
+  /// Non-destructively reads queued native geofence events so callers only
+  /// delete events via [ackPendingEvents] AFTER Supabase/FCM upload succeeds.
+  static Future<List<Map<String, dynamic>>> peekPendingEvents() async {
+    if (!isSupported) return const [];
+    try {
+      final raw = await _channel.invokeMethod<String>('peekPendingEvents');
+      if (raw == null || raw.isEmpty) return const [];
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return const [];
+      return decoded
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList();
+    } catch (e) {
+      debugPrint('[NativeGeofenceService] peekPendingEvents error: $e');
+      return const [];
+    }
+  }
+
+  /// Deletes only the successfully synced native geofence event IDs.
+  static Future<void> ackPendingEvents(List<String> eventIds) async {
+    if (!isSupported || eventIds.isEmpty) return;
+    try {
+      await _channel.invokeMethod('ackPendingEvents', {'ids': eventIds});
+    } catch (e) {
+      debugPrint('[NativeGeofenceService] ackPendingEvents error: $e');
+    }
+  }
+
+  /// Triggers the periodic WorkManager heartbeat immediately (e.g., on reconnect).
+  static Future<void> scheduleHeartbeatNow() async {
+    if (!isSupported) return;
+    try {
+      await _channel.invokeMethod('scheduleHeartbeatNow');
+    } catch (e) {
+      debugPrint('[NativeGeofenceService] scheduleHeartbeatNow error: $e');
+    }
+  }
 }

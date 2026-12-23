@@ -38,8 +38,11 @@ class UserRepository {
       fromJson: (json) => UserModel.fromJson(Map<String, dynamic>.from(json)),
     );
 
-    // If cache is fresh and forceRemote is not requested, return immediately
-    if (cached != null && !cached.isStale && !forceRemote) {
+    // If cache is fresh, role is assigned, and forceRemote is not requested, return immediately.
+    // Never trust a cached profile with a null/empty role (AUTH-03: prevents stale lockout after RPC commit).
+    final hasCachedRole =
+        cached?.data.role != null && cached!.data.role!.trim().isNotEmpty;
+    if (cached != null && !cached.isStale && hasCachedRole && !forceRemote) {
       debugPrint('👤 [UserRepository] Returning fresh cached user profile for $userId');
       return cached.data;
     }
@@ -51,7 +54,15 @@ class UserRepository {
 
     try {
       debugPrint('🌐 [UserRepository] Fetching remote user profile for $userId');
-      final res = await _supabase.from('users').select().eq('id', userId).single();
+      final res = await _supabase
+          .from('users')
+          .select()
+          .eq('id', userId)
+          .maybeSingle()
+          .timeout(const Duration(seconds: 15));
+      if (res == null) {
+        return cached?.data;
+      }
       final freshUser = UserModel.fromJson(Map<String, dynamic>.from(res));
 
       // 3. Update local cache

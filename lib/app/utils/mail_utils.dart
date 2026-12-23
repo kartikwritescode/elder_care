@@ -18,12 +18,18 @@ class MailUtils {
 
     try {
       if (!await launchUrl(mailUri)) {
-        Get.snackbar("Error", "Could not open mail client",
-            snackPosition: SnackPosition.BOTTOM);
+        Get.snackbar(
+          "Could Not Open Email",
+          "Please open your email app and write to $toEmail.",
+          snackPosition: SnackPosition.BOTTOM,
+        );
       }
-    } catch (e) {
-      Get.snackbar("Error", "Unable to open email: $e",
-          snackPosition: SnackPosition.BOTTOM);
+    } catch (_) {
+      Get.snackbar(
+        "Could Not Open Email",
+        "Please open your email app and write to $toEmail.",
+        snackPosition: SnackPosition.BOTTOM,
+      );
     }
   }
 }
