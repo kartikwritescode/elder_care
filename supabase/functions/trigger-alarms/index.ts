@@ -178,12 +178,18 @@ export function createTriggerAlarmsHandler(deps: TriggerAlarmsDeps) {
       let skippedNoTokenCount = 0;
 
       for (const alarm of scheduledAlarms) {
+        const alarmId = String(alarm.id);
         if (!alarm.receiver_fcm_token) {
           skippedNoTokenCount++;
+          logStructured({
+            fn: "trigger-alarms",
+            event: "due_alarm_missing_token",
+            level: "warn",
+            meta: { alarmId },
+          });
           continue;
         }
         const alarmTitle = alarm.title || "Alarm";
-        const alarmId = String(alarm.id);
         const scheduledMs = alarm.scheduled_for
           ? Date.parse(alarm.scheduled_for)
           : Date.now();
@@ -211,12 +217,18 @@ export function createTriggerAlarmsHandler(deps: TriggerAlarmsDeps) {
       }
 
       for (const alarm of missedAlarms) {
+        const alarmId = String(alarm.id);
         if (!alarm.caregiver_fcm_token) {
           skippedNoTokenCount++;
+          logStructured({
+            fn: "trigger-alarms",
+            event: "missed_alarm_missing_token",
+            level: "warn",
+            meta: { alarmId },
+          });
           continue;
         }
         const alarmTitle = alarm.title || "Alarm";
-        const alarmId = String(alarm.id);
         dispatchItems.push({
           id: alarmId,
           kind: "missed",
@@ -233,9 +245,9 @@ export function createTriggerAlarmsHandler(deps: TriggerAlarmsDeps) {
               alarm_id: alarmId,
               receiver_id: alarm.caregiver_id ?? "",
               title: alarmTitle,
-              channel_id: "alarm_channel",
+              channel_id: "alarm_channel_v2",
             },
-            channelId: "alarm_channel",
+            channelId: "alarm_channel_v2",
           },
         });
       }
@@ -453,10 +465,19 @@ function createDefaultHandler() {
     },
     pruneDeadToken: async (userId: string, token: string) => {
       const supabase = getSupabaseAdmin();
-      const { error } = await supabase.rpc("prune_dead_fcm_token", {
+      let { error } = await supabase.rpc("prune_dead_fcm_token", {
         p_user_id: userId,
         p_token: token,
       });
+      // Backward-compatible conditional fallback if prune_dead_fcm_token RPC is not yet deployed.
+      if (error && (error.code === "PGRST202" || error.code === "42883")) {
+        const fallback = await supabase
+          .from("users")
+          .update({ fcm_token: null })
+          .eq("id", userId)
+          .eq("fcm_token", token);
+        error = fallback.error;
+      }
       if (error) {
         logStructured({
           fn: "trigger-alarms",

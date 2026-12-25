@@ -158,6 +158,19 @@ object AlarmScheduler {
         return dpsPrefs(context).getString(KEY_ALARMS, "[]") ?: "[]"
     }
 
+    private fun redactForDeviceProtectedStorage(array: JSONArray): JSONArray {
+        val redacted = JSONArray()
+        for (i in 0 until array.length()) {
+            val obj = array.optJSONObject(i) ?: continue
+            val copy = JSONObject(obj.toString())
+            copy.put("title", "Scheduled Reminder")
+            copy.remove("dosage")
+            copy.remove("instructions")
+            redacted.put(copy)
+        }
+        return redacted
+    }
+
     private fun writeAlarmsArray(context: Context, array: JSONArray) {
         val serialized = array.toString()
         if (isUserUnlocked(context)) {
@@ -167,9 +180,10 @@ object AlarmScheduler {
                 .commit()
         }
         try {
+            val dpsSerialized = redactForDeviceProtectedStorage(array).toString()
             dpsPrefs(context)
                 .edit()
-                .putString(KEY_ALARMS, serialized)
+                .putString(KEY_ALARMS, dpsSerialized)
                 .commit()
         } catch (e: Exception) {
             Log.w(TAG, "Failed mirroring alarms to device-protected storage", e)

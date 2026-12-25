@@ -487,11 +487,16 @@ class TaskController extends GetxController {
   Future<void> deleteTaskWithUndo(TaskModel task, int index) async {
     final receiverId = currentReceiverId ?? task.receiverId;
     if (task.id == null || receiverId.isEmpty) return;
-    if (index < 0 || index >= tasks.length) return;
+    final actualIndex = (index >= 0 &&
+            index < tasks.length &&
+            tasks[index].id == task.id)
+        ? index
+        : tasks.indexWhere((t) => t.id == task.id);
+    if (actualIndex == -1) return;
 
     _lastDeletedTask = task;
-    _lastDeletedIndex = index;
-    tasks.removeAt(index);
+    _lastDeletedIndex = actualIndex;
+    tasks.removeAt(actualIndex);
 
     try {
       final deleted = await taskRepo.deleteTask(task.id!, receiverId);
@@ -592,7 +597,8 @@ class TaskController extends GetxController {
         tasks.insert(restoredIndex.clamp(0, tasks.length), recreated);
 
         if (recreated.alarmEnabled && recreated.datetime != null) {
-          final dt = DateTime.parse(recreated.datetime!).toLocal();
+          final dt = DateTime.tryParse(recreated.datetime!)?.toLocal();
+          if (dt != null) {
           final receiverId = currentReceiverId ?? recreated.receiverId;
           final isReceiver = _currentUserId == receiverId;
           final updatedAtMs = DateTime.now().millisecondsSinceEpoch;
@@ -630,6 +636,7 @@ class TaskController extends GetxController {
             );
             _warnIfRemoteSyncFailed(res, 'restore');
           }
+          }
         }
       } else {
         AppSnackbar.show(
@@ -661,8 +668,14 @@ class TaskController extends GetxController {
     final dayKey = DateFormat('yyyy-MM-dd').format(completionDate ?? DateTime.now());
     final updatedModel = TaskRepository.applyCompletionForDay(task, dayKey);
 
-    if (!isRepeating && index >= 0 && index < tasks.length) {
-      tasks.removeAt(index);
+    final actualIndex = (index >= 0 &&
+            index < tasks.length &&
+            tasks[index].id == task.id)
+        ? index
+        : (task.id != null ? tasks.indexWhere((t) => t.id == task.id) : -1);
+
+    if (!isRepeating && actualIndex != -1) {
+      tasks.removeAt(actualIndex);
     }
 
     try {

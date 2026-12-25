@@ -22,6 +22,7 @@ class SosRepository {
     required double? lat,
     required double? lng,
     required String message,
+    Duration timeout = const Duration(seconds: 15),
   }) async {
     final client = _supabase;
     if (client == null) {
@@ -39,7 +40,8 @@ class SosRepository {
             'handled': false,
           })
           .select('id')
-          .single();
+          .single()
+          .timeout(timeout);
       return insertedRow['id']?.toString() ?? '';
     }
 
@@ -57,6 +59,7 @@ class SosRepository {
   Future<List<Map<String, dynamic>>> fetchUnhandled(
     List<String> targetUserIds, {
     int limit = 20,
+    Duration timeout = const Duration(seconds: 15),
   }) async {
     final client = _supabase;
     if (client == null || targetUserIds.isEmpty) return const [];
@@ -74,7 +77,8 @@ class SosRepository {
             .inFilter('user_id', targetUserIds)
             .eq('handled', false)
             .order('created_at', ascending: false)
-            .limit(limit));
+            .limit(limit))
+        .timeout(timeout);
     return (rows as List)
         .whereType<Map>()
         .map((r) => Map<String, dynamic>.from(r))
@@ -83,7 +87,10 @@ class SosRepository {
 
   /// Marks [alertIds] as `handled = true` in a single batched UPDATE and
   /// returns the IDs confirmed updated by Postgres.
-  Future<Set<String>> markHandledBatch(List<String> alertIds) async {
+  Future<Set<String>> markHandledBatch(
+    List<String> alertIds, {
+    Duration timeout = const Duration(seconds: 15),
+  }) async {
     final client = _supabase;
     final cleanIds = alertIds
         .map((id) => id.trim())
@@ -96,7 +103,8 @@ class SosRepository {
         .from('sos_alerts')
         .update({'handled': true})
         .inFilter('id', cleanIds)
-        .select('id');
+        .select('id')
+        .timeout(timeout);
 
     final updatedIds = <String>{};
     for (final row in (updated as List)) {

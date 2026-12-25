@@ -79,7 +79,14 @@ Deno.test("trigger-alarms: returns idle 200 without fetching OAuth when no alarm
 });
 
 Deno.test("trigger-alarms: dispatches data-only alarm_trigger and notification alarm_missed", async () => {
-  const sent: Array<{ token: string; type: string; hasNotif: boolean; dosage?: string }> = [];
+  const sent: Array<{
+    token: string;
+    type: string;
+    hasNotif: boolean;
+    dosage?: string;
+    channelId?: string;
+    dataChannelId?: string;
+  }> = [];
   const handler = makeHandler({
     claimDueAlarms: async () => [
       {
@@ -108,6 +115,8 @@ Deno.test("trigger-alarms: dispatches data-only alarm_trigger and notification a
         type: params.data.type,
         hasNotif: Boolean(params.notification),
         dosage: params.data.dosage,
+        channelId: params.channelId,
+        dataChannelId: params.data.channel_id,
       });
     },
   });
@@ -128,6 +137,47 @@ Deno.test("trigger-alarms: dispatches data-only alarm_trigger and notification a
   assertEquals(due?.hasNotif, false);
   assertEquals(due?.dosage, "500mg");
   assertEquals(missed?.hasNotif, true);
+  assertEquals(missed?.channelId, "alarm_channel_v2");
+  assertEquals(missed?.dataChannelId, "alarm_channel_v2");
+});
+
+Deno.test("trigger-alarms: does not release alarm on permanent UNREGISTERED token error", async () => {
+  const released: string[] = [];
+  const handler = makeHandler({
+    claimDueAlarms: async () => [
+      {
+        id: "30",
+        title: "Noon Pill",
+        receiver_id: "r3",
+        caregiver_id: "c3",
+        receiver_fcm_token: "dead-token",
+      },
+      {
+        id: "31",
+        title: "Transient Pill",
+        receiver_id: "r4",
+        caregiver_id: "c4",
+        receiver_fcm_token: "ok-token",
+      },
+    ],
+    sendFcm: async (params) => {
+      if (params.fcmToken === "dead-token") {
+        throw new Error("FCM delivery failed (404:UNREGISTERED)");
+      }
+      throw new Error("FCM delivery failed (503:UNAVAILABLE)");
+    },
+    releaseFailedAlarm: async (id) => {
+      released.push(id);
+    },
+  });
+  const res = await handler(
+    new Request("http://localhost/trigger-alarms", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${VALID_SECRET}` },
+    }),
+  );
+  assertEquals(res.status, 200);
+  assertEquals(released, ["31"]);
 });
 
 Deno.test("trigger-alarms: prunes UNREGISTERED token WITHOUT retrying, retries transient failure with errorCode", async () => {

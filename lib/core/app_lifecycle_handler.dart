@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
+import '../modules/auth/controllers/auth_controller.dart';
 import '../modules/care_receiver/controllers/activity_controller.dart';
 import '../modules/care_receiver/controllers/carereceiver_dashboard_controller.dart';
 import '../modules/caregiver/controllers/caregiver_dashboard_controller.dart';
@@ -47,6 +48,9 @@ class AppLifecycleHandler extends WidgetsBindingObserver {
   }
 
   void _handleResume() {
+    if (Get.isRegistered<AuthController>()) {
+      unawaited(Get.find<AuthController>().checkActiveDeviceOnResume());
+    }
     unawaited(NotificationService.onAppResumed());
     ChatController.handleAppResumed();
     // Reconnect only disconnected/errored tracking broadcast channels (never tear down healthy ones).
@@ -81,6 +85,7 @@ class AppLifecycleHandler extends WidgetsBindingObserver {
     if (Get.isRegistered<CaregiverDashboardController>()) {
       final cg = Get.find<CaregiverDashboardController>();
       cg.pauseRealtimeChannels();
+      cg.onAppBackgrounded();
       final rid = cg.receiverId.value;
       if (rid.isNotEmpty && Get.isRegistered<LocationController>(tag: rid)) {
         Get.find<LocationController>(tag: rid).pausePolling();

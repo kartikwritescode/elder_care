@@ -50,7 +50,10 @@ class _ForgotPasswordEmailScreenState extends State<ForgotPasswordEmailScreen> {
                 end: Alignment.bottomCenter,
               ),
               image: DecorationImage(
-                image: AssetImage("assets/images/role2.png"),
+                image: ResizeImage(
+                  AssetImage("assets/images/role2.png"),
+                  width: 720,
+                ),
                 fit: BoxFit.cover,
                 opacity: 0.08,
               ),

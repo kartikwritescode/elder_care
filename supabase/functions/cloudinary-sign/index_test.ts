@@ -215,6 +215,27 @@ Deno.test("cloudinary-sign: returns 200 when deleting own folder asset or curren
   assertEquals(legacyRes.status, 200);
 });
 
+Deno.test("cloudinary-sign: blocks cross-user avatar delete even if spoofed in profile_image", async () => {
+  const handler = makeHandler({
+    getUserProfileImage: async () =>
+      `https://res.cloudinary.com/testcloud/image/upload/v1/elder_care/avatars/${OTHER_USER_ID}/victim.jpg`,
+  });
+  const res = await handler(
+    new Request("http://localhost/cloudinary-sign", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer valid-jwt",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        action: "delete",
+        public_id: `elder_care/avatars/${OTHER_USER_ID}/victim`,
+      }),
+    }),
+  );
+  assertEquals(res.status, 403);
+});
+
 Deno.test("cloudinary-sign: sweepExpiredSignBuckets evicts expired entries and keeps active ones", () => {
   signRateBuckets.clear();
   const now = 1_700_000_000_000;

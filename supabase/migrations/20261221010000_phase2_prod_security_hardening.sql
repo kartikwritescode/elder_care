@@ -350,6 +350,7 @@ DROP POLICY IF EXISTS "User can view chats they belong to" ON public.chats;
 DROP POLICY IF EXISTS "Users can create chats" ON public.chats;
 DROP POLICY IF EXISTS chats_insert ON public.chats;
 DROP POLICY IF EXISTS chats_select ON public.chats;
+DROP POLICY IF EXISTS chats_select_member ON public.chats;
 
 CREATE POLICY chats_select_member
   ON public.chats FOR SELECT TO authenticated
@@ -358,6 +359,7 @@ CREATE POLICY chats_select_member
 ALTER TABLE public.chat_members ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS chat_members_insert ON public.chat_members;
 DROP POLICY IF EXISTS chat_members_select ON public.chat_members;
+DROP POLICY IF EXISTS chat_members_select_member ON public.chat_members;
 
 CREATE POLICY chat_members_select_member
   ON public.chat_members FOR SELECT TO authenticated
@@ -370,6 +372,9 @@ DROP POLICY IF EXISTS "Chat members can view messages" ON public.messages;
 DROP POLICY IF EXISTS messages_insert ON public.messages;
 DROP POLICY IF EXISTS messages_select ON public.messages;
 DROP POLICY IF EXISTS messages_update ON public.messages;
+DROP POLICY IF EXISTS messages_select_member ON public.messages;
+DROP POLICY IF EXISTS messages_insert_sender_member ON public.messages;
+DROP POLICY IF EXISTS messages_update_member ON public.messages;
 
 CREATE POLICY messages_select_member
   ON public.messages FOR SELECT TO authenticated

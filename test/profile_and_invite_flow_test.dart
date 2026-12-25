@@ -275,7 +275,7 @@ void main() {
       expect(find.text('One-Time Invite Code'), findsNothing);
       expect(
         find.text(
-          'Could not generate invite code. Please check your internet and try again.',
+          'Unable to generate an invite code right now. Please try again in a moment.',
         ),
         findsOneWidget,
       );

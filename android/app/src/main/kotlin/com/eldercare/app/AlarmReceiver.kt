@@ -320,7 +320,7 @@ class AlarmReceiver : BroadcastReceiver() {
     }
 
     companion object {
-        const val ALARM_CHANNEL = "alarm_channel"
+        const val ALARM_CHANNEL = "alarm_channel_v2"
         const val ACTION_MARK_TAKEN = "com.eldercare.app.ACTION_MARK_TAKEN"
         const val ACTION_DISMISS_MED = "com.eldercare.app.ACTION_DISMISS_MED"
         const val ACTION_DISMISS_SOS = "com.eldercare.app.ACTION_DISMISS_SOS"

@@ -78,6 +78,9 @@ object GeofencePrefs {
     // Pending refreshed FCM token synced when network/auth is available
     private const val KEY_PENDING_FCM_TOKEN = "fcm_pending_token"
 
+    // Stable per-installation UUID v4 (preserved across logout & account switch)
+    private const val KEY_INSTALLATION_DEVICE_ID = "app_installation_device_id"
+
     private val pendingEventsLock = Any()
 
     @Volatile
@@ -299,6 +302,15 @@ object GeofencePrefs {
         )
     }
 
+    fun saveDeviceId(context: Context, deviceId: String) {
+        val trimmed = deviceId.trim()
+        if (trimmed.isEmpty()) return
+        prefs(context).edit().putString(KEY_INSTALLATION_DEVICE_ID, trimmed).apply()
+    }
+
+    fun getDeviceId(context: Context): String? =
+        prefs(context).getString(KEY_INSTALLATION_DEVICE_ID, null)?.takeIf { it.isNotBlank() }
+
     fun savePendingFcmToken(context: Context, token: String) {
         prefs(context).edit().putString(KEY_PENDING_FCM_TOKEN, token).apply()
     }
@@ -389,7 +401,13 @@ object GeofencePrefs {
     }
 
     fun clearAllOnLogout(context: Context) {
-        prefs(context).edit().clear().putBoolean(KEY_MIGRATED, true).commit()
+        val p = prefs(context)
+        val preservedDeviceId = p.getString(KEY_INSTALLATION_DEVICE_ID, null)
+        val editor = p.edit().clear().putBoolean(KEY_MIGRATED, true)
+        if (!preservedDeviceId.isNullOrBlank()) {
+            editor.putString(KEY_INSTALLATION_DEVICE_ID, preservedDeviceId)
+        }
+        editor.commit()
         try { MyFirebaseMessagingService.clearDedupState() } catch (_: Exception) {}
     }
 

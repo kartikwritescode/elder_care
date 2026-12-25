@@ -67,7 +67,7 @@ class AppUpdateService {
           .select()
           .eq('id', 'android')
           .maybeSingle()
-          .timeout(const Duration(seconds: 5));
+          .timeout(const Duration(seconds: 3));
 
       if (row == null) return false;
 

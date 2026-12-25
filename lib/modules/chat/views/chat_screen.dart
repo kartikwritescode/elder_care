@@ -413,6 +413,7 @@ Widget _chatBackground() {
       child: Image.asset(
         'assets/images/chat_bgg.png',
         fit: BoxFit.cover,
+        cacheWidth: 720,
       ),
     ),
   );

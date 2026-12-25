@@ -293,7 +293,10 @@ export async function sendFcmMessage(
   const baseRetryDelayMs = options?.retryDelayMs ?? 200;
 
   const isAlarmChannel =
-    channelId === "alarm_channel" || channelId === "missed_alarm_channel";
+    channelId === "alarm_channel_v2" ||
+    channelId === "missed_alarm_channel_v2" ||
+    channelId === "alarm_channel" ||
+    channelId === "missed_alarm_channel";
 
   const message: Record<string, unknown> = {
     token: fcmToken,

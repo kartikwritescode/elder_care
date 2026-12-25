@@ -166,7 +166,10 @@ class ChatController extends GetxController {
   }
 
   String _failedCacheKey(String chatId) {
-    final uid = supabase.auth.currentUser?.id;
+    String? uid;
+    try {
+      uid = supabase.auth.currentUser?.id;
+    } catch (_) {}
     if (uid != null && uid.isNotEmpty) {
       return CacheService.userKey(uid, 'failed_messages_$chatId');
     }
@@ -176,10 +179,16 @@ class ChatController extends GetxController {
   Future<void> clearFailedMessagesCache() async {
     final chatId = _chatId;
     if (chatId == null) return;
-    final uid = supabase.auth.currentUser?.id;
+    String? uid;
+    try {
+      uid = supabase.auth.currentUser?.id;
+    } catch (_) {}
     if (uid != null && uid.isNotEmpty) {
       await CacheService.instance.remove(
         CacheService.userKey(uid, 'failed_messages_$chatId'),
+      );
+      await CacheService.instance.remove(
+        CacheService.userKey(uid, 'failed_messages:$chatId'),
       );
     }
     await CacheService.instance.remove(

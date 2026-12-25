@@ -73,7 +73,8 @@ class CareLinkController extends GetxController {
             .from('users')
             .update({'care_id': candidate})
             .eq('id', userId)
-            .select('id');
+            .select('id')
+            .timeout(const Duration(seconds: 15));
         if ((updated as List).isEmpty) {
           AppLogger.warn(
             'CareLinkController',
@@ -126,6 +127,21 @@ class CareLinkController extends GetxController {
       );
       activeInvite.value = invite;
       return invite;
+    } on PostgrestException catch (e) {
+      if (kDebugMode) {
+        debugPrint('[CareLinkController] createInvite error: $e');
+      }
+      AppSnackbar.show(
+        'Error',
+        UserErrorMessages.friendlyError(
+          e,
+          fallback: 'Unable to generate an invite code right now. Please try again in a moment.',
+        ),
+        backgroundColor: Colors.red,
+        colorText: Colors.white,
+        snackPosition: SnackPosition.BOTTOM,
+      );
+      return null;
     } catch (e) {
       if (kDebugMode) {
         debugPrint('[CareLinkController] createInvite error: $e');
@@ -149,7 +165,9 @@ class CareLinkController extends GetxController {
   /// Receiver loads pending caregiver link approval requests.
   Future<void> fetchPendingConsents() async {
     try {
-      final res = await supabase.rpc('get_pending_care_link_consents');
+      final res = await supabase
+          .rpc('get_pending_care_link_consents')
+          .timeout(const Duration(seconds: 15));
       if (res is! List) {
         pendingConsents.clear();
         return;
@@ -182,7 +200,7 @@ class CareLinkController extends GetxController {
           'p_consent_id': consentId,
           'p_approve': approve,
         },
-      );
+      ).timeout(const Duration(seconds: 15));
       pendingConsents.removeWhere((c) => c.consentId == consentId);
       AppSnackbar.show(
         approve ? 'Approved' : 'Rejected',

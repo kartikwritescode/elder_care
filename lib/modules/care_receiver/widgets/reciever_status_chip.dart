@@ -59,6 +59,19 @@ class _ReceiverStatusChipsState extends State<ReceiverStatusChips>
     _ticker = null;
   }
 
+  Future<void> _handleRefresh() async {
+    if (isSyncing.value) return;
+    isSyncing.value = true;
+    try {
+      await controller.refreshQuickData();
+      debugPrint("⏱ Last sync updated: ${controller.lastDeviceSync}");
+    } finally {
+      if (mounted) {
+        isSyncing.value = false;
+      }
+    }
+  }
+
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
@@ -136,26 +149,10 @@ class _ReceiverStatusChipsState extends State<ReceiverStatusChips>
                       ? "Syncing status"
                       : "${_readableSyncLabel(lastSync, now.value)}. Double tap to refresh.",
                   excludeSemantics: true,
-                  onTap: isSyncing.value
-                      ? null
-                      : () async {
-                          isSyncing.value = true;
-                          await controller.refreshQuickData();
-                          debugPrint(
-                              "⏱ Last sync updated: ${controller.lastDeviceSync}");
-                          isSyncing.value = false;
-                        },
+                  onTap: isSyncing.value ? null : _handleRefresh,
                   child: InkWell(
                     borderRadius: BorderRadius.circular(20),
-                    onTap: isSyncing.value
-                        ? null
-                        : () async {
-                            isSyncing.value = true;
-                            await controller.refreshQuickData();
-                            debugPrint(
-                                "⏱ Last sync updated: ${controller.lastDeviceSync}");
-                            isSyncing.value = false;
-                          },
+                    onTap: isSyncing.value ? null : _handleRefresh,
                     child: _chip(
                       h,
                       icon: Icons.sync,

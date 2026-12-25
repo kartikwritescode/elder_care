@@ -68,6 +68,7 @@ class ReceiverStepsService {
     required String userId,
     required String dateKey,
     required int steps,
+    Duration timeout = const Duration(seconds: 10),
   }) async {
     final client = _supabase;
     if (client == null) return;
@@ -79,6 +80,6 @@ class ReceiverStepsService {
         'updated_at': DateTime.now().toUtc().toIso8601String(),
       },
       onConflict: 'user_id,date',
-    );
+    ).timeout(timeout);
   }
 }

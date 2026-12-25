@@ -109,7 +109,7 @@
 
         <meta-data
             android:name="com.google.firebase.messaging.default_notification_channel_id"
-            android:value="alarm_channel" />
+            android:value="alarm_channel_v2" />
 
         <!-- Alarm Service for persistent ringing -->
         <service

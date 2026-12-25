@@ -76,8 +76,8 @@ export const RECEIVER_ONLY_TYPES = new Set<string>([
   "alarm_dismissed",
   "alarm_missed",
   "location_alert",
-  "app_opened",
   "mood_update",
+  "app_opened",
   "task_completed",
 ]);
 
@@ -151,7 +151,7 @@ function selectChannelId(type: string): string {
   switch (type) {
     case "sos":
     case "alarm_missed":
-      return "alarm_channel";
+      return "alarm_channel_v2";
     case "chat":
       return "chat_channel";
     case "location_alert":
@@ -388,7 +388,11 @@ export function createSendFcmHandler(deps: SendFcmDeps) {
     const channelId = selectChannelId(validatedData.type);
 
     const buildOutboundData = (targetId: string): Record<string, string> => {
-      const outbound: Record<string, string> = { ...validatedData.data };
+      const outbound: Record<string, string> = {
+        ...validatedData.data,
+        // Server-bind target_user_id so Android verifies the push matches the signed-in account.
+        target_user_id: targetId,
+      };
       // Server-bind sender_id whenever present (never trust client-supplied sender_id).
       if ("sender_id" in outbound) {
         outbound.sender_id = caller!.id;
@@ -452,8 +456,10 @@ export function createSendFcmHandler(deps: SendFcmDeps) {
           });
         } catch (sendErr) {
           const info = extractFcmErrorInfo(sendErr);
-          if (info.isUnregistered && deps.pruneDeadToken) {
-            await deps.pruneDeadToken(receiverId, fcmToken).catch(() => {});
+          if (info.isUnregistered) {
+            if (deps.pruneDeadToken) {
+              await deps.pruneDeadToken(receiverId, fcmToken).catch(() => {});
+            }
             logStructured({
               fn: "send-fcm",
               event: "dead_token_pruned",
@@ -736,10 +742,19 @@ function createDefaultHandler() {
     },
     pruneDeadToken: async (userId: string, token: string) => {
       const supabase = getSupabaseAdmin();
-      const { error } = await supabase.rpc("prune_dead_fcm_token", {
+      let { error } = await supabase.rpc("prune_dead_fcm_token", {
         p_user_id: userId,
         p_token: token,
       });
+      // Backward-compatible conditional fallback if prune_dead_fcm_token RPC is not yet deployed.
+      if (error && (error.code === "PGRST202" || error.code === "42883")) {
+        const fallback = await supabase
+          .from("users")
+          .update({ fcm_token: null })
+          .eq("id", userId)
+          .eq("fcm_token", token);
+        error = fallback.error;
+      }
       if (error) {
         logStructured({
           fn: "send-fcm",

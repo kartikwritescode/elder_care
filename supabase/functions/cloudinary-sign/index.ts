@@ -135,6 +135,12 @@ function isOwnedAsset(
     return true;
   }
 
+  // Never allow the legacy URL fallback to delete assets inside another user's
+  // scoped avatar folder (closes cross-user delete IDOR via editable profile_image).
+  if (publicId.startsWith(`${AVATAR_FOLDER_PREFIX}/`)) {
+    return false;
+  }
+
   // Legacy migration rule: allow deleting the exact asset currently stored
   // on the caller's own profile_image column.
   const currentPublicId = extractPublicIdForCloud(profileImageUrl, cloudName);

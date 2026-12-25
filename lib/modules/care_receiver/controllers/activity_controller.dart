@@ -78,8 +78,10 @@ class ActivityController extends GetxController {
     if (syncToServer) {
       if (_lastSyncedAt == null ||
           now.difference(_lastSyncedAt!) >= minSyncInterval) {
-        _lastSyncedAt = now;
-        await _syncToSupabase(now);
+        final synced = await _syncToSupabase(now);
+        if (synced) {
+          _lastSyncedAt = now;
+        }
       }
     }
   }
@@ -91,7 +93,10 @@ class ActivityController extends GetxController {
           .from('user_locations')
           .select('last_activity_at')
           .eq('user_id', receiverId)
-          .maybeSingle();
+          .maybeSingle()
+          .timeout(const Duration(seconds: 10));
+
+      if (isClosed) return;
 
       if (res == null) {
         isOnline.value = false;
@@ -115,6 +120,7 @@ class ActivityController extends GetxController {
       _lastActivityAt = last;
       _recompute();
     } catch (_) {
+      if (isClosed) return;
       isOnline.value = false;
       lastSeenText.value = 'Offline';
     }
@@ -146,19 +152,22 @@ class ActivityController extends GetxController {
     }
   }
 
-  Future<void> _syncToSupabase(DateTime at) async {
+  Future<bool> _syncToSupabase(DateTime at) async {
     try {
       final user = supabase.auth.currentUser;
-      if (user == null) return;
+      if (user == null) return false;
       if (!ConsentService.hasActiveTrackingConsent(user.id) ||
           ConsentService.isSharingPaused(user.id)) {
-        return;
+        return false;
       }
 
       await supabase.from('user_locations').upsert({
         'user_id': user.id,
         'last_activity_at': at.toUtc().toIso8601String(),
-      }, onConflict: 'user_id');
-    } catch (_) {}
+      }, onConflict: 'user_id').timeout(const Duration(seconds: 10));
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 }

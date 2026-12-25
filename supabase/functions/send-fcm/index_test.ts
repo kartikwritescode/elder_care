@@ -272,9 +272,75 @@ Deno.test("send-fcm: sends sos as data-only with 300s TTL", async () => {
   assertEquals(capturedTtl, "300s");
 });
 
-Deno.test("send-fcm: batch receiverIds sends with dedup, binds sender_id & channel_id, prunes UNREGISTERED", async () => {
+Deno.test("send-fcm: uses alarm_channel_v2 for alarm_missed and returns 410 for UNREGISTERED token", async () => {
   resetRateLimitsForTesting();
-  const sentTargets: Array<{ token: string; senderId?: string; channelId?: string }> = [];
+  let capturedChannel: string | undefined;
+  let capturedTargetUserId: string | undefined;
+  const okHandler = makeHandler({
+    getCareLinkRelation: async () => ({
+      isCaregiverToReceiver: false,
+      isReceiverToCaregiver: true,
+    }),
+    sendFcm: async (params) => {
+      capturedChannel = params.channelId;
+      capturedTargetUserId = params.data.target_user_id;
+    },
+  });
+  const okRes = await okHandler(
+    new Request("http://localhost/send-fcm", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer valid-jwt",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        receiverId: TARGET_ID,
+        data: {
+          type: "alarm_missed",
+          alarm_id: "123",
+          target_user_id: "spoofed-target",
+        },
+        notification: { title: "Missed", body: "Dose missed" },
+      }),
+    }),
+  );
+  assertEquals(okRes.status, 200);
+  assertEquals(capturedChannel, "alarm_channel_v2");
+  assertEquals(capturedTargetUserId, TARGET_ID);
+
+  const staleHandler = makeHandler({
+    getCareLinkRelation: async () => ({
+      isCaregiverToReceiver: false,
+      isReceiverToCaregiver: true,
+    }),
+    sendFcm: async () => {
+      throw new Error("FCM delivery failed (404:UNREGISTERED)");
+    },
+  });
+  const staleRes = await staleHandler(
+    new Request("http://localhost/send-fcm", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer valid-jwt",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        receiverId: TARGET_ID,
+        data: { type: "alarm_missed", alarm_id: "123" },
+      }),
+    }),
+  );
+  assertEquals(staleRes.status, 410);
+});
+
+Deno.test("send-fcm: batch receiverIds sends with dedup, binds sender_id, target_user_id & channel_id, prunes UNREGISTERED", async () => {
+  resetRateLimitsForTesting();
+  const sentTargets: Array<{
+    token: string;
+    senderId?: string;
+    targetUserId?: string;
+    channelId?: string;
+  }> = [];
   const pruned: Array<{ userId: string; token: string }> = [];
   const handler = makeHandler({
     getCareLinkRelations: async (_caller, targets) => ({
@@ -302,6 +368,7 @@ Deno.test("send-fcm: batch receiverIds sends with dedup, binds sender_id & chann
       sentTargets.push({
         token: params.fcmToken,
         senderId: params.data.sender_id,
+        targetUserId: params.data.target_user_id,
         channelId: params.data.channel_id,
       });
     },
@@ -319,6 +386,7 @@ Deno.test("send-fcm: batch receiverIds sends with dedup, binds sender_id & chann
         data: {
           type: "location_alert",
           sender_id: "spoofed-sender",
+          target_user_id: "spoofed-target",
           title: "Left Safe Zone",
         },
       }),
@@ -332,6 +400,7 @@ Deno.test("send-fcm: batch receiverIds sends with dedup, binds sender_id & chann
   assertEquals(body.failedCount, 1);
   assertEquals(sentTargets.length, 1);
   assertEquals(sentTargets[0].senderId, CALLER_ID);
+  assertEquals(sentTargets[0].targetUserId, TARGET_ID);
   assertEquals(sentTargets[0].channelId, "update_channel");
   assertEquals(pruned, [{ userId: TARGET_ID_2, token: "tok-dead" }]);
 });

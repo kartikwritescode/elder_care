@@ -18,21 +18,21 @@ class DirectChatScreen extends StatefulWidget {
 }
 
 class _DirectChatScreenState extends State<DirectChatScreen> {
-  final RxBool _isActivated = false.obs;
+  bool _isActivated = false;
 
   @override
   Widget build(BuildContext context) {
-    if (Get.isRegistered<NavController>()) {
-      final nav = Get.find<NavController>();
-      if (nav.selectedIndex.value == 1) {
-        _isActivated.value = true;
-      }
-    } else {
-      _isActivated.value = true;
+    if (!Get.isRegistered<NavController>()) {
+      _isActivated = true;
     }
 
     return Obx(() {
-      if (!_isActivated.value) {
+      if (!_isActivated && Get.isRegistered<NavController>()) {
+        if (Get.find<NavController>().selectedIndex.value == 1) {
+          _isActivated = true;
+        }
+      }
+      if (!_isActivated) {
         return const SizedBox.shrink();
       }
 
@@ -232,7 +232,7 @@ class DirectChatResolverController extends GetxController {
       });
     } catch (e) {
       debugPrint("DirectChatResolverController.resolve error: $e");
-      if (gen == _resolveGeneration && chatId.value == null) {
+      if (gen == _resolveGeneration && !isClosed && chatId.value == null) {
         error.value = "Could not load chat. Please try again.";
       }
     } finally {

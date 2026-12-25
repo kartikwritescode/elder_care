@@ -97,27 +97,39 @@ class EditProfileController extends GetxController {
   // PICK IMAGE (ImagePicker — avoids file_picker CVE-2026-38093)
   // ---------------------------------------------------------
   Future<void> pickImage() async {
-    final picker = ImagePicker();
-    final picked = await picker.pickImage(
-      source: ImageSource.gallery,
-      maxWidth: 1024,
-      maxHeight: 1024,
-      imageQuality: 85,
-    );
+    try {
+      final picker = ImagePicker();
+      final picked = await picker.pickImage(
+        source: ImageSource.gallery,
+        maxWidth: 1024,
+        maxHeight: 1024,
+        imageQuality: 85,
+      );
 
-    if (picked != null && picked.path.isNotEmpty) {
-      final file = File(picked.path);
-      final validationError = CloudinaryService.validateImageFile(file);
-      if (validationError != null) {
+      if (isClosed) return;
+      if (picked != null && picked.path.isNotEmpty) {
+        final file = File(picked.path);
+        final validationError = CloudinaryService.validateImageFile(file);
+        if (validationError != null) {
+          AppSnackbar.show(
+            "Invalid Image",
+            validationError,
+            snackPosition: SnackPosition.BOTTOM,
+          );
+          return;
+        }
+        selectedImage.value = file;
+        imagePreview.value = file.path;
+      }
+    } catch (e) {
+      debugPrint("pickImage error: $e");
+      if (!isClosed) {
         AppSnackbar.show(
-          "Invalid Image",
-          validationError,
+          "Image Error",
+          "Could not open photo picker. Please check permissions and try again.",
           snackPosition: SnackPosition.BOTTOM,
         );
-        return;
       }
-      selectedImage.value = file;
-      imagePreview.value = file.path;
     }
   }
 
@@ -278,7 +290,9 @@ class EditProfileController extends GetxController {
         }
       }
 
-      Get.back();
+      if (!isClosed) {
+        Get.back();
+      }
       if (emailUpdateError != null) {
         AppSnackbar.show("Partial Update", emailUpdateError);
       } else if (emailChangeRequested) {

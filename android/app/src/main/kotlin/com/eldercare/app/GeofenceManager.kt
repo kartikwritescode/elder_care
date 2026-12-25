@@ -29,6 +29,16 @@ object GeofenceManager {
     private const val NOTIFICATION_RESPONSIVENESS_MS = 15_000 // Battery-friendly responsiveness
     private const val MIN_RADIUS_METERS = 50f
     private const val MAX_RADIUS_METERS = 10_000f
+    private const val REGISTER_DEDUP_WINDOW_MS = 2_000L
+
+    @Volatile
+    private var lastRegisteredKey: String? = null
+    @Volatile
+    private var lastRegisteredAtMs: Long = 0L
+    @Volatile
+    private var inFlightKey: String? = null
+    @Volatile
+    private var inFlightAtMs: Long = 0L
 
     const val STATUS_SUCCESS = "SUCCESS"
     const val STATUS_INVALID_CONFIG = "INVALID_CONFIG"
@@ -139,6 +149,31 @@ object GeofenceManager {
         }
 
         val clampedRadius = radiusMeters.coerceIn(MIN_RADIUS_METERS, MAX_RADIUS_METERS)
+        val regKey = "$geofenceId|$receiverId|$latitude|$longitude|$clampedRadius|$updatedAtMs"
+        val nowMs = System.currentTimeMillis()
+        val hasBgNow = hasBackgroundLocationPermission(appContext)
+        synchronized(this) {
+            if (inFlightKey == regKey && (nowMs - inFlightAtMs) in 0..REGISTER_DEDUP_WINDOW_MS) {
+                Log.d(TAG, "Skipping duplicate in-flight geofence registration")
+                onComplete?.invoke(
+                    if (hasBgNow) STATUS_SUCCESS else STATUS_MISSING_BACKGROUND_LOCATION,
+                    null
+                )
+                return
+            }
+            if (lastRegisteredKey == "$regKey|$hasBgNow" &&
+                (nowMs - lastRegisteredAtMs) in 0..REGISTER_DEDUP_WINDOW_MS
+            ) {
+                Log.d(TAG, "Skipping duplicate geofence registration within dedup window")
+                onComplete?.invoke(
+                    if (hasBgNow) STATUS_SUCCESS else STATUS_MISSING_BACKGROUND_LOCATION,
+                    null
+                )
+                return
+            }
+            inFlightKey = regKey
+            inFlightAtMs = nowMs
+        }
         val config = GeofenceConfig(
             geofenceId = geofenceId,
             receiverId = receiverId,
@@ -154,12 +189,18 @@ object GeofenceManager {
 
         if (!hasFineLocationPermission(appContext)) {
             Log.w(TAG, "ACCESS_FINE_LOCATION not granted; config saved for deferred registration.")
+            synchronized(this) {
+                if (inFlightKey == regKey) inFlightKey = null
+            }
             onComplete?.invoke(STATUS_MISSING_FINE_LOCATION, "Fine location permission required")
             return
         }
 
         if (!isLocationServicesEnabled(appContext)) {
             Log.w(TAG, "Location services disabled; config saved for deferred registration.")
+            synchronized(this) {
+                if (inFlightKey == regKey) inFlightKey = null
+            }
             onComplete?.invoke(STATUS_LOCATION_DISABLED, "Device location services are disabled")
             return
         }
@@ -202,6 +243,11 @@ object GeofenceManager {
                 client.addGeofences(request, pendingIntent)
                     .addOnSuccessListener {
                         val hasBg = hasBackgroundLocationPermission(appContext)
+                        synchronized(this) {
+                            if (inFlightKey == regKey) inFlightKey = null
+                            lastRegisteredKey = "$regKey|$hasBg"
+                            lastRegisteredAtMs = System.currentTimeMillis()
+                        }
                         Log.i(
                             TAG,
                             "Registered native geofence id=$geofenceId radius=${clampedRadius}m (hasBackground=$hasBg)"
@@ -216,10 +262,16 @@ object GeofenceManager {
                         }
                     }
                     .addOnFailureListener { e ->
+                        synchronized(this) {
+                            if (inFlightKey == regKey) inFlightKey = null
+                        }
                         Log.e(TAG, "Failed to register native geofence", e)
                         onComplete?.invoke(STATUS_PLAY_SERVICES_ERROR, e.message)
                     }
             } catch (sec: SecurityException) {
+                synchronized(this) {
+                    if (inFlightKey == regKey) inFlightKey = null
+                }
                 Log.e(TAG, "SecurityException adding geofence", sec)
                 onComplete?.invoke(STATUS_MISSING_FINE_LOCATION, sec.message)
             }
@@ -232,6 +284,12 @@ object GeofenceManager {
         val pendingIntent = getPendingIntent(appContext)
 
         GeofencePrefs.clearGeofenceConfig(appContext)
+        synchronized(this) {
+            lastRegisteredKey = null
+            lastRegisteredAtMs = 0L
+            inFlightKey = null
+            inFlightAtMs = 0L
+        }
 
         client.removeGeofences(pendingIntent)
             .addOnSuccessListener {
@@ -285,6 +343,12 @@ object GeofenceManager {
 
         HeartbeatWorker.cancel(appContext)
         GeofencePrefs.clearAllOnLogout(appContext)
+        synchronized(this) {
+            lastRegisteredKey = null
+            lastRegisteredAtMs = 0L
+            inFlightKey = null
+            inFlightAtMs = 0L
+        }
 
         client.removeGeofences(pendingIntent)
             .addOnSuccessListener {

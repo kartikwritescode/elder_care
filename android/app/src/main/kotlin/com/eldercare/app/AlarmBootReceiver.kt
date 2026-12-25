@@ -72,7 +72,7 @@ class AlarmBootReceiver : BroadcastReceiver() {
             try {
                 AlarmScheduler.rescheduleAll(appContext, isTimezoneChange = isTimezoneChange)
 
-                if (isUnlocked) {
+                if (isUnlocked && action != Intent.ACTION_LOCKED_BOOT_COMPLETED) {
                     GeofenceManager.restoreFromStorage(appContext)
 
                     val role = GeofencePrefs.getAuthRole(appContext)

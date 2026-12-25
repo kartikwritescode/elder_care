@@ -83,7 +83,8 @@ class ScheduleController extends GetxController {
       if (task.datetime == null) continue;
       if (!shouldAppearOnDay(task, startOfDay)) continue;
 
-      final parsed = DateTime.parse(task.datetime!).toLocal();
+      final parsed = DateTime.tryParse(task.datetime!)?.toLocal();
+      if (parsed == null) continue;
       // Project repeating tasks onto the selected day so sorting and isPast match the UI.
       final projectedTime = DateTime(
         startOfDay.year,

@@ -72,12 +72,19 @@ android {
 
     buildTypes {
         release {
-            val allowDebugSigning =
-                project.findProperty("allowDebugSigning")?.toString()?.toBoolean() == true &&
-                    System.getenv("CI")?.equals("true", ignoreCase = true) != true
+            val isBundleReleaseRequested = gradle.startParameter.taskNames.any {
+                it.contains("bundleRelease", ignoreCase = true)
+            }
             val isReleaseTaskRequested = gradle.startParameter.taskNames.any {
                 it.contains("release", ignoreCase = true)
             }
+            val requireReleaseSigning =
+                isBundleReleaseRequested ||
+                    project.findProperty("requireReleaseSigning")?.toString()?.toBoolean() == true ||
+                    System.getenv("CI")?.equals("true", ignoreCase = true) == true
+            val allowDebugSigning =
+                !requireReleaseSigning &&
+                    project.findProperty("allowDebugSigning")?.toString()?.toBoolean() == true
             signingConfig = if (hasReleaseSigning) {
                 signingConfigs.getByName("release")
             } else if (allowDebugSigning) {

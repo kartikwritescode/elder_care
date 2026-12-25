@@ -1096,7 +1096,8 @@ class ReceiverDashboardController extends GetxController {
     // Start hardware/permission services after releasing the loading spinner
     // so slow GPS fixes, OS prompts, or Health Connect never block the UI.
     if (hasUser && !isClosed) {
-      final uid = supabase.auth.currentUser!.id;
+      final uid = supabase.auth.currentUser?.id;
+      if (uid == null || uid.isEmpty) return;
       unawaited(ConsentService.hydrateFromRemote(uid));
       hasTrackingConsent.value = ConsentService.hasActiveTrackingConsent(uid);
       isSharingPaused.value = ConsentService.isSharingPaused(uid);
@@ -1213,7 +1214,7 @@ class ReceiverDashboardController extends GetxController {
         'updated_at': DateTime.now().toUtc().toIso8601String(),
       },
       onConflict: 'user_id',
-    );
+    ).timeout(_networkTimeout);
 
     // Record sync time ONLY after upsert succeeds so offline failures retry cleanly.
     lastDeviceSync = DateTime.now();
@@ -1236,7 +1237,8 @@ class ReceiverDashboardController extends GetxController {
         .from('device_status')
         .select('updated_at')
         .eq('user_id', user.id)
-        .maybeSingle();
+        .maybeSingle()
+        .timeout(_networkTimeout);
 
     if (res == null) {
       isDeviceConnected.value = false;
@@ -1449,7 +1451,7 @@ class ReceiverDashboardController extends GetxController {
           'updated_at': fixIso,
         },
         onConflict: 'user_id',
-      );
+      ).timeout(_networkTimeout);
 
       _lastDbLocationSync = now;
       _lastDbLatitude = lat;
@@ -2087,6 +2089,14 @@ class ReceiverDashboardController extends GetxController {
   
   // SOS
   
+  /// Formats the user-facing fallback message when SOS is tapped without an
+  /// active authenticated session.
+  @visibleForTesting
+  static String unauthenticatedSosMessage([String? emergencyNumber]) {
+    final number = emergencyNumber ?? AppConfig.emergencyNumber;
+    return 'Please sign in again. For immediate emergencies, call $number directly.';
+  }
+
   Future<void> _enqueueOfflineSos(String uid, Map<String, dynamic> entry) =>
       _sosCoordinator.enqueueOfflineSos(uid, entry);
 
@@ -2110,8 +2120,8 @@ class ReceiverDashboardController extends GetxController {
           lat: (item['lat'] as num?)?.toDouble(),
           lng: (item['lng'] as num?)?.toDouble(),
           message: item['message']?.toString() ?? 'Emergency SOS triggered (delayed sync)',
-        );
-        final caregiverIds = await _getCaregiverIds();
+        ).timeout(_networkTimeout);
+        final caregiverIds = await _getCaregiverIds().timeout(_networkTimeout);
         if (caregiverIds.isNotEmpty) {
           await _notifyAllCaregivers(
             caregiverIds: caregiverIds,
@@ -2163,7 +2173,20 @@ class ReceiverDashboardController extends GetxController {
 
   Future<void> sendSOS() async {
     final user = supabase.auth.currentUser;
-    if (user == null) return;
+    if (user == null) {
+      const failTitle = 'SOS Unavailable';
+      final failMsg = unauthenticatedSosMessage();
+      UserErrorMessages.announce(Get.context, '$failTitle. $failMsg');
+      AppSnackbar.show(
+        failTitle,
+        failMsg,
+        backgroundColor: Colors.red.shade700,
+        colorText: Colors.white,
+        snackPosition: SnackPosition.BOTTOM,
+        duration: const Duration(seconds: 6),
+      );
+      return;
+    }
     if (_isSendingSOS) {
       debugPrint("🚨 SOS already in progress, ignoring duplicate tap");
       return;
@@ -2227,13 +2250,13 @@ class ReceiverDashboardController extends GetxController {
         lat: lat,
         lng: lng,
         message: msg,
-      );
+      ).timeout(_networkTimeout);
 
       // Notify ALL linked caregivers and inspect truthful delivery outcome.
       int linkedCount = 0;
       int deliveredCount = 0;
       try {
-        final caregiverIds = await _getCaregiverIds();
+        final caregiverIds = await _getCaregiverIds().timeout(_networkTimeout);
         linkedCount = caregiverIds.length;
         if (caregiverIds.isNotEmpty) {
           final batch = await _notifyAllCaregiversBatch(
@@ -2351,7 +2374,8 @@ class ReceiverDashboardController extends GetxController {
         .eq('user_id', user.id)
         .order('updated_at', ascending: false)
         .limit(1)
-        .maybeSingle();
+        .maybeSingle()
+        .timeout(_networkTimeout);
 
     if (res != null && res['mood'] != null) {
       final parsedUpdated =
@@ -2502,7 +2526,8 @@ class ReceiverDashboardController extends GetxController {
     final rows = await supabase
         .from('care_links')
         .select('caregiver_id')
-        .eq('receiver_id', uid);
+        .eq('receiver_id', uid)
+        .timeout(_networkTimeout);
     final ids = <String>[];
     for (final row in rows) {
       final cid = row['caregiver_id']?.toString();

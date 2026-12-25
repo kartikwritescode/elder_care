@@ -7,6 +7,7 @@ import '../repositories/geofence_repository.dart';
 import 'adaptive_location_policy.dart';
 
 class LocationService {
+  static const Duration _dbTimeout = Duration(seconds: 15);
   final SupabaseClient _supabase = Supabase.instance.client;
   late final GeofenceRepository _geofenceRepo =
       GeofenceRepository(supabase: _supabase);
@@ -84,7 +85,7 @@ class LocationService {
         'longitude': loc.longitude,
         'last_activity_at': nowIso,
         'updated_at': fixIso,
-      }, onConflict: 'user_id');
+      }, onConflict: 'user_id').timeout(_dbTimeout);
 
       _log('[LocationService] Location updated (fix=$fixIso)');
     } catch (e) {
@@ -106,7 +107,8 @@ class LocationService {
         .from('user_locations')
         .select()
         .eq('user_id', linkedUserId)
-        .maybeSingle();
+        .maybeSingle()
+        .timeout(_dbTimeout);
 
     return res;
   }

@@ -13,15 +13,8 @@ import '../repositories/task_repository.dart';
 import 'alarm_sync_service.dart';
 import 'app_logger.dart';
 import 'cache_service.dart';
+import 'device_identity_service.dart';
 import 'native_alarm_service.dart';
-
-/// Top-level background message handler for FCM.
-/// Must be outside any class.
-@pragma('vm:entry-point')
-Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
-  debugPrint("📩 Background message received: ${message.messageId}");
-  // Note: Native side (MyFirebaseMessagingService.kt) also handles this.
-}
 
 class NotificationService {
   static final FirebaseMessaging _fcm = FirebaseMessaging.instance;
@@ -38,6 +31,9 @@ class NotificationService {
   static String? _lastScheduleSyncKey;
   static DateTime? _lastScheduleSyncAt;
   static final RxInt doseSummaryRefreshTick = 0.obs;
+  static const String alarmChannelId = 'alarm_channel_v2';
+  static const String alarmSilentChannelId = 'alarm_silent_channel_v2';
+  static const String missedAlarmChannelId = 'missed_alarm_channel_v2';
   static const Duration _syncDedupWindow = Duration(seconds: 10);
 
   /// Deduplicates burst `sync_schedules` pushes for the same task/timestamp.
@@ -209,8 +205,8 @@ class NotificationService {
       await requestPermissionIfNeeded();
     }
 
-    // 4. Register Background Handler
-    FirebaseMessaging.onBackgroundMessage(_firebaseMessagingBackgroundHandler);
+    // 4. Native MyFirebaseMessagingService.kt handles all background/terminated
+    // FCM payloads without spinning up a redundant second FlutterEngine on launch.
 
     // 5. Attach foreground & tap listeners (safe against duplicates).
     _ensureMessageListeners();
@@ -226,8 +222,8 @@ class NotificationService {
       }
     }
 
-    // 6. Sync Token with a single centralized refresh listener
-    await syncFcmToken();
+    // 6. Sync Token in the background so cold-start network delays never block runApp().
+    unawaited(syncFcmToken());
     _ensureTokenRefreshListener();
   }
 
@@ -280,22 +276,92 @@ class NotificationService {
     doseSummaryRefreshTick.value = 0;
   }
 
-  /// Clears the server-side FCM token for [userId] and rotates/deletes the
-  /// local FCM registration token so logged-out phones stop receiving pushes (F-002).
+  /// Returns true when a PostgREST error indicates the single-device migration
+  /// RPC or column is not yet deployed on the backend.
+  static bool isMissingSingleDeviceSchema(PostgrestException e) {
+    final code = e.code ?? '';
+    return code == 'PGRST202' ||
+        code == '42883' ||
+        code == 'PGRST204' ||
+        code == '42703';
+  }
+
+  /// Clears the server-side FCM token via the guarded `release_active_device_and_token`
+  /// RPC (with safe conditional legacy fallback when the RPC is absent) so a
+  /// logged-out or superseded device can never wipe another active device's token.
+  @visibleForTesting
+  static Future<bool> clearServerTokenWithAdapters({
+    required String userId,
+    required String deviceId,
+    required String? cachedToken,
+    required Future<dynamic> Function(String deviceId) releaseRpc,
+    required Future<void> Function(String userId, String expectedToken)
+        legacyConditionalClear,
+  }) async {
+    try {
+      await releaseRpc(deviceId);
+      return true;
+    } on PostgrestException catch (e) {
+      if (!isMissingSingleDeviceSchema(e)) {
+        rethrow;
+      }
+      if (cachedToken != null && cachedToken.isNotEmpty) {
+        await legacyConditionalClear(userId, cachedToken);
+        return true;
+      }
+      // Do NOT unconditionally null users.fcm_token when cachedToken is unknown.
+      return false;
+    }
+  }
+
+  /// Clears the server-side FCM token for [userId] (only when this device still
+  /// owns the active slot) and deletes the local FCM registration token so
+  /// logged-out phones stop receiving pushes (F-002).
   static Future<void> clearTokenOnLogout(String? userId) async {
     await cancelTokenRefreshListener();
     final effectiveUid =
         (userId != null && userId.isNotEmpty) ? userId : _supabase.auth.currentUser?.id;
     if (effectiveUid != null && effectiveUid.isNotEmpty) {
+      String? cachedToken;
       try {
-        final updated = await _supabase.from('users').update({
-          'fcm_token': null,
-          'updated_at': DateTime.now().toUtc().toIso8601String(),
-        }).eq('id', effectiveUid).select('id');
-        if ((updated as List).isEmpty) {
+        cachedToken = CacheService.instance
+            .get<String>(CacheService.userKey(effectiveUid, 'fcm_token'))
+            ?.data;
+      } catch (_) {}
+      try {
+        final deviceId = await DeviceIdentityService.getOrCreateDeviceId(
+          mirrorToNative: false,
+        );
+        final cleared = await clearServerTokenWithAdapters(
+          userId: effectiveUid,
+          deviceId: deviceId,
+          cachedToken: cachedToken,
+          releaseRpc: (id) => _supabase
+              .rpc('release_active_device_and_token', params: {'p_device_id': id})
+              .timeout(const Duration(seconds: 8)),
+          legacyConditionalClear: (uid, expectedToken) async {
+            final updated = await _supabase
+                .from('users')
+                .update({
+                  'fcm_token': null,
+                  'updated_at': DateTime.now().toUtc().toIso8601String(),
+                })
+                .eq('id', uid)
+                .eq('fcm_token', expectedToken)
+                .select('id')
+                .timeout(const Duration(seconds: 8));
+            if ((updated as List).isEmpty) {
+              AppLogger.warn(
+                'NotificationService',
+                'clearTokenOnLogout legacy clear updated 0 rows for uid=$uid (check RLS policy)',
+              );
+            }
+          },
+        );
+        if (!cleared) {
           AppLogger.warn(
             'NotificationService',
-            'clearTokenOnLogout updated 0 rows for uid=$effectiveUid (check RLS policy)',
+            'clearTokenOnLogout skipped server clear for uid=$effectiveUid (missing RPC & cached token)',
           );
         }
       } catch (e) {
@@ -453,7 +519,7 @@ class NotificationService {
     String channelName = 'General Notifications';
 
     if (type == 'sos' || type == 'alarm_trigger' || type == 'alarm_missed') {
-      channelId = 'alarm_channel';
+      channelId = alarmChannelId;
       channelName = 'Alarms';
     } else if (type == 'chat') {
       channelId = 'chat_channel';
@@ -531,7 +597,7 @@ class NotificationService {
       // without restarting the app process.
       _ensureMessageListeners();
       _ensureTokenRefreshListener();
-      final token = await _fcm.getToken();
+      final token = await _fcm.getToken().timeout(const Duration(seconds: 10));
       if (token != null && token.isNotEmpty) {
         await _saveTokenToDatabase(token, force: force);
       }
@@ -596,15 +662,41 @@ class NotificationService {
     }
 
     try {
-      final updated = await _supabase.from('users').update({
+      final deviceId = await DeviceIdentityService.getOrCreateDeviceId();
+      final payload = {
         'fcm_token': token,
         'updated_at': DateTime.now().toUtc().toIso8601String(),
-      }).eq('id', userId).select('id');
-      if ((updated as List).isEmpty) {
-        AppLogger.warn(
-          'NotificationService',
-          '_saveTokenToDatabase updated 0 rows for uid=$userId (check RLS policy)',
-        );
+      };
+      bool updated = false;
+      try {
+        final rows = await _supabase
+            .from('users')
+            .update(payload)
+            .eq('id', userId)
+            .eq('active_device_id', deviceId)
+            .select('id')
+            .timeout(const Duration(seconds: 10));
+        updated = (rows as List).isNotEmpty;
+      } on PostgrestException catch (e) {
+        if (!isMissingSingleDeviceSchema(e)) rethrow;
+        // Pre-migration fallback when active_device_id column is not yet live.
+        final rows = await _supabase
+            .from('users')
+            .update(payload)
+            .eq('id', userId)
+            .select('id')
+            .timeout(const Duration(seconds: 10));
+        updated = (rows as List).isNotEmpty;
+        if (!updated) {
+          AppLogger.warn(
+            'NotificationService',
+            '_saveTokenToDatabase fallback updated 0 rows for uid=$userId (check RLS policy)',
+          );
+        }
+      }
+
+      if (!updated) {
+        debugPrint("ℹ️ Skipped FCM token write: device is not active for $userId");
         return;
       }
       _sessionSyncedUserId = userId;

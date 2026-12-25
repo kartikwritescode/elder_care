@@ -14,6 +14,9 @@ class ConsentService {
       CacheService.userKey(userId, 'tracking_consent');
   static String _pausedKey(String userId) =>
       CacheService.userKey(userId, 'sharing_paused');
+  static String _pendingAuditKey(String userId) =>
+      CacheService.userKey(userId, 'pending_consent_audits');
+  static const int _maxPendingAudits = 20;
 
   static bool hasActiveTrackingConsent(String userId) {
     final cached = CacheService.instance.get<Map<String, dynamic>>(
@@ -141,21 +144,73 @@ class ConsentService {
     required bool granted,
     required String recordedAt,
   }) async {
+    final entry = {
+      'user_id': userId,
+      'purpose': purpose,
+      'notice_version': currentNoticeVersion,
+      'granted': granted,
+      'recorded_at': recordedAt,
+    };
     try {
-      await Supabase.instance.client.from('user_consents').insert({
-        'user_id': userId,
-        'purpose': purpose,
-        'notice_version': currentNoticeVersion,
-        'granted': granted,
-        'recorded_at': recordedAt,
-      });
+      await flushPendingAudits(userId);
+      await Supabase.instance.client.from('user_consents').insert(entry);
     } catch (e) {
-      // Non-fatal if migration 20261221030000 has not been applied yet,
-      // but always log so production audit-trail failures remain visible.
+      // Queue locally so offline consent/pause audit events sync later, and log
+      // so production audit-trail failures remain visible (migration 20261221030000).
+      await _enqueuePendingAudit(userId, entry);
       AppLogger.warn(
         'ConsentService',
-        'remote audit insert failed for purpose=$purpose: ${e.runtimeType}',
+        'remote audit insert failed for purpose=$purpose (queued locally): ${e.runtimeType}',
       );
     }
+  }
+
+  static Future<void> _enqueuePendingAudit(
+    String userId,
+    Map<String, dynamic> entry,
+  ) async {
+    try {
+      final cached = CacheService.instance.get<List<dynamic>>(
+        _pendingAuditKey(userId),
+      );
+      final queue = <Map<String, dynamic>>[];
+      if (cached != null) {
+        for (final item in cached.data) {
+          if (item is Map) queue.add(Map<String, dynamic>.from(item));
+        }
+      }
+      queue.add(entry);
+      if (queue.length > _maxPendingAudits) {
+        queue.removeRange(0, queue.length - _maxPendingAudits);
+      }
+      await CacheService.instance.set(_pendingAuditKey(userId), queue);
+    } catch (_) {}
+  }
+
+  /// Best-effort flush of queued offline consent/pause audit entries.
+  static Future<void> flushPendingAudits(String userId) async {
+    if (userId.isEmpty) return;
+    try {
+      final cached = CacheService.instance.get<List<dynamic>>(
+        _pendingAuditKey(userId),
+      );
+      if (cached == null || cached.data.isEmpty) return;
+      final remaining = <Map<String, dynamic>>[];
+      for (final raw in cached.data) {
+        if (raw is! Map) continue;
+        final item = Map<String, dynamic>.from(raw);
+        if (item['user_id'] != userId) continue;
+        try {
+          await Supabase.instance.client.from('user_consents').insert(item);
+        } catch (_) {
+          remaining.add(item);
+        }
+      }
+      if (remaining.isEmpty) {
+        await CacheService.instance.remove(_pendingAuditKey(userId));
+      } else {
+        await CacheService.instance.set(_pendingAuditKey(userId), remaining);
+      }
+    } catch (_) {}
   }
 }
