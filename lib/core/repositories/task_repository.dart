@@ -115,7 +115,7 @@ class TaskRepository {
 
       // 3. Persist first page to cache
       if (isDefaultPage) {
-        await _cache.set(key, list.map((t) => t.toMap()).toList());
+        await _cache.set(key, list.map((t) => t.toCacheMap()).toList());
       }
       return list;
     } catch (e) {
@@ -171,7 +171,7 @@ class TaskRepository {
             ? List<TaskModel>.from(currentCached!.data)
             : <TaskModel>[];
         updatedList.add(created);
-        await _cache.set(key, updatedList.map((t) => t.toMap()).toList());
+        await _cache.set(key, updatedList.map((t) => t.toCacheMap()).toList());
 
         return created;
       }
@@ -232,7 +232,7 @@ class TaskRepository {
           } else {
             list.add(updated);
           }
-          await _cache.set(key, list.map((t) => t.toMap()).toList());
+          await _cache.set(key, list.map((t) => t.toCacheMap()).toList());
         }
 
         return updated;
@@ -273,7 +273,7 @@ class TaskRepository {
       if (currentCached != null) {
         final list = List<TaskModel>.from(currentCached.data);
         list.removeWhere((t) => t.id == taskId);
-        await _cache.set(key, list.map((t) => t.toMap()).toList());
+        await _cache.set(key, list.map((t) => t.toCacheMap()).toList());
       }
       return true;
     } catch (e) {

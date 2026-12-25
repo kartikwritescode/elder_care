@@ -133,9 +133,17 @@ export function createTriggerAlarmsHandler(deps: TriggerAlarmsDeps) {
       }> = [];
 
       for (const alarm of scheduledAlarms) {
-        if (!alarm.receiver_fcm_token) continue;
-        const alarmTitle = alarm.title || "Alarm";
         const alarmId = String(alarm.id);
+        if (!alarm.receiver_fcm_token) {
+          logStructured({
+            fn: "trigger-alarms",
+            event: "due_alarm_missing_token",
+            level: "warn",
+            meta: { alarmId },
+          });
+          continue;
+        }
+        const alarmTitle = alarm.title || "Alarm";
         const scheduledMs = alarm.scheduled_for
           ? Date.parse(alarm.scheduled_for)
           : Date.now();
@@ -164,9 +172,17 @@ export function createTriggerAlarmsHandler(deps: TriggerAlarmsDeps) {
       }
 
       for (const alarm of missedAlarms) {
-        if (!alarm.caregiver_fcm_token) continue;
-        const alarmTitle = alarm.title || "Alarm";
         const alarmId = String(alarm.id);
+        if (!alarm.caregiver_fcm_token) {
+          logStructured({
+            fn: "trigger-alarms",
+            event: "missed_alarm_missing_token",
+            level: "warn",
+            meta: { alarmId },
+          });
+          continue;
+        }
+        const alarmTitle = alarm.title || "Alarm";
         dispatchTasks.push({
           id: alarmId,
           kind: "missed",
@@ -184,7 +200,7 @@ export function createTriggerAlarmsHandler(deps: TriggerAlarmsDeps) {
               receiver_id: alarm.caregiver_id ?? "",
               title: alarmTitle,
             },
-            channelId: "alarm_channel",
+            channelId: "alarm_channel_v2",
           }),
         });
       }
@@ -193,11 +209,25 @@ export function createTriggerAlarmsHandler(deps: TriggerAlarmsDeps) {
       const sentCount = results.filter((r) => r.status === "fulfilled").length;
       const failedCount = results.filter((r) => r.status === "rejected").length;
 
-      // Release failed alarms for retry so transient FCM outages don't drop meds.
+      // Release failed alarms for transient FCM outages only; skip permanent token
+      // errors (404:UNREGISTERED / 400:INVALID_ARGUMENT) so we never loop infinitely.
       if (deps.releaseFailedAlarm && failedCount > 0) {
         const retryOps: Promise<void>[] = [];
         results.forEach((r, idx) => {
           if (r.status === "rejected") {
+            const reasonMsg = r.reason instanceof Error ? r.reason.message : String(r.reason ?? "");
+            const isPermanentTokenErr =
+              reasonMsg.includes("404:UNREGISTERED") ||
+              reasonMsg.includes("400:INVALID_ARGUMENT");
+            if (isPermanentTokenErr) {
+              logStructured({
+                fn: "trigger-alarms",
+                event: "permanent_token_error_skip_retry",
+                level: "warn",
+                meta: { alarmId: dispatchTasks[idx].id, kind: dispatchTasks[idx].kind },
+              });
+              return;
+            }
             const task = dispatchTasks[idx];
             retryOps.push(
               deps.releaseFailedAlarm!(task.id, task.kind).catch((e) => {

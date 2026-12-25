@@ -187,7 +187,12 @@ function createDefaultHandler() {
         supabase.from("health_vitals").delete().eq("user_id", userId),
         supabase.from("sos_alerts").delete().eq("user_id", userId),
         supabase.from("geofences").delete().eq("receiver_id", userId),
+        supabase.from("geofences").update({ caregiver_id: null }).eq("caregiver_id", userId),
         supabase.from("alarm_instances").delete().eq("receiver_id", userId),
+        supabase.from("alarm_instances").update({ caregiver_id: null }).eq("caregiver_id", userId),
+        supabase.from("dose_logs").delete().eq("receiver_id", userId),
+        supabase.from("dose_logs").update({ caregiver_id: null }).eq("caregiver_id", userId),
+        supabase.from("device_alarm_health").delete().eq("user_id", userId),
         supabase.from("events").delete().eq("receiver_id", userId),
         supabase.from("tasks").delete().eq("receiver_id", userId),
         supabase.from("appointments").delete().eq("user_id", userId),
@@ -237,6 +242,7 @@ function createDefaultHandler() {
         {
           method: "DELETE",
           headers: { Authorization: `Basic ${auth}` },
+          signal: AbortSignal.timeout(10_000),
         },
       );
       if (!res.ok) {
@@ -259,7 +265,7 @@ function createDefaultHandler() {
         });
         const destroyRes = await fetch(
           `https://api.cloudinary.com/v1_1/${encodeURIComponent(cloudName)}/image/destroy`,
-          { method: "POST", body: form },
+          { method: "POST", body: form, signal: AbortSignal.timeout(10_000) },
         );
         if (!destroyRes.ok) {
           throw new Error(`Cloudinary legacy cleanup failed (${destroyRes.status})`);

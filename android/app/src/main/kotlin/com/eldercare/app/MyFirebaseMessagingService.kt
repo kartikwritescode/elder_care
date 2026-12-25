@@ -165,6 +165,7 @@ class MyFirebaseMessagingService : FlutterFirebaseMessagingService() {
                 }
             }
             "alarm_missed" -> {
+                if (!matchesOptionalTarget(data["target_user_id"] ?: data["receiver_id"], "alarm_missed")) return
                 val title = data["title"]?.trim()?.takeIf { it.isNotEmpty() } ?: "Missed Alarm"
                 val body = data["body"]?.trim()?.takeIf { it.isNotEmpty() }
                     ?: "The care receiver did not acknowledge alarm: $title"
@@ -173,6 +174,7 @@ class MyFirebaseMessagingService : FlutterFirebaseMessagingService() {
                 }
             }
             "alarm_snoozed", "alarm_dismissed", "task_completed" -> {
+                if (!matchesOptionalTarget(data["target_user_id"] ?: data["receiver_id"], type)) return
                 if (remoteMessage.notification == null && !isForeground()) {
                     val title = data["title"]?.trim()?.takeIf { it.isNotEmpty() } ?: "Medication Update"
                     val body = data["body"]?.trim()?.takeIf { it.isNotEmpty() } ?: "Dose status updated"
@@ -205,6 +207,7 @@ class MyFirebaseMessagingService : FlutterFirebaseMessagingService() {
                 GeofenceManager.remove(this)
             }
             "sos" -> {
+                if (!matchesOptionalTarget(data["target_user_id"] ?: data["receiver_id"], "sos")) return
                 val sosTitle = data["title"]?.trim()?.takeIf { it.isNotEmpty() }
                     ?: "EMERGENCY ALERT"
                 val receiverName = data["receiver_name"]?.trim()?.takeIf { it.isNotEmpty() }
@@ -218,6 +221,7 @@ class MyFirebaseMessagingService : FlutterFirebaseMessagingService() {
                 )
             }
             "chat" -> {
+                if (!matchesOptionalTarget(data["target_user_id"], "chat")) return
                 if (remoteMessage.notification == null && !isForeground()) {
                     val senderName = data["sender_name"]?.trim()?.takeIf { it.isNotEmpty() }
                         ?: data["title"]?.trim()?.takeIf { it.isNotEmpty() }
@@ -229,6 +233,7 @@ class MyFirebaseMessagingService : FlutterFirebaseMessagingService() {
                 }
             }
             "mood_update", "location_alert", "event_update" -> {
+                if (!matchesOptionalTarget(data["target_user_id"], type)) return
                 if (remoteMessage.notification == null && !isForeground()) {
                     val title = data["title"]?.trim()?.takeIf { it.isNotEmpty() } ?: "Update"
                     val body = data["body"]?.trim()?.takeIf { it.isNotEmpty() } ?: "Update detected"
@@ -236,6 +241,7 @@ class MyFirebaseMessagingService : FlutterFirebaseMessagingService() {
                 }
             }
             "task", "task_added", "task_deleted", "event", "event_added", "event_deleted", "app_opened", "general" -> {
+                if (!matchesOptionalTarget(data["target_user_id"], type)) return
                 if (remoteMessage.notification == null && !isForeground()) {
                     val title = data["title"]?.trim()?.takeIf { it.isNotEmpty() } ?: "ElderCare"
                     val body = data["body"]?.trim()?.takeIf { it.isNotEmpty() } ?: "You have a new notification"
@@ -245,14 +251,41 @@ class MyFirebaseMessagingService : FlutterFirebaseMessagingService() {
         }
     }
 
+    /**
+     * Strict guard for receiver-scoped commands (`sync_schedules`, `schedule_alarm`,
+     * `cancel_alarm`, `alarm_trigger`, `sync_geofence`, `remove_geofence`).
+     * Fails closed when either targetReceiverId or active signed-in user is missing.
+     */
     private fun matchesActiveUser(targetReceiverId: String?, cmd: String): Boolean {
-        if (targetReceiverId.isNullOrBlank()) return true
+        if (targetReceiverId.isNullOrBlank()) {
+            Log.w("FCM_DEBUG", "Ignoring $cmd: missing target receiver_id")
+            return false
+        }
         val activeUserId = GeofencePrefs.getAuthUserId(this)
         if (activeUserId.isNullOrBlank()) {
             Log.w("FCM_DEBUG", "Ignoring $cmd: no active signed-in user context")
             return false
         }
         if (targetReceiverId != activeUserId) {
+            Log.w("FCM_DEBUG", "Ignoring $cmd for non-active user")
+            return false
+        }
+        return true
+    }
+
+    /**
+     * Guard for user-facing alerts/notifications (`sos`, `alarm_missed`, `chat`, etc.).
+     * Always requires an active signed-in user so logged-out devices never leak alerts,
+     * and enforces target matching whenever `target_user_id` / `receiver_id` is present
+     * (compatible with legacy live `send-fcm` payloads that omit `target_user_id`).
+     */
+    private fun matchesOptionalTarget(targetUserId: String?, cmd: String): Boolean {
+        val activeUserId = GeofencePrefs.getAuthUserId(this)
+        if (activeUserId.isNullOrBlank()) {
+            Log.w("FCM_DEBUG", "Ignoring $cmd: no active signed-in user context")
+            return false
+        }
+        if (!targetUserId.isNullOrBlank() && targetUserId != activeUserId) {
             Log.w("FCM_DEBUG", "Ignoring $cmd for non-active user")
             return false
         }
@@ -433,11 +466,39 @@ class MyFirebaseMessagingService : FlutterFirebaseMessagingService() {
         auth: SupabaseAuthContext,
         token: String
     ) {
+        val deviceId = GeofencePrefs.getDeviceId(context)
+        val guardedUrl = buildFcmTokenPatchUrl(auth.supabaseUrl, auth.userId, deviceId)
+        val body = JSONObject().put("fcm_token", token).toString()
+
+        val (code, errorBody) = executeTokenPatch(guardedUrl, auth, body)
+        if (code in 200..299) {
+            GeofencePrefs.clearPendingFcmToken(context, token)
+            return
+        }
+
+        // Backward-compatible fallback ONLY when the active_device_id column has not
+        // been deployed to the live DB yet (PGRST204 / 42703).
+        if (!deviceId.isNullOrBlank() &&
+            code == 400 &&
+            (errorBody.contains("active_device_id") &&
+                (errorBody.contains("42703") || errorBody.contains("PGRST204") || errorBody.contains("does not exist")))
+        ) {
+            val legacyUrl = buildFcmTokenPatchUrl(auth.supabaseUrl, auth.userId, null)
+            val (legacyCode, _) = executeTokenPatch(legacyUrl, auth, body)
+            if (legacyCode in 200..299) {
+                GeofencePrefs.clearPendingFcmToken(context, token)
+            }
+        }
+    }
+
+    private fun executeTokenPatch(
+        targetUrl: String,
+        auth: SupabaseAuthContext,
+        body: String
+    ): Pair<Int, String> {
         var conn: HttpURLConnection? = null
-        try {
-            val url = URL("${auth.supabaseUrl}/rest/v1/users?id=eq.${auth.userId}")
-            val body = JSONObject().put("fcm_token", token).toString()
-            conn = (url.openConnection() as HttpURLConnection).apply {
+        return try {
+            conn = (URL(targetUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "PATCH"
                 connectTimeout = 5_000
                 readTimeout = 5_000
@@ -449,18 +510,50 @@ class MyFirebaseMessagingService : FlutterFirebaseMessagingService() {
                 OutputStreamWriter(outputStream, Charsets.UTF_8).use { it.write(body) }
             }
             val code = conn.responseCode
-            if (code in 200..299) {
-                GeofencePrefs.clearPendingFcmToken(context, token)
+            val errBody = if (code >= 400) {
+                try {
+                    conn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+                } catch (_: Exception) {
+                    ""
+                }
+            } else {
+                ""
             }
+            Pair(code, errBody)
         } catch (e: Exception) {
             Log.w("FCM_DEBUG", "Exception syncing refreshed FCM token; kept pending", e)
+            Pair(-1, "")
         } finally {
             conn?.disconnect()
         }
     }
 
     companion object {
-        const val ALARM_CHANNEL = "alarm_channel"
+        const val ALARM_CHANNEL = "alarm_channel_v2"
+        val LEGACY_CHANNEL_IDS = listOf(
+            "alarm_channel",
+            "missed_alarm_channel",
+            "alarm_silent_channel"
+        )
+
+        /**
+         * Builds the Supabase PostgREST PATCH URL for updating `users.fcm_token`.
+         * Appends `active_device_id=eq.<deviceId>` when available so a superseded
+         * device cannot overwrite the active device's push token.
+         */
+        internal fun buildFcmTokenPatchUrl(
+            supabaseUrl: String,
+            userId: String,
+            deviceId: String?
+        ): String {
+            val base = "${supabaseUrl.trimEnd('/')}/rest/v1/users?id=eq.$userId"
+            val trimmedDevice = deviceId?.trim()
+            return if (!trimmedDevice.isNullOrEmpty()) {
+                "$base&active_device_id=eq.$trimmedDevice"
+            } else {
+                base
+            }
+        }
         private const val SYNC_DEDUP_WINDOW_MS = 10_000L
         private val tokenSyncExecutor = Executors.newSingleThreadExecutor()
         @Volatile
@@ -588,6 +681,15 @@ class MyFirebaseMessagingService : FlutterFirebaseMessagingService() {
                     defaultChannel
                 )
             )
+            // Remove obsolete v1 alarm channels so in-place upgraders don't see
+            // duplicate entries or deliver notifications to old non-bypassDnd channels.
+            for (legacyId in LEGACY_CHANNEL_IDS) {
+                try {
+                    manager.deleteNotificationChannel(legacyId)
+                } catch (_: Exception) {
+                    // Best-effort cleanup; safe no-op if missing.
+                }
+            }
         }
     }
 }

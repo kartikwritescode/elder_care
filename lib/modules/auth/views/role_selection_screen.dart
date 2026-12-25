@@ -35,7 +35,10 @@ class _RoleSelectionViewState extends State<RoleSelectionView> {
           width: w,
           decoration: const BoxDecoration(
             image: DecorationImage(
-              image: AssetImage("assets/images/role2.png"),
+              image: ResizeImage(
+                AssetImage("assets/images/role2.png"),
+                width: 720,
+              ),
               fit: BoxFit.cover,
               opacity: 0.12,
             ),

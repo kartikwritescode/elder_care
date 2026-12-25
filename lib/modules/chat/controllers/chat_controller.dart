@@ -56,6 +56,12 @@ class ChatController extends GetxController {
         Get.find<NavController>().selectedIndex.value == 1;
     if (isTabVisible) {
       currentlyVisibleChatId = prev;
+      if (Get.isRegistered<ChatController>(tag: prev)) {
+        final ctrl = Get.find<ChatController>(tag: prev);
+        if (ctrl._channel == null) {
+          ctrl.resumeRealtime();
+        }
+      }
     }
   }
 
@@ -120,8 +126,14 @@ class ChatController extends GetxController {
     _setupNavListener();
   }
 
-  String _failedCacheKey(String chatId) =>
-      CacheService.userKey(chatId, 'failed_messages');
+  String _failedCacheKey(String chatId) {
+    String? uid;
+    try {
+      uid = supabase.auth.currentUser?.id;
+    } catch (_) {}
+    final scope = (uid != null && uid.isNotEmpty) ? uid : 'anonymous';
+    return CacheService.userKey(scope, 'failed_messages:$chatId');
+  }
 
   void _restoreFailedMessages(String chatId) {
     try {
@@ -401,7 +413,16 @@ class ChatController extends GetxController {
           }
         },
       )
-      ..subscribe();
+      ..subscribe((status, [error]) {
+        if (isClosed || _chatId != chatId) return;
+        if (status == RealtimeSubscribeStatus.channelError ||
+            status == RealtimeSubscribeStatus.timedOut ||
+            status == RealtimeSubscribeStatus.closed) {
+          debugPrint(
+            '⚠️ [ChatController] chat:$chatId status=$status err=$error',
+          );
+        }
+      });
   }
 
   /// Sends a message and returns `true` only if the DB insert succeeded.

@@ -10,6 +10,7 @@ import '../../../core/repositories/user_repository.dart';
 import '../../../core/services/alarm_sync_service.dart';
 import '../../../core/services/app_image_cache_manager.dart';
 import '../../../core/services/cache_service.dart';
+import '../../../core/services/device_identity_service.dart';
 import '../../../core/services/location_realtime_manager.dart';
 import '../../../core/services/native_alarm_service.dart';
 import '../../../core/services/native_geofence_service.dart';
@@ -76,6 +77,138 @@ class AuthController extends GetxController {
   bool _isLoggingIn = false;
   bool _isOAuthInFlight = false;
   bool _isUpdatingRole = false;
+  DateTime? _lastDeviceCheckAt;
+  static const Duration _deviceResumeCheckCooldown = Duration(seconds: 15);
+  static const String supersededDeviceMessage =
+      "Signed in on another device. Please log in again if this wasn't you.";
+
+  /// Returns `true` when [remoteActiveDeviceId] is present and does not match
+  /// [localDeviceId], indicating another physical device took over the account.
+  @visibleForTesting
+  static bool isSupersededByAnotherDevice({
+    required String? remoteActiveDeviceId,
+    required String localDeviceId,
+  }) {
+    final remote = remoteActiveDeviceId?.trim();
+    if (remote == null || remote.isEmpty) return false;
+    return remote.toLowerCase() != localDeviceId.trim().toLowerCase();
+  }
+
+  /// Claims the single active-device slot for [userId] on explicit login/signup
+  /// and best-effort revokes refresh tokens on any other devices.
+  Future<bool> claimActiveDeviceForLogin(
+    String userId, {
+    bool revokeOtherSessions = true,
+  }) async {
+    try {
+      final deviceId = await DeviceIdentityService.getOrCreateDeviceId();
+      await supabase
+          .rpc('claim_active_device', params: {'p_device_id': deviceId})
+          .timeout(const Duration(seconds: 10));
+
+      if (revokeOtherSessions) {
+        try {
+          await supabase.auth
+              .signOut(scope: SignOutScope.others)
+              .timeout(const Duration(seconds: 10));
+        } catch (e) {
+          if (kDebugMode) {
+            debugPrint('[AuthController] signOut(others) warning: $e');
+          }
+        }
+      }
+      return true;
+    } on PostgrestException catch (e) {
+      if (NotificationService.isMissingSingleDeviceSchema(e)) {
+        if (kDebugMode) {
+          debugPrint('[AuthController] claim_active_device RPC not deployed yet; skipping.');
+        }
+        return false;
+      }
+      if (kDebugMode) {
+        debugPrint('[AuthController] claim_active_device error: ${e.code}');
+      }
+      return false;
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint('[AuthController] claim_active_device warning: $e');
+      }
+      return false;
+    }
+  }
+
+  Future<void> _handleSupersededDevice(String userId) async {
+    if (_isLoggingOut || _isCleaningUpLogout) return;
+    _isLoggingOut = true;
+    try {
+      await performLogoutCleanup(userId: userId);
+      try {
+        await supabase.auth
+            .signOut(scope: SignOutScope.local)
+            .timeout(const Duration(seconds: 10));
+      } catch (e) {
+        if (kDebugMode) {
+          debugPrint('[AuthController] local signOut warning: $e');
+        }
+      }
+      Get.offAll(() => LoginScreen());
+      AppSnackbar.show(
+        'Session Ended',
+        supersededDeviceMessage,
+        snackPosition: SnackPosition.BOTTOM,
+        backgroundColor: Colors.red,
+        colorText: Colors.white,
+        duration: const Duration(seconds: 6),
+      );
+    } finally {
+      _isLoggingOut = false;
+    }
+  }
+
+  /// Checks on app resume whether another device has claimed this account.
+  /// Throttled to avoid redundant reads during rapid lifecycle transitions.
+  Future<void> checkActiveDeviceOnResume() async {
+    if (_isLoggingOut || _isCleaningUpLogout || isPasswordRecovery.value) return;
+    final currentUid = supabase.auth.currentUser?.id;
+    if (currentUid == null || currentUid.isEmpty) return;
+
+    final now = DateTime.now();
+    if (_lastDeviceCheckAt != null &&
+        now.difference(_lastDeviceCheckAt!) < _deviceResumeCheckCooldown) {
+      return;
+    }
+    _lastDeviceCheckAt = now;
+
+    try {
+      final localDeviceId = await DeviceIdentityService.getOrCreateDeviceId();
+      final row = await supabase
+          .from('users')
+          .select('active_device_id')
+          .eq('id', currentUid)
+          .maybeSingle()
+          .timeout(const Duration(seconds: 10));
+      if (row == null) return;
+      final remoteActiveDeviceId = row['active_device_id']?.toString();
+      if (remoteActiveDeviceId == null || remoteActiveDeviceId.trim().isEmpty) {
+        await claimActiveDeviceForLogin(currentUid, revokeOtherSessions: false);
+        return;
+      }
+      if (isSupersededByAnotherDevice(
+        remoteActiveDeviceId: remoteActiveDeviceId,
+        localDeviceId: localDeviceId,
+      )) {
+        await _handleSupersededDevice(currentUid);
+      }
+    } on PostgrestException catch (e) {
+      if (!NotificationService.isMissingSingleDeviceSchema(e) && kDebugMode) {
+        debugPrint('[AuthController] active device check failed: ${e.code}');
+      }
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint('[AuthController] active device resume warning: $e');
+      }
+    }
+  }
 
   static final RegExp _emailRegex =
       RegExp(r'^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$');
@@ -149,6 +282,22 @@ class AuthController extends GetxController {
     return _friendlyAuthError(error);
   }
 
+  /// Returns true when an error emitted by Supabase's auth state stream is a
+  /// transient background refresh / network failure rather than a user-facing
+  /// sign-in or PKCE failure.
+  @visibleForTesting
+  static bool isTransientAuthStreamError(Object error) {
+    if (error is AuthRetryableFetchException) return true;
+    final lower = error.toString().toLowerCase();
+    return lower.contains('upstream request timeout') ||
+        lower.contains('statuscode: 502') ||
+        lower.contains('statuscode: 503') ||
+        lower.contains('statuscode: 504') ||
+        lower.contains('socketexception') ||
+        lower.contains('failed host lookup') ||
+        lower.contains('timeoutexception');
+  }
+
   /// Installs a lightweight early listener right after `Supabase.initialize()`
   /// so cold-start OAuth deep-link errors are buffered instead of becoming
   /// unhandled stream exceptions before [AuthController] mounts.
@@ -160,7 +309,9 @@ class AuthController extends GetxController {
         if (kDebugMode) {
           debugPrint('[AuthController] Early auth stream error: $error');
         }
-        _pendingAuthStreamErrorMessage = friendlyAuthStreamError(error);
+        if (!isTransientAuthStreamError(error)) {
+          _pendingAuthStreamErrorMessage = friendlyAuthStreamError(error);
+        }
       },
     );
   }
@@ -171,8 +322,12 @@ class AuthController extends GetxController {
     if (kDebugMode) {
       debugPrint('[AuthController] Auth stream error: $error');
     }
+    final wasOAuthInFlight = _isOAuthInFlight;
     _isOAuthInFlight = false;
     isLoading.value = false;
+    if (isTransientAuthStreamError(error) && !wasOAuthInFlight) {
+      return;
+    }
     AppSnackbar.show(
       'Sign-In Error',
       friendlyAuthStreamError(error),
@@ -252,7 +407,7 @@ class AuthController extends GetxController {
         }
         try {
           await insertUserIfNew(session.user);
-          await fetchRoleAndNavigate(session.user.id);
+          await fetchRoleAndNavigate(session.user.id, claimDevice: true);
         } catch (e) {
           debugPrint("Error handling signedIn event: $e");
           AppSnackbar.show(
@@ -339,6 +494,9 @@ class AuthController extends GetxController {
       } catch (careIdErr) {
         debugPrint("Initial care_id assignment failed (will retry on navigation): $careIdErr");
       }
+
+      await claimActiveDeviceForLogin(response.user!.id);
+      unawaited(NotificationService.syncFcmToken(force: true));
 
       nameController.clear();
       emailController.clear();
@@ -480,7 +638,8 @@ class AuthController extends GetxController {
         .from('users')
         .select('id')
         .eq('id', authUser.id)
-        .maybeSingle();
+        .maybeSingle()
+        .timeout(const Duration(seconds: 15));
 
     if (existing == null) {
       await supabase.from('users').insert({
@@ -489,7 +648,7 @@ class AuthController extends GetxController {
         'full_name': authUser.userMetadata?['full_name'] ?? "Anonymous",
         'profile_image':
             authUser.userMetadata?['avatar_url'] ?? defaultAvatarUrl(authUser.id),
-      });
+      }).timeout(const Duration(seconds: 15));
 
       final careLinkController = Get.isRegistered<CareLinkController>()
           ? Get.find<CareLinkController>()
@@ -648,7 +807,9 @@ class AuthController extends GetxController {
 
       await performLogoutCleanup(userId: currentUid);
       try {
-        await supabase.auth.signOut().timeout(const Duration(seconds: 10));
+        await supabase.auth
+            .signOut(scope: SignOutScope.local)
+            .timeout(const Duration(seconds: 10));
       } catch (e) {
         debugPrint("signOut warning: $e");
       }
@@ -675,7 +836,9 @@ class AuthController extends GetxController {
     isLoading.value = true;
     try {
       final currentUid = supabase.auth.currentUser?.id ?? user.value?.id;
-      final response = await supabase.functions.invoke('delete-account');
+      final response = await supabase.functions
+          .invoke('delete-account')
+          .timeout(const Duration(seconds: 20));
 
       if (response.status < 200 || response.status >= 300) {
         AppSnackbar.show(
@@ -800,7 +963,7 @@ class AuthController extends GetxController {
       _isLoggingOut = true;
       try {
         await performLogoutCleanup(userId: response.user!.id);
-        await supabase.auth.signOut();
+        await supabase.auth.signOut(scope: SignOutScope.global);
       } finally {
         _isLoggingOut = false;
       }
@@ -867,16 +1030,48 @@ class AuthController extends GetxController {
   Future<void> fetchRoleAndNavigate(
     String userId, {
     bool forceRemote = false,
+    bool claimDevice = false,
   }) async {
     if (isPasswordRecovery.value) return;
 
     try {
-      final loadedUser = await userRepo.getUser(userId, forceRemote: forceRemote);
+      final loadedUser = await userRepo.getUser(
+        userId,
+        forceRemote: forceRemote || claimDevice,
+      );
 
       if (loadedUser == null) {
         throw "Could not retrieve user data.";
       }
 
+      final localDeviceId = await DeviceIdentityService.getOrCreateDeviceId();
+      if (claimDevice) {
+        final claimed = await claimActiveDeviceForLogin(userId);
+        if (claimed) {
+          loadedUser.activeDeviceId = localDeviceId;
+          await userRepo.cacheUser(loadedUser);
+        }
+        unawaited(NotificationService.syncFcmToken(force: true));
+      } else if (isSupersededByAnotherDevice(
+        remoteActiveDeviceId: loadedUser.activeDeviceId,
+        localDeviceId: localDeviceId,
+      )) {
+        await _handleSupersededDevice(userId);
+        return;
+      } else if (loadedUser.activeDeviceId == null ||
+          loadedUser.activeDeviceId!.trim().isEmpty) {
+        // Legacy account upgrade: bind current session without kicking others.
+        final claimed = await claimActiveDeviceForLogin(
+          userId,
+          revokeOtherSessions: false,
+        );
+        if (claimed) {
+          loadedUser.activeDeviceId = localDeviceId;
+          await userRepo.cacheUser(loadedUser);
+        }
+      }
+
+      final prevUid = user.value?.id;
       user.value = loadedUser;
 
       if (Get.isRegistered<CaregiverDashboardController>()) {
@@ -896,7 +1091,6 @@ class AuthController extends GetxController {
       if (Get.isRegistered<ProfileController>()) {
         Get.delete<ProfileController>(force: true);
       }
-      final prevUid = user.value?.id;
       if (prevUid != null && prevUid.isNotEmpty && prevUid != userId) {
         await NativeGeofenceService.clearOnLogout();
         LocationRealtimeManager.instance.clearAll();
@@ -921,7 +1115,8 @@ class AuthController extends GetxController {
           final links = await supabase
               .from('care_links')
               .select('receiver_id')
-              .eq('caregiver_id', userId);
+              .eq('caregiver_id', userId)
+              .timeout(const Duration(seconds: 15));
           isLinked = links.isNotEmpty;
           await CacheService.instance.set(linkKey, isLinked);
         } catch (_) {
@@ -942,6 +1137,7 @@ class AuthController extends GetxController {
               : Get.put(CareLinkController(), permanent: true);
           careId = await careLinkController.generateAndAssignCareId(userId);
           user.value?.careId = careId;
+          user.refresh();
         }
 
         bool isLinked = false;
@@ -949,7 +1145,8 @@ class AuthController extends GetxController {
           final links = await supabase
               .from('care_links')
               .select('caregiver_id')
-              .eq('receiver_id', userId);
+              .eq('receiver_id', userId)
+              .timeout(const Duration(seconds: 15));
           isLinked = links.isNotEmpty;
           await CacheService.instance.set(linkKey, isLinked);
         } catch (_) {

@@ -33,6 +33,7 @@ class FcmSendResult {
 }
 
 class FcmService {
+  static const Duration _timeout = Duration(seconds: 15);
   static final _supabase = Supabase.instance.client;
 
   /// Sends a native alarm command to the linked receiver device.
@@ -174,7 +175,7 @@ class FcmService {
           'data': data,
           if (notification != null) 'notification': notification,
         },
-      );
+      ).timeout(_timeout);
 
       if (response.status >= 200 && response.status < 300) {
         debugPrint("FCM sent to $receiverId (${data['type']})");

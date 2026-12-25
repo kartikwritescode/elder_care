@@ -50,7 +50,9 @@ class LinkedUsersController extends GetxController {
 
     Get.dialog(
       Center(
-        child: Material(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.symmetric(vertical: 16),
+          child: Material(
           color: Colors.transparent,
           child: Container(
             width: w * 0.85,
@@ -212,6 +214,7 @@ class LinkedUsersController extends GetxController {
               ],
             ),
           ),
+        ),
         ),
       ),
       barrierColor: Colors.black.withValues(alpha: 0.35),
@@ -391,12 +394,15 @@ class LinkedUsersController extends GetxController {
           : UserRepository(supabase: supabase);
       final freshList = await userRepo.getLinkedPartnerProfiles();
 
+      if (isClosed) return;
       linkedUsers.assignAll(freshList);
       await CacheService.instance.set(cacheKey, freshList.map((u) => u.toJson()).toList());
     } catch (e) {
       if (kDebugMode) debugPrint("fetchLinkedUsers warning (using cached data): $e");
     } finally {
-      isLoading.value = false;
+      if (!isClosed) {
+        isLoading.value = false;
+      }
     }
   }
 

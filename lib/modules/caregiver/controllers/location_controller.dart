@@ -465,13 +465,15 @@ class LocationController extends GetxController {
         }
         receiverLocation.value = candidate;
         if (data['updated_at'] != null) {
-          final raw = data['updated_at'] as String;
-          debugPrint("🕒 RAW updated_at from DB: $raw");
-          final localTime = AdaptiveLocationPolicy.parseServerTimestampToLocal(raw);
-          if (localTime != null) {
-            debugPrint("🕒 Parsed local time: $localTime");
-            lastUpdatedAt.value = localTime;
-            _updateTimeAgo();
+          final raw = data['updated_at']?.toString();
+          if (raw != null && raw.isNotEmpty) {
+            debugPrint("🕒 RAW updated_at from DB: $raw");
+            final localTime = AdaptiveLocationPolicy.parseServerTimestampToLocal(raw);
+            if (localTime != null) {
+              debugPrint("🕒 Parsed local time: $localTime");
+              lastUpdatedAt.value = localTime;
+              _updateTimeAgo();
+            }
           }
         }
 

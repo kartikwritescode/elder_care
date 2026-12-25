@@ -6,6 +6,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'adaptive_location_policy.dart';
 
 class LocationService {
+  static const Duration _dbTimeout = Duration(seconds: 15);
   final SupabaseClient _supabase = Supabase.instance.client;
   bool _isUpdatingLocation = false;
 
@@ -81,7 +82,7 @@ class LocationService {
         'longitude': loc.longitude,
         'last_activity_at': nowIso,
         'updated_at': fixIso,
-      }, onConflict: 'user_id');
+      }, onConflict: 'user_id').timeout(_dbTimeout);
 
       _log('[LocationService] Location updated (fix=$fixIso)');
     } catch (e) {
@@ -103,7 +104,8 @@ class LocationService {
         .from('user_locations')
         .select()
         .eq('user_id', linkedUserId)
-        .maybeSingle();
+        .maybeSingle()
+        .timeout(_dbTimeout);
 
     return res;
   }
@@ -122,7 +124,8 @@ class LocationService {
           .eq('receiver_id', receiverId)
           .order('updated_at', ascending: false)
           .limit(1)
-          .maybeSingle();
+          .maybeSingle()
+          .timeout(_dbTimeout);
 
       return res;
     } catch (e) {
@@ -157,7 +160,8 @@ class LocationService {
           'radius': clampedRadius,
           'updated_at': nowUtcIso,
         })
-            .eq('id', existing['id']);
+            .eq('id', existing['id'])
+            .timeout(_dbTimeout);
       } else {
         await _supabase.from('geofences').insert({
           'receiver_id': receiverId,
@@ -165,7 +169,7 @@ class LocationService {
           'longitude': lng,
           'radius': clampedRadius,
           'updated_at': nowUtcIso,
-        });
+        }).timeout(_dbTimeout);
       }
 
       _log('[LocationService] Geofence saved.');
@@ -183,7 +187,11 @@ class LocationService {
   Future<bool> removeGeofence(String receiverId) async {
     try {
       _log('[LocationService] Removing geofence...');
-      await _supabase.from('geofences').delete().eq('receiver_id', receiverId);
+      await _supabase
+          .from('geofences')
+          .delete()
+          .eq('receiver_id', receiverId)
+          .timeout(_dbTimeout);
       _log('[LocationService] Geofence removed.');
       return true;
     } catch (e) {

@@ -92,6 +92,15 @@ class NativeGeofenceService {
     });
   }
 
+  static Future<void> setDeviceId(String deviceId) async {
+    if (!isSupported || deviceId.trim().isEmpty) return;
+    try {
+      await _channel.invokeMethod('setDeviceId', {'deviceId': deviceId.trim()});
+    } catch (e) {
+      debugPrint('[NativeGeofenceService] setDeviceId error: $e');
+    }
+  }
+
   static Future<void> configureAuthContext({
     required String supabaseUrl,
     required String supabaseAnonKey,
@@ -100,6 +109,7 @@ class NativeGeofenceService {
     String? refreshToken,
     int? tokenExpiresAtMs,
     String? caregiverId,
+    String? deviceId,
   }) async {
     if (!isSupported) return;
     try {
@@ -111,6 +121,8 @@ class NativeGeofenceService {
         'refreshToken': refreshToken,
         'tokenExpiresAtMs': tokenExpiresAtMs ?? 0,
         'caregiverId': caregiverId,
+        if (deviceId != null && deviceId.trim().isNotEmpty)
+          'deviceId': deviceId.trim(),
       });
     } catch (e) {
       debugPrint('[NativeGeofenceService] configureAuthContext error: $e');

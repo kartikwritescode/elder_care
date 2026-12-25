@@ -46,7 +46,7 @@ class AlarmBootReceiver : BroadcastReceiver() {
                 true
             }
 
-            if (isUnlocked) {
+            if (isUnlocked && action != Intent.ACTION_LOCKED_BOOT_COMPLETED) {
                 GeofenceManager.restoreFromStorage(context)
                 AlarmSyncHelper.flushOutboxAsync(context)
             }

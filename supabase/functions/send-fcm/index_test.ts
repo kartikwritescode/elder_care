@@ -268,3 +268,114 @@ Deno.test("send-fcm: sends sos as data-only with 300s TTL", async () => {
   assertEquals(capturedNotification, undefined);
   assertEquals(capturedTtl, "300s");
 });
+
+Deno.test("send-fcm: uses alarm_channel_v2 for alarm_missed and returns 410 for UNREGISTERED token", async () => {
+  let capturedChannel: string | undefined;
+  const okHandler = makeHandler({
+    getCareLinkRelation: async () => ({
+      isCaregiverToReceiver: false,
+      isReceiverToCaregiver: true,
+    }),
+    sendFcm: async (params) => {
+      capturedChannel = params.channelId;
+    },
+  });
+  const okRes = await okHandler(
+    new Request("http://localhost/send-fcm", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer valid-jwt",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        receiverId: TARGET_ID,
+        data: { type: "alarm_missed", alarm_id: "123" },
+        notification: { title: "Missed", body: "Dose missed" },
+      }),
+    }),
+  );
+  assertEquals(okRes.status, 200);
+  assertEquals(capturedChannel, "alarm_channel_v2");
+
+  const staleHandler = makeHandler({
+    getCareLinkRelation: async () => ({
+      isCaregiverToReceiver: false,
+      isReceiverToCaregiver: true,
+    }),
+    sendFcm: async () => {
+      throw new Error("FCM delivery failed (404:UNREGISTERED)");
+    },
+  });
+  const staleRes = await staleHandler(
+    new Request("http://localhost/send-fcm", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer valid-jwt",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        receiverId: TARGET_ID,
+        data: { type: "alarm_missed", alarm_id: "123" },
+      }),
+    }),
+  );
+  assertEquals(staleRes.status, 410);
+});
+
+Deno.test("send-fcm: blocks caregiver from spoofing location_alert/mood_update and clears stale token on 410", async () => {
+  const spoofHandler = makeHandler({
+    getCareLinkRelation: async () => ({
+      isCaregiverToReceiver: true,
+      isReceiverToCaregiver: false,
+    }),
+  });
+  for (const t of ["location_alert", "mood_update", "app_opened", "task_completed"]) {
+    const res = await spoofHandler(
+      new Request("http://localhost/send-fcm", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer valid-jwt",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          receiverId: TARGET_ID,
+          data: { type: t, title: "Spoof" },
+        }),
+      }),
+    );
+    assertEquals(res.status, 403);
+  }
+
+  let clearedTarget = "";
+  let clearedToken = "";
+  const clearHandler = makeHandler({
+    getCareLinkRelation: async () => ({
+      isCaregiverToReceiver: false,
+      isReceiverToCaregiver: true,
+    }),
+    getRecipientFcmToken: async () => "stale-tok-123",
+    clearStaleFcmToken: async (targetId, token) => {
+      clearedTarget = targetId;
+      clearedToken = token;
+    },
+    sendFcm: async () => {
+      throw new Error("FCM delivery failed (404:UNREGISTERED)");
+    },
+  });
+  const res = await clearHandler(
+    new Request("http://localhost/send-fcm", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer valid-jwt",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        receiverId: TARGET_ID,
+        data: { type: "mood_update", title: "Mood" },
+      }),
+    }),
+  );
+  assertEquals(res.status, 410);
+  assertEquals(clearedTarget, TARGET_ID);
+  assertEquals(clearedToken, "stale-tok-123");
+});

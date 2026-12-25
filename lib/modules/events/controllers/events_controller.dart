@@ -82,6 +82,7 @@ class EventsController extends GetxController {
 
   /// Resets all user-scoped state (invoked on logout since EventsController is permanent).
   void resetState() {
+    _loadGeneration++;
     events.clear();
     clearForm();
     currentReceiverId = null;

@@ -69,8 +69,8 @@ class _FakeEventRepo extends EventRepository {
 class _FakeCaregiverDashboardController extends CaregiverDashboardController {
   int fetchMoodCalls = 0;
 
-  // ignore: must_call_super
   @override
+  // ignore: must_call_super
   void onInit() {
     // Skip Supabase auth/FCM init in unit tests.
   }

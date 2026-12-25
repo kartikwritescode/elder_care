@@ -304,6 +304,13 @@ class MainActivity : FlutterFragmentActivity() {
 
         gfChannel.setMethodCallHandler { call, result ->
             when (call.method) {
+                "setDeviceId" -> {
+                    val deviceId = call.argument<String>("deviceId")
+                    if (!deviceId.isNullOrBlank()) {
+                        GeofencePrefs.saveDeviceId(this, deviceId)
+                    }
+                    result.success(null)
+                }
                 "configureAuthContext" -> {
                     val supabaseUrl = call.argument<String>("supabaseUrl")
                     val supabaseAnonKey = call.argument<String>("supabaseAnonKey")
@@ -312,6 +319,7 @@ class MainActivity : FlutterFragmentActivity() {
                     val refreshToken = call.argument<String>("refreshToken")
                     val tokenExpiresAtMs = call.argument<Number>("tokenExpiresAtMs")?.toLong() ?: 0L
                     val caregiverId = call.argument<String>("caregiverId")
+                    val deviceId = call.argument<String>("deviceId")
 
                     if (supabaseUrl.isNullOrBlank() ||
                         supabaseAnonKey.isNullOrBlank() ||
@@ -320,6 +328,10 @@ class MainActivity : FlutterFragmentActivity() {
                     ) {
                         result.error("INVALID_ARGUMENTS", "Missing auth context parameters", null)
                         return@setMethodCallHandler
+                    }
+
+                    if (!deviceId.isNullOrBlank()) {
+                        GeofencePrefs.saveDeviceId(this, deviceId)
                     }
 
                     GeofencePrefs.saveAuthContext(
@@ -545,7 +557,7 @@ class MainActivity : FlutterFragmentActivity() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val builder = NotificationCompat.Builder(this, "alarm_channel")
+        val builder = NotificationCompat.Builder(this, MyFirebaseMessagingService.ALARM_CHANNEL)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(safeTitle)
             .setContentText(if (isSos) "EMERGENCY - Tap to Respond" else "Time for your task")

@@ -308,7 +308,7 @@ class _CaregiverDashboardState extends State<CaregiverDashboard> {
                 child: ValueListenableBuilder<bool>(
                   valueListenable: _isScrolled,
                   builder: (_, scrolled, __) => AnimatedOpacity(
-                    opacity: scrolled ? 1.0 : 0.0,
+                    opacity: scrolled ? 1.0 : 0.72,
                     duration: const Duration(milliseconds: 180),
                     child: DecoratedBox(
                       decoration: BoxDecoration(

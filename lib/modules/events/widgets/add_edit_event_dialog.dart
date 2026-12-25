@@ -201,7 +201,7 @@ class _AddEditEventDialogState extends State<AddEditEventDialog> {
                   ),
                   child: DropdownButtonHideUnderline(
                     child: DropdownButtonFormField<String>(
-                      value: widget.controller.category.value,
+                      initialValue: widget.controller.category.value,
                       isExpanded: true,
                       icon: const Icon(Icons.keyboard_arrow_down),
                       dropdownColor: Colors.white,

@@ -34,27 +34,27 @@ class HelpSupportController extends GetxController {
       FAQItem(
         id: 'create_account',
         question: 'How do I create an account?',
-        shortAnswer: 'Open Sign Up, enter your details and verify your email.',
+        shortAnswer: 'Open Sign Up, enter your details, and follow the prompt to verify your email if required.',
         longAnswer:
         'To create an account in ElderCare:\n\n'
             '1. From the Login screen tap "Sign Up".\n'
-            '2. Fill in your name, a valid email, and a strong password.\n'
-            '3. Agree to the Terms & Policies and submit.\n'
+            '2. Fill in your name, a valid email, and a strong password (at least 8 characters).\n'
+            '3. Submit the form.\n'
             '4. Check your email for a verification link (if enabled) and verify your address.\n\n'
-            'If you don’t receive an email, check your spam folder or tap "Resend verification" from the login screen.',
+            'If you don’t receive an email, check your spam folder or contact Support.',
       ),
       FAQItem(
         id: 'link_users',
         question: 'How do I link a caregiver / care receiver?',
         shortAnswer:
-        'From Profile → Manage Connections → Enter Care ID and send request.',
+        'From Profile → My Caregivers / Manage Care Receivers, use a One-Time Invite Code.',
         longAnswer:
         'Steps to link:\n\n'
-            '1. Open Profile and select "Manage Connections".\n'
-            '2. Tap "Link new person" and enter their Care ID.\n'
-            '3. Send the link request — the other user must approve it.\n'
-            '4. Once approved, you will see the linked user under "Connections".\n\n'
-            'Troubleshooting: Ensure both users are on a stable internet connection, using the latest app version, and that the Care ID is entered exactly.',
+            '1. On the care receiver phone, open Profile → My Caregivers and generate a One-Time Invite Code.\n'
+            '2. On the caregiver phone, open Profile → Manage Care Receivers and enter that invite code.\n'
+            '3. The care receiver approves the request in My Caregivers.\n'
+            '4. Once approved, both accounts appear under their linked users list.\n\n'
+            'Troubleshooting: Invite codes expire quickly — generate a new code if expired, and ensure both phones have an internet connection.',
       ),
       FAQItem(
         id: 'notifications',
@@ -63,10 +63,10 @@ class HelpSupportController extends GetxController {
         longAnswer:
         'Fix steps:\n\n'
             '1. Open your device Settings → Apps → ElderCare → Notifications and enable notifications.\n'
-            '2. Disable battery optimization for ElderCare (so background services are not killed).\n'
-            '3. Ensure the user/device is not in DND mode.\n'
-            '4. In-app: open Profile → Settings → Notifications and verify toggles.\n'
-            '5. If still not working, reinstall the app and contact Support with device details.',
+            '2. Disable battery optimization for ElderCare (so background alarms and alerts are not killed).\n'
+            '3. Ensure your alarm volume is turned up and check Do Not Disturb settings.\n'
+            '4. Allow "Alarms & reminders" permission so medication reminders ring on time.\n'
+            '5. If still not working, reopen the app while online and contact Support with your device model.',
       ),
       FAQItem(
         id: 'location',

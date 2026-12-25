@@ -38,6 +38,12 @@ class PoliciesScreen extends StatelessWidget {
         backgroundColor: Colors.transparent,
         elevation: 0,
         foregroundColor: Colors.black87,
+        systemOverlayStyle: const SystemUiOverlayStyle(
+          statusBarColor: Colors.transparent,
+          statusBarIconBrightness: Brightness.dark,
+          statusBarBrightness: Brightness.light,
+          systemNavigationBarIconBrightness: Brightness.dark,
+        ),
         leading: IconButton(onPressed: () => Get.back(), icon: const Icon(Icons.arrow_back)),
       ),
       body: Container(

@@ -11,7 +11,6 @@ import 'package:permission_handler/permission_handler.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../../app/utils/app_snackbar.dart';
-import '../../../app/utils/constants.dart';
 import '../../../app/utils/user_error_messages.dart';
 import '../../../core/config/app_config.dart';
 import '../../../core/models/task_model.dart';
@@ -339,8 +338,8 @@ class ReceiverDashboardController extends GetxController {
         : DateTime.now().add(const Duration(hours: 1)).millisecondsSinceEpoch;
 
     await NativeGeofenceService.configureAuthContext(
-      supabaseUrl: constants.supabaseUrl,
-      supabaseAnonKey: constants.supabaseKey,
+      supabaseUrl: AppConfig.supabaseUrl,
+      supabaseAnonKey: AppConfig.supabaseAnonKey,
       userId: user.id,
       accessToken: session.accessToken,
       refreshToken: session.refreshToken,
@@ -881,7 +880,8 @@ class ReceiverDashboardController extends GetxController {
     // Start hardware/permission services after releasing the loading spinner
     // so slow GPS fixes, OS prompts, or Health Connect never block the UI.
     if (hasUser && !isClosed) {
-      final uid = supabase.auth.currentUser!.id;
+      final uid = supabase.auth.currentUser?.id;
+      if (uid == null || uid.isEmpty) return;
       hasTrackingConsent.value = ConsentService.hasActiveTrackingConsent(uid);
       isSharingPaused.value = ConsentService.isSharingPaused(uid);
 
@@ -984,7 +984,7 @@ class ReceiverDashboardController extends GetxController {
         'updated_at': DateTime.now().toUtc().toIso8601String(),
       },
       onConflict: 'user_id',
-    );
+    ).timeout(_networkTimeout);
 
     // Record sync time ONLY after upsert succeeds so offline failures retry cleanly.
     lastDeviceSync = DateTime.now();
@@ -1004,7 +1004,8 @@ class ReceiverDashboardController extends GetxController {
         .from('device_status')
         .select('updated_at')
         .eq('user_id', user.id)
-        .maybeSingle();
+        .maybeSingle()
+        .timeout(_networkTimeout);
 
     if (res == null) {
       isDeviceConnected.value = false;
@@ -1217,7 +1218,7 @@ class ReceiverDashboardController extends GetxController {
           'updated_at': fixIso,
         },
         onConflict: 'user_id',
-      );
+      ).timeout(_networkTimeout);
 
       _lastDbLocationSync = now;
       _lastDbLatitude = lat;
@@ -1853,9 +1854,30 @@ class ReceiverDashboardController extends GetxController {
   
   // SOS
   
+  /// Formats the user-facing fallback message when SOS is tapped without an
+  /// active authenticated session.
+  @visibleForTesting
+  static String unauthenticatedSosMessage([String? emergencyNumber]) {
+    final number = emergencyNumber ?? AppConfig.emergencyNumber;
+    return 'Please sign in again. For immediate emergencies, call $number directly.';
+  }
+
   Future<void> sendSOS() async {
     final user = supabase.auth.currentUser;
-    if (user == null) return;
+    if (user == null) {
+      const failTitle = 'SOS Unavailable';
+      final failMsg = unauthenticatedSosMessage();
+      UserErrorMessages.announce(Get.context, '$failTitle. $failMsg');
+      AppSnackbar.show(
+        failTitle,
+        failMsg,
+        backgroundColor: Colors.red.shade700,
+        colorText: Colors.white,
+        snackPosition: SnackPosition.BOTTOM,
+        duration: const Duration(seconds: 6),
+      );
+      return;
+    }
     if (_isSendingSOS) {
       debugPrint("🚨 SOS already in progress, ignoring duplicate tap");
       return;
@@ -1910,12 +1932,16 @@ class ReceiverDashboardController extends GetxController {
             'handled': false,
           })
           .select('id')
-          .single();
+          .single()
+          .timeout(_networkTimeout);
       final sosAlertId = insertedRow['id']?.toString() ?? '';
 
       // Notify ALL linked caregivers separately so FCM failure doesn't falsely report DB insert failure.
+      int caregiverCount = 0;
+      bool pushDelivered = false;
       try {
-        final caregiverIds = await _getCaregiverIds();
+        final caregiverIds = await _getCaregiverIds().timeout(_networkTimeout);
+        caregiverCount = caregiverIds.length;
         if (caregiverIds.isNotEmpty) {
           final senderName = userName.value.trim();
           final alertTitle = senderName.isNotEmpty
@@ -1927,7 +1953,7 @@ class ReceiverDashboardController extends GetxController {
                   ? '$subject triggered an SOS alert (using cached location).'
                   : '$subject has triggered an SOS alert!')
               : '$subject triggered an SOS alert (location unavailable).';
-          await _notifyAllCaregivers(
+          pushDelivered = await _notifyAllCaregivers(
             caregiverIds: caregiverIds,
             title: alertTitle,
             body: alertBody,
@@ -1947,12 +1973,25 @@ class ReceiverDashboardController extends GetxController {
         Get.find<ActivityController>().markActive(syncToServer: false);
       }
 
-      final sosMessage = hasLocation
-          ? "Alert sent to caregiver(s). For immediate emergencies, call ${AppConfig.emergencyNumber}."
-          : "Alert sent (GPS unavailable). For immediate emergencies, call ${AppConfig.emergencyNumber}.";
-      UserErrorMessages.announce(Get.context, 'SOS Request Sent. $sosMessage');
+      final String sosTitle;
+      final String sosMessage;
+      if (caregiverCount == 0) {
+        sosTitle = "SOS Saved — No Caregiver Linked";
+        sosMessage =
+            "Saved, but no caregiver is linked to receive alerts. Call ${AppConfig.emergencyNumber} immediately.";
+      } else if (!pushDelivered) {
+        sosTitle = "SOS Saved — Alert Delivery Issue";
+        sosMessage =
+            "Saved to caregiver dashboard, but push notification failed. Call ${AppConfig.emergencyNumber} immediately.";
+      } else {
+        sosTitle = "SOS Request Sent";
+        sosMessage = hasLocation
+            ? "Alert sent to caregiver(s). For immediate emergencies, call ${AppConfig.emergencyNumber}."
+            : "Alert sent (GPS unavailable). For immediate emergencies, call ${AppConfig.emergencyNumber}.";
+      }
+      UserErrorMessages.announce(Get.context, '$sosTitle. $sosMessage');
       AppSnackbar.show(
-        "SOS Request Sent",
+        sosTitle,
         sosMessage,
         backgroundColor: Colors.red.shade600,
         colorText: Colors.white,
@@ -2000,7 +2039,8 @@ class ReceiverDashboardController extends GetxController {
         .eq('user_id', user.id)
         .order('updated_at', ascending: false)
         .limit(1)
-        .maybeSingle();
+        .maybeSingle()
+        .timeout(_networkTimeout);
 
     if (res != null && res['mood'] != null) {
       final parsedUpdated =
@@ -2144,7 +2184,8 @@ class ReceiverDashboardController extends GetxController {
     final rows = await supabase
         .from('care_links')
         .select('caregiver_id')
-        .eq('receiver_id', uid);
+        .eq('receiver_id', uid)
+        .timeout(_networkTimeout);
     final ids = <String>[];
     for (final row in rows) {
       final cid = row['caregiver_id']?.toString();

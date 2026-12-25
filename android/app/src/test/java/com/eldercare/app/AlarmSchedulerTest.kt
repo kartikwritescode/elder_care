@@ -13,6 +13,26 @@ import java.util.TimeZone
 class AlarmSchedulerTest {
 
     @Test
+    fun alarmChannels_useVersionedV2IdsDistinctFromLegacy() {
+        val current = setOf(
+            MyFirebaseMessagingService.ALARM_CHANNEL,
+            AlarmService.ALARM_SILENT_CHANNEL,
+            AlarmService.MISSED_CHANNEL,
+            AlarmReceiver.ALARM_CHANNEL
+        )
+        assertEquals(
+            setOf("alarm_channel_v2", "alarm_silent_channel_v2", "missed_alarm_channel_v2"),
+            current
+        )
+        val legacy = MyFirebaseMessagingService.LEGACY_CHANNEL_IDS.toSet()
+        assertEquals(
+            setOf("alarm_channel", "missed_alarm_channel", "alarm_silent_channel"),
+            legacy
+        )
+        assertTrue(current.intersect(legacy).isEmpty())
+    }
+
+    @Test
     fun requestCodeFor_hasZeroCollisionsAcrossIds1To1000AndNamespaces() {
         val namespaces = listOf("main", "advance", "alarm_service_notif", "missed_notif")
         val seenAcrossAll = mutableSetOf<Int>()
@@ -251,6 +271,29 @@ class AlarmSchedulerTest {
                 updatedAtMs = 999999L,
                 minVersion = 0L
             )
+        )
+    }
+
+    @Test
+    fun buildFcmTokenPatchUrl_guardsWithActiveDeviceIdWhenPresent() {
+        val guarded = MyFirebaseMessagingService.buildFcmTokenPatchUrl(
+            supabaseUrl = "https://example.supabase.co/",
+            userId = "user-123",
+            deviceId = "11111111-1111-4111-8111-111111111111"
+        )
+        assertEquals(
+            "https://example.supabase.co/rest/v1/users?id=eq.user-123&active_device_id=eq.11111111-1111-4111-8111-111111111111",
+            guarded
+        )
+
+        val unguarded = MyFirebaseMessagingService.buildFcmTokenPatchUrl(
+            supabaseUrl = "https://example.supabase.co",
+            userId = "user-123",
+            deviceId = "   "
+        )
+        assertEquals(
+            "https://example.supabase.co/rest/v1/users?id=eq.user-123",
+            unguarded
         )
     }
 

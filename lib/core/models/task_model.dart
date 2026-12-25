@@ -102,6 +102,18 @@ class TaskModel {
     };
   }
 
+  /// Full serialization map for local cache storage so sync metadata
+  /// (`schedule_version`, `updated_at`, `deleted_at`) survives cache round-trips
+  /// without sending server-managed columns on insert/update.
+  Map<String, dynamic> toCacheMap() {
+    return {
+      ...toMap(),
+      'schedule_version': scheduleVersion,
+      if (updatedAt != null) 'updated_at': updatedAt,
+      if (deletedAt != null) 'deleted_at': deletedAt,
+    };
+  }
+
   Map<String, dynamic> toUpdateMap() {
     return {
       ...toLegacyUpdateMap(),

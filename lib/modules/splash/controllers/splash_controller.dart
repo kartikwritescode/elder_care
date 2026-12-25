@@ -18,9 +18,14 @@ class SplashController extends GetxController {
   }
 
   Future<void> _initApp() async {
-    await Future.delayed(const Duration(seconds: 2)); // Show logo nicely
-
-    final blockedByUpdate = await AppUpdateService.checkAndPromptIfNeeded();
+    // Run brief logo hold concurrently with update check so cold launch does
+    // not pay a fixed 2s idle tax on top of network latency.
+    final results = await Future.wait<Object?>([
+      Future<void>.delayed(const Duration(milliseconds: 300)),
+      AppUpdateService.checkAndPromptIfNeeded(),
+    ]);
+    if (isClosed) return;
+    final blockedByUpdate = results[1] == true;
     if (blockedByUpdate) return;
 
     try {
@@ -65,7 +70,7 @@ class SplashController extends GetxController {
         }
       }
 
-      if (authController.isPasswordRecovery.value) {
+      if (isClosed || authController.isPasswordRecovery.value) {
         debugPrint("[SPLASH] Password recovery active after refresh → staying on NewPasswordScreen");
         return;
       }
@@ -85,7 +90,10 @@ class SplashController extends GetxController {
 
       // If refresh succeeded OR we have a valid cached session/profile (offline launch):
       if (!isOfflineOrNetworkError || cachedProfile != null) {
-        await authController.fetchRoleAndNavigate(session.user.id);
+        await authController.fetchRoleAndNavigate(
+          session.user.id,
+          forceRemote: !isOfflineOrNetworkError,
+        );
       } else {
         // Corrupted session with no cached profile
         await authController.performLogoutCleanup(userId: session.user.id);
@@ -96,7 +104,9 @@ class SplashController extends GetxController {
       }
     } catch (e) {
       debugPrint("[SPLASH] Fatal init error: $e");
-      Get.offAll(() => LoginScreen());
+      if (!isClosed) {
+        Get.offAll(() => LoginScreen());
+      }
     }
   }
 }

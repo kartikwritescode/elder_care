@@ -72,8 +72,12 @@ android {
 
     buildTypes {
         release {
+            val isBundleReleaseRequested = gradle.startParameter.taskNames.any {
+                it.contains("bundleRelease", ignoreCase = true)
+            }
             val requireReleaseSigning =
-                project.findProperty("requireReleaseSigning")?.toString()?.toBoolean() == true ||
+                isBundleReleaseRequested ||
+                    project.findProperty("requireReleaseSigning")?.toString()?.toBoolean() == true ||
                     System.getenv("CI")?.equals("true", ignoreCase = true) == true
             signingConfig = if (hasReleaseSigning) {
                 signingConfigs.getByName("release")

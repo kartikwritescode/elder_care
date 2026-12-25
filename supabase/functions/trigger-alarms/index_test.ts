@@ -128,3 +128,42 @@ Deno.test("trigger-alarms: dispatches data-only alarm_trigger and notification a
   assertEquals(due?.dosage, "500mg");
   assertEquals(missed?.hasNotif, true);
 });
+
+Deno.test("trigger-alarms: does not release alarm on permanent UNREGISTERED token error", async () => {
+  const released: string[] = [];
+  const handler = makeHandler({
+    claimDueAlarms: async () => [
+      {
+        id: "30",
+        title: "Noon Pill",
+        receiver_id: "r3",
+        caregiver_id: "c3",
+        receiver_fcm_token: "dead-token",
+      },
+      {
+        id: "31",
+        title: "Transient Pill",
+        receiver_id: "r4",
+        caregiver_id: "c4",
+        receiver_fcm_token: "ok-token",
+      },
+    ],
+    sendFcm: async (params) => {
+      if (params.fcmToken === "dead-token") {
+        throw new Error("FCM delivery failed (404:UNREGISTERED)");
+      }
+      throw new Error("FCM delivery failed (503:UNAVAILABLE)");
+    },
+    releaseFailedAlarm: async (id) => {
+      released.push(id);
+    },
+  });
+  const res = await handler(
+    new Request("http://localhost/trigger-alarms", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${VALID_SECRET}` },
+    }),
+  );
+  assertEquals(res.status, 200);
+  assertEquals(released, ["31"]);
+});

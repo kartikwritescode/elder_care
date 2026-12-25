@@ -5,6 +5,7 @@ class UserModel {
   String? role;
   String? phone;
   String? careId;
+  String? activeDeviceId;
   DateTime? createdAt;
   String? profileImage;
 
@@ -15,6 +16,7 @@ class UserModel {
     this.email,
     this.role,
     this.careId,
+    this.activeDeviceId,
     this.createdAt,
     this.profileImage,
   });
@@ -28,6 +30,7 @@ class UserModel {
       role: json['role']?.toString(),
       phone: json['phone']?.toString(),
       careId: json['care_id']?.toString(),
+      activeDeviceId: json['active_device_id']?.toString(),
       createdAt: rawCreatedAt != null ? DateTime.tryParse(rawCreatedAt) : null,
       profileImage: json['profile_image']?.toString(),
     );
@@ -41,6 +44,7 @@ class UserModel {
       "phone": phone,
       "role": role,
       "care_id": careId,
+      "active_device_id": activeDeviceId,
       "created_at": createdAt?.toUtc().toIso8601String(),
       "profile_image": profileImage,
     };

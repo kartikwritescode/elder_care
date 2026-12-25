@@ -27,6 +27,13 @@ function checkSignRateLimit(userId: string, nowMs = Date.now()): boolean {
   }
   recent.push(nowMs);
   signRateBuckets.set(userId, recent);
+  if (signRateBuckets.size > 2000) {
+    for (const [k, list] of signRateBuckets) {
+      const kept = list.filter((t) => t > cutoff);
+      if (kept.length === 0) signRateBuckets.delete(k);
+      else signRateBuckets.set(k, kept);
+    }
+  }
   return true;
 }
 const SAFE_PUBLIC_ID_SEGMENT = /^[a-zA-Z0-9_-]{1,80}$/;
@@ -114,6 +121,12 @@ function isOwnedAsset(
   // Primary rule: asset lives under the caller's deterministic folder prefix.
   if (publicId.startsWith(`${AVATAR_FOLDER_PREFIX}/${userId}/`)) {
     return true;
+  }
+
+  // Never allow the legacy URL fallback to delete assets inside another user's
+  // scoped avatar folder (closes cross-user delete IDOR via editable profile_image).
+  if (publicId.startsWith(`${AVATAR_FOLDER_PREFIX}/`)) {
+    return false;
   }
 
   // Legacy migration rule: allow deleting the exact asset currently stored

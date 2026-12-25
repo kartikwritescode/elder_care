@@ -115,6 +115,7 @@ export async function getGoogleOAuthToken(
   const tokenResponse = await fetch("https://oauth2.googleapis.com/token", {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    signal: AbortSignal.timeout(10_000),
     body: new URLSearchParams({
       grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
       assertion: jwt,
@@ -169,7 +170,10 @@ export async function sendFcmMessage(params: FcmSendParams): Promise<void> {
   } = params;
 
   const isAlarmChannel =
-    channelId === "alarm_channel" || channelId === "missed_alarm_channel";
+    channelId === "alarm_channel_v2" ||
+    channelId === "missed_alarm_channel_v2" ||
+    channelId === "alarm_channel" ||
+    channelId === "missed_alarm_channel";
 
   const message: Record<string, unknown> = {
     token: fcmToken,
@@ -203,6 +207,7 @@ export async function sendFcmMessage(params: FcmSendParams): Promise<void> {
       Authorization: `Bearer ${accessToken}`,
       "Content-Type": "application/json",
     },
+    signal: AbortSignal.timeout(10_000),
     body: JSON.stringify({ message }),
   });
 

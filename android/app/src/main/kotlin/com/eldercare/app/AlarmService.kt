@@ -169,8 +169,17 @@ class AlarmService : Service() {
         Log.d(TAG, "Starting alarm ${item.alarmId} (root=${item.rootTaskId}, isSOS=${item.isSOS}, sosAlertId=${item.sosAlertId})")
 
         // Enter foreground immediately before audio/vibration setup.
+        // Guard against Android 14+ ForegroundServiceStartNotAllowedException / SecurityException.
         val notification = buildRingingNotification(this, item, notifId)
-        startForeground(notifId, notification)
+        try {
+            startForeground(notifId, notification)
+        } catch (e: Exception) {
+            Log.e(TAG, "startForeground failed for alarm ${item.alarmId}; posting fallback notification", e)
+            try {
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                nm?.notify(notifId, notification)
+            } catch (_: Exception) {}
+        }
 
         acquireWakeLock()
         startAlarmMediaAndVibration(item.isSOS)
@@ -584,8 +593,8 @@ class AlarmService : Service() {
     companion object {
         private const val TAG = "AlarmService"
         private const val WAKE_LOCK_TAG = "ElderCare:AlarmWakeLock"
-        const val ALARM_SILENT_CHANNEL = "alarm_silent_channel"
-        const val MISSED_CHANNEL = "missed_alarm_channel"
+        const val ALARM_SILENT_CHANNEL = "alarm_silent_channel_v2"
+        const val MISSED_CHANNEL = "missed_alarm_channel_v2"
         const val ACTION_DISMISS_ACTIVITY = "com.eldercare.app.DISMISS_ALARM_ACTIVITY"
         const val ACTION_ALARM_UPDATED = "com.eldercare.app.ALARM_UPDATED"
         const val ACTION_STOP_ALARM = "com.eldercare.app.STOP_ALARM"

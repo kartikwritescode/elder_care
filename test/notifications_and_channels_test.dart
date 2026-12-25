@@ -84,6 +84,12 @@ void main() {
       expect(ok, isFalse);
       expect(called, isFalse);
     });
+
+    test('uses versioned v2 alarm channel IDs so in-place upgrades get bypassDnd and alarm sound', () {
+      expect(NotificationService.alarmChannelId, 'alarm_channel_v2');
+      expect(NotificationService.alarmSilentChannelId, 'alarm_silent_channel_v2');
+      expect(NotificationService.missedAlarmChannelId, 'missed_alarm_channel_v2');
+    });
   });
 
   group('BUG-14 — ReceiverNotificationsScreen helpers', () {

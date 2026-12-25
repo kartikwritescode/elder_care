@@ -64,6 +64,10 @@ export const RECEIVER_ONLY_TYPES = new Set<string>([
   "alarm_snoozed",
   "alarm_dismissed",
   "alarm_missed",
+  "location_alert",
+  "mood_update",
+  "app_opened",
+  "task_completed",
 ]);
 
 const ALLOWED_TOP_LEVEL_KEYS = new Set<string>([
@@ -115,6 +119,7 @@ export interface SendFcmDeps {
     targetId: string,
   ) => Promise<CareLinkRelation>;
   getRecipientFcmToken: (targetId: string) => Promise<string | null>;
+  clearStaleFcmToken?: (targetId: string, staleToken: string) => Promise<void>;
   getOAuthToken: () => Promise<{ accessToken: string; projectId: string }>;
   sendFcm: (params: FcmSendParams) => Promise<void>;
 }
@@ -123,7 +128,7 @@ function selectChannelId(type: string): string {
   switch (type) {
     case "sos":
     case "alarm_missed":
-      return "alarm_channel";
+      return "alarm_channel_v2";
     case "chat":
       return "chat_channel";
     case "location_alert":
@@ -285,6 +290,7 @@ export function createSendFcmHandler(deps: SendFcmDeps) {
       return jsonResponse({ error: validatedNotification.error }, 400);
     }
 
+    let resolvedFcmToken: string | null = null;
     try {
       // Enforce caller-to-receiver relationship via care_links.
       const relation = await deps.getCareLinkRelation(caller.id, receiverId);
@@ -320,7 +326,10 @@ export function createSendFcmHandler(deps: SendFcmDeps) {
       }
 
       // Bind command identity fields to the verified caller and target.
-      const outboundData: Record<string, string> = { ...validatedData.data };
+      const outboundData: Record<string, string> = {
+        ...validatedData.data,
+        target_user_id: receiverId,
+      };
       if (
         validatedData.type === "sync_geofence" ||
         validatedData.type === "remove_geofence" ||
@@ -333,6 +342,7 @@ export function createSendFcmHandler(deps: SendFcmDeps) {
       }
 
       const fcmToken = await deps.getRecipientFcmToken(receiverId);
+      resolvedFcmToken = fcmToken;
       if (!fcmToken) {
         logStructured({
           fn: "send-fcm",
@@ -384,6 +394,26 @@ export function createSendFcmHandler(deps: SendFcmDeps) {
       const errorCode = err instanceof Error
         ? err.message.slice(0, 80)
         : "unknown_error";
+      const isStaleToken =
+        errorCode.includes("404:UNREGISTERED") ||
+        errorCode.includes("400:INVALID_ARGUMENT");
+      if (isStaleToken) {
+        if (deps.clearStaleFcmToken && resolvedFcmToken) {
+          await deps.clearStaleFcmToken(receiverId, resolvedFcmToken).catch(() => {});
+        }
+        logStructured({
+          fn: "send-fcm",
+          event: "recipient_token_unregistered",
+          level: "warn",
+          status: 410,
+          errorCode,
+          meta: { type: validatedData.type },
+        });
+        return jsonResponse(
+          { error: "Recipient device token is no longer valid" },
+          410,
+        );
+      }
       logStructured({
         fn: "send-fcm",
         event: "dispatch_failed",
@@ -457,6 +487,14 @@ function createDefaultHandler() {
       }
       const token = data?.fcm_token;
       return typeof token === "string" && token.length > 0 ? token : null;
+    },
+    clearStaleFcmToken: async (targetId: string, staleToken: string) => {
+      const supabase = getSupabaseAdmin();
+      await supabase
+        .from("users")
+        .update({ fcm_token: null })
+        .eq("id", targetId)
+        .eq("fcm_token", staleToken);
     },
     getOAuthToken: () => getGoogleOAuthToken(),
     sendFcm: (params) => sendFcmMessage(params),

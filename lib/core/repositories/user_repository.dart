@@ -5,6 +5,7 @@ import '../services/cache_service.dart';
 
 /// Repository for User Profile metadata with local caching and offline recovery.
 class UserRepository {
+  static const Duration _timeout = Duration(seconds: 15);
   final SupabaseClient? _supabase;
   final CacheService _cache;
 
@@ -59,7 +60,7 @@ class UserRepository {
           .select()
           .eq('id', userId)
           .maybeSingle()
-          .timeout(const Duration(seconds: 15));
+          .timeout(_timeout);
       if (res == null) {
         return cached?.data;
       }
@@ -93,7 +94,8 @@ class UserRepository {
           .from('users')
           .update(data)
           .eq('id', userId)
-          .select('id');
+          .select('id')
+          .timeout(_timeout);
 
       if ((res as List).isEmpty) {
         return false;
@@ -123,7 +125,9 @@ class UserRepository {
   Future<List<UserModel>> getLinkedPartnerProfiles() async {
     if (_supabase == null) return const [];
     try {
-      final res = await _supabase.rpc('get_linked_partner_profiles');
+      final res = await _supabase
+          .rpc('get_linked_partner_profiles')
+          .timeout(_timeout);
       if (res is! List) return const [];
       return res
           .map((e) => UserModel.fromJson(Map<String, dynamic>.from(e as Map)))
