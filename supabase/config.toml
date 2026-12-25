@@ -364,6 +364,21 @@ deno_version = 2
 # [edge_runtime.secrets]
 # secret_key = "env(SECRET_VALUE)"
 
+# Explicit JWT verification policy per Edge Function.
+# trigger-alarms authenticates via Bearer CRON_SECRET (constant-time compare)
+# and MUST have gateway verify_jwt = false.
+[functions.send-fcm]
+verify_jwt = true
+
+[functions.cloudinary-sign]
+verify_jwt = true
+
+[functions.delete-account]
+verify_jwt = true
+
+[functions.trigger-alarms]
+verify_jwt = false
+
 [analytics]
 enabled = true
 port = 54327

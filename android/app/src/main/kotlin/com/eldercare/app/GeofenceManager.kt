@@ -9,6 +9,8 @@ import android.location.LocationManager
 import android.os.Build
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.google.android.gms.common.ConnectionResult
+import com.google.android.gms.common.GoogleApiAvailability
 import com.google.android.gms.location.Geofence
 import com.google.android.gms.location.GeofencingClient
 import com.google.android.gms.location.GeofencingRequest
@@ -159,6 +161,17 @@ object GeofenceManager {
         if (!isLocationServicesEnabled(appContext)) {
             Log.w(TAG, "Location services disabled; config saved for deferred registration.")
             onComplete?.invoke(STATUS_LOCATION_DISABLED, "Device location services are disabled")
+            return
+        }
+
+        val playStatus = try {
+            GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(appContext)
+        } catch (_: Exception) {
+            ConnectionResult.SUCCESS
+        }
+        if (playStatus != ConnectionResult.SUCCESS) {
+            Log.w(TAG, "Google Play Services unavailable (code=$playStatus); geofence deferred.")
+            onComplete?.invoke(STATUS_PLAY_SERVICES_ERROR, "Google Play Services unavailable ($playStatus)")
             return
         }
 

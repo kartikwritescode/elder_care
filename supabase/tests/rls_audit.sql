@@ -4,9 +4,11 @@
 -- Also includes a pgTAP RLS check template at the bottom (rolls back).
 -- ============================================================================
 
--- 1. RLS enabled / forced status on all 16 application tables
+-- 1. RLS enabled / forced status on all 27 application tables
+--    (19 baseline + 8 migration-created; skips gracefully if optional tables do not exist)
 WITH target_tables(tablename) AS (
   VALUES
+    -- 19 baseline tables
     ('users'),
     ('care_links'),
     ('care_connections'),
@@ -22,13 +24,30 @@ WITH target_tables(tablename) AS (
     ('alarm_instances'),
     ('chats'),
     ('chat_members'),
-    ('messages')
+    ('messages'),
+    ('appointments'),
+    ('locations'),
+    ('task_completions'),
+    -- 8 migration-created tables
+    ('care_link_invites'),
+    ('care_link_consents'),
+    ('care_link_redeem_attempts'),
+    ('app_config'),
+    ('user_consents'),
+    ('cron_heartbeats'),
+    ('dose_logs'),
+    ('device_alarm_health')
 )
 SELECT
   t.tablename,
   c.oid IS NOT NULL AS table_exists,
   COALESCE(c.relrowsecurity, false) AS rls_enabled,
-  COALESCE(c.relforcerowsecurity, false) AS rls_forced
+  COALESCE(c.relforcerowsecurity, false) AS rls_forced,
+  CASE
+    WHEN c.oid IS NULL THEN 'SKIP (table not deployed)'
+    WHEN c.relrowsecurity THEN 'OK'
+    ELSE 'FAIL (RLS DISABLED)'
+  END AS audit_status
 FROM target_tables t
 LEFT JOIN pg_class c
   ON c.relname = t.tablename

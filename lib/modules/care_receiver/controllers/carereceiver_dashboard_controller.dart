@@ -9,9 +9,9 @@ import 'package:geolocator/geolocator.dart';
 import 'package:intl/intl.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../../../app/utils/app_snackbar.dart';
-import '../../../app/utils/constants.dart';
 import '../../../app/utils/user_error_messages.dart';
 import '../../../core/config/app_config.dart';
 import '../../../core/models/task_model.dart';
@@ -19,6 +19,7 @@ import '../../../core/repositories/task_repository.dart';
 import '../../../core/repositories/user_repository.dart';
 import '../../../core/services/adaptive_location_policy.dart';
 import '../../../core/services/alarm_sync_service.dart';
+import '../../../core/services/app_logger.dart';
 import '../../../core/services/cache_service.dart';
 import '../../../core/services/consent_service.dart';
 import '../../../core/services/fcm_service.dart';
@@ -29,6 +30,8 @@ import '../../../core/services/safe_zone_evaluator.dart';
 import '../../events/controllers/events_controller.dart';
 import '../../events/widgets/healthconnect_dialog.dart';
 import '../../tasks/controllers/task_controller.dart';
+import '../services/receiver_sos_coordinator.dart';
+import '../services/receiver_steps_service.dart';
 import 'activity_controller.dart';
 import 'reciever_location_controller.dart';
 
@@ -89,6 +92,12 @@ class ReceiverDashboardController extends GetxController {
   bool _skipFlushOnClose = false;
   String? _cachedCaregiverId;
   List<String> _cachedCaregiverIds = const [];
+  DateTime? _caregiverIdsCachedAt;
+  static const Duration caregiverIdsTtl = Duration(minutes: 5);
+  static const Duration appOpenedDebounce = Duration(hours: 6);
+  static const Duration heavyResumeCooldown = Duration(seconds: 20);
+  static const Duration _geofenceEventTtl = Duration(hours: 24);
+  static const int _maxGeofenceEventRetries = 5;
   StreamSubscription<AuthState>? _authStateSub;
   final isSharingLocation = false.obs;
   final isSharingPaused = false.obs;
@@ -106,6 +115,7 @@ class ReceiverDashboardController extends GetxController {
   bool _isAppInForeground = true;
   bool _isResuming = false;
   DateTime? _lastResumeAt;
+  DateTime? _lastHeavyResumeAt;
   static const Duration resumeCooldown = Duration(seconds: 3);
   Future<void>? _geofenceSyncInFlight;
   TrackingMode _trackingMode = TrackingMode.moving;
@@ -204,11 +214,59 @@ class ReceiverDashboardController extends GetxController {
       final session = data.session;
       if (session == null) {
         _nativeGeofenceRegisteredWithBg = false;
-        _cachedCaregiverId = null;
+        invalidateCaregiverIdsCache();
         return;
       }
       unawaited(_syncNativeAuthContext(caregiverId: _cachedCaregiverId));
     });
+  }
+
+  /// Returns true when the cached caregiver list is still within [ttl].
+  static bool isCaregiverIdsCacheValid({
+    required DateTime? cachedAt,
+    required DateTime now,
+    Duration ttl = caregiverIdsTtl,
+  }) {
+    if (cachedAt == null) return false;
+    return now.difference(cachedAt) < ttl;
+  }
+
+  /// Invalidates the caregiver IDs TTL cache (called on link/unlink/resume/logout).
+  void invalidateCaregiverIdsCache() {
+    _caregiverIdsCachedAt = null;
+    _cachedCaregiverIds = const [];
+    _cachedCaregiverId = null;
+  }
+
+  /// Returns true when an `app_opened` push should be sent (debounced to 6h).
+  static bool shouldNotifyAppOpened({
+    required DateTime? lastSentAt,
+    required DateTime now,
+    Duration debounce = appOpenedDebounce,
+  }) {
+    if (lastSentAt == null) return true;
+    return now.difference(lastSentAt) >= debounce;
+  }
+
+  /// Returns true when heavy resume syncs (alarms, readiness, geofence server sync)
+  /// should run based on [cooldown].
+  static bool shouldRunHeavyResume({
+    required DateTime? lastHeavyResumeAt,
+    required DateTime now,
+    Duration cooldown = heavyResumeCooldown,
+    bool force = false,
+  }) {
+    if (force || lastHeavyResumeAt == null) return true;
+    return now.difference(lastHeavyResumeAt) >= cooldown;
+  }
+
+  /// Filters out caregivers who already received this geofence event alert.
+  @visibleForTesting
+  static List<String> remainingGeofenceRecipients({
+    required List<String> caregiverIds,
+    required Set<String> deliveredIds,
+  }) {
+    return caregiverIds.where((id) => !deliveredIds.contains(id)).toList();
   }
 
   /// Returns true when a resume sync should proceed (not already in flight
@@ -243,20 +301,40 @@ class ReceiverDashboardController extends GetxController {
     _isResuming = true;
     _lastResumeAt = now;
     try {
+      // Invalidate caregiver link cache on resume so link/unlink changes apply promptly.
+      _caregiverIdsCachedAt = null;
       await _syncNativeAuthContext();
+
+      // Always flush urgent queues immediately on resume.
+      await flushPendingOfflineSos();
       await _flushPendingGeofenceEvents();
       await reconcilePendingTakenAlarms();
+
       final uid = supabase.auth.currentUser?.id;
-      if (uid != null && uid.isNotEmpty) {
-        unawaited(AlarmSyncService.checkAndReportAlarmReadiness(supabase: supabase, userId: uid));
-        unawaited(AlarmSyncService.syncAllAlarmsToDevice(userId: uid, supabase: supabase));
+      final runHeavy = shouldRunHeavyResume(
+        lastHeavyResumeAt: _lastHeavyResumeAt,
+        now: now,
+        force: force,
+      );
+      if (runHeavy) {
+        _lastHeavyResumeAt = now;
+        if (uid != null && uid.isNotEmpty) {
+          unawaited(AlarmSyncService.checkAndReportAlarmReadiness(supabase: supabase, userId: uid));
+          unawaited(AlarmSyncService.syncAllAlarmsToDevice(userId: uid, supabase: supabase));
+        }
       }
+
       if (!isSharingPaused.value && hasTrackingConsent.value) {
         if (_locationStarted) {
-          // Force fresh geofence fetch on resume so remote edits/deletes take effect immediately.
-          _cachedGeofence = null;
-          _geofenceCachedAt = null;
-          await _syncNativeGeofenceFromCacheOrServer();
+          if (uid != null && uid.isNotEmpty) {
+            _initTrackingChannel(uid);
+          }
+          if (runHeavy) {
+            // Force fresh geofence fetch on resume so remote edits/deletes take effect immediately.
+            _cachedGeofence = null;
+            _geofenceCachedAt = null;
+            await _syncNativeGeofenceFromCacheOrServer();
+          }
           _scheduleNextLocationTick();
           unawaited(_sendLocationOnce());
         } else {
@@ -269,8 +347,8 @@ class ReceiverDashboardController extends GetxController {
       }
       if (_stepsStarted) {
         _startStepSyncTimer();
-        unawaited(_fetchTodaySteps());
-      } else {
+        if (runHeavy) unawaited(_fetchTodaySteps());
+      } else if (runHeavy) {
         unawaited(startStepTracking());
       }
     } finally {
@@ -281,6 +359,9 @@ class ReceiverDashboardController extends GetxController {
   Future<void> onAppBackgrounded() async {
     if (!_isAppInForeground) return;
     _isAppInForeground = false;
+    // Pause tracking broadcast channel while backgrounded to save Realtime connections;
+    // native geofencing still owns background Safe Zone monitoring.
+    _cleanupTrackingChannel();
     // Pause UI-isolate timer when native Android geofencing owns background monitoring.
     if (_nativeGeofenceRegisteredWithBg) {
       _locationTimer?.cancel();
@@ -339,13 +420,14 @@ class ReceiverDashboardController extends GetxController {
         : DateTime.now().add(const Duration(hours: 1)).millisecondsSinceEpoch;
 
     await NativeGeofenceService.configureAuthContext(
-      supabaseUrl: constants.supabaseUrl,
-      supabaseAnonKey: constants.supabaseKey,
+      supabaseUrl: AppConfig.supabaseUrl,
+      supabaseAnonKey: AppConfig.supabaseAnonKey,
       userId: user.id,
       accessToken: session.accessToken,
       refreshToken: session.refreshToken,
       tokenExpiresAtMs: expiresAtMs,
       caregiverId: resolvedCaregiverId,
+      role: 'receiver',
     );
   }
 
@@ -361,11 +443,24 @@ class ReceiverDashboardController extends GetxController {
           ? Get.find<TaskRepository>()
           : TaskRepository(supabase: supabase);
 
+      // Fetch remote tasks at most ONCE across both durable outbox fallback and legacy queue.
+      List<TaskModel>? sharedRemoteTasks;
+      bool sharedTasksLoaded = false;
+      Future<List<TaskModel>> loadRemoteTasksOnce() async {
+        if (sharedTasksLoaded) return sharedRemoteTasks ?? const [];
+        sharedRemoteTasks = await taskRepo
+            .getTasks(user.id, forceRemote: true)
+            .timeout(_networkTimeout);
+        sharedTasksLoaded = true;
+        return sharedRemoteTasks!;
+      }
+
       // 1. Flush the durable native dose outbox (taken / snoozed / dismissed / missed).
       bool anyTaskUpdated = await AlarmSyncService.flushPendingDoseEvents(
         supabase: supabase,
         userId: user.id,
         taskRepo: taskRepo,
+        loadRemoteTasksOnce: loadRemoteTasksOnce,
         timeout: _networkTimeout,
       );
 
@@ -377,9 +472,7 @@ class ReceiverDashboardController extends GetxController {
         List<TaskModel> tasks = const [];
         bool tasksLoadedRemotely = false;
         try {
-          tasks = await taskRepo
-              .getTasks(user.id, forceRemote: true)
-              .timeout(_networkTimeout);
+          tasks = await loadRemoteTasksOnce();
           tasksLoadedRemotely = true;
         } catch (e) {
           debugPrint("Failed loading tasks during legacy alarm ack sync: $e");
@@ -441,6 +534,35 @@ class ReceiverDashboardController extends GetxController {
       caregiverIds = _cachedCaregiverIds;
     }
 
+    final deliveryKey = CacheService.userKey(user.id, 'geofence_event_delivery');
+    final retryKey = CacheService.userKey(user.id, 'geofence_event_retries');
+    Map<String, List<String>> deliveredByEvent = {};
+    Map<String, int> retryByEvent = {};
+    try {
+      final cachedDel = CacheService.instance.get<Map<String, dynamic>>(
+        deliveryKey,
+        fromJson: (j) => Map<String, dynamic>.from(j as Map),
+      );
+      if (cachedDel != null) {
+        cachedDel.data.forEach((k, v) {
+          if (v is List) {
+            deliveredByEvent[k] = v.map((e) => e.toString()).toList();
+          }
+        });
+      }
+      final cachedRet = CacheService.instance.get<Map<String, dynamic>>(
+        retryKey,
+        fromJson: (j) => Map<String, dynamic>.from(j as Map),
+      );
+      if (cachedRet != null) {
+        cachedRet.data.forEach((k, v) {
+          final parsed = (v as num?)?.toInt();
+          if (parsed != null) retryByEvent[k] = parsed;
+        });
+      }
+    } catch (_) {}
+
+    final nowUtc = DateTime.now().toUtc();
     final ackedIds = <String>[];
 
     for (final event in pending) {
@@ -462,6 +584,17 @@ class ReceiverDashboardController extends GetxController {
         continue;
       }
 
+      // Drop expired geofence events older than 24h.
+      final parsedTs = ts != null ? DateTime.tryParse(ts)?.toUtc() : null;
+      if (parsedTs != null && nowUtc.difference(parsedTs) > _geofenceEventTtl) {
+        if (eventId.isNotEmpty) {
+          ackedIds.add(eventId);
+          deliveredByEvent.remove(eventId);
+          retryByEvent.remove(eventId);
+        }
+        continue;
+      }
+
       bool locationOk = true;
       if (lat != null && lng != null && AdaptiveLocationPolicy.isValidLatLng(lat, lng)) {
         try {
@@ -479,38 +612,85 @@ class ReceiverDashboardController extends GetxController {
           ).timeout(_networkTimeout);
         } catch (e) {
           locationOk = false;
-          debugPrint("⚠️ Failed flushing queued geofence location (keeping queued): $e");
+          AppLogger.warn('ReceiverDashboard', 'Failed flushing queued geofence location: $e');
         }
       }
 
       bool alertOk = true;
       if (shouldAlert) {
         if (caregiverIds.isEmpty) {
-          // Cannot alert without a linked caregiver; keep queued only briefly? Ack if unlinked.
-          alertOk = false;
+          // Drop cleanly when no caregivers are linked so queue never stalls indefinitely.
+          alertOk = true;
         } else {
-          final title = transition == 'EXIT' ? 'Safe Zone Alert!' : 'Safe Zone Update';
-          final body = transition == 'EXIT'
-              ? 'The receiver has left the safe zone.'
-              : 'The receiver has returned to the safe zone.';
-          alertOk = await _notifyAllCaregivers(
+          final alreadySent = (deliveredByEvent[eventId] ?? const <String>[]).toSet();
+          final targets = remainingGeofenceRecipients(
             caregiverIds: caregiverIds,
-            title: title,
-            body: body,
-            type: 'location_alert',
-            extraData: {
-              'transition': transition,
-              'is_outside': isOutside.toString(),
-              if (geofenceId.isNotEmpty) 'geofence_id': geofenceId,
-            },
+            deliveredIds: alreadySent,
           );
+          if (targets.isEmpty) {
+            alertOk = true;
+          } else {
+            final title = transition == 'EXIT' ? 'Safe Zone Alert!' : 'Safe Zone Update';
+            final body = transition == 'EXIT'
+                ? 'The receiver has left the safe zone.'
+                : 'The receiver has returned to the safe zone.';
+            final batch = await _notifyAllCaregiversBatch(
+              caregiverIds: targets,
+              title: title,
+              body: body,
+              type: 'location_alert',
+              extraData: {
+                'transition': transition,
+                'is_outside': isOutside.toString(),
+                if (geofenceId.isNotEmpty) 'geofence_id': geofenceId,
+              },
+            );
+            final failedSet = batch.failedRecipientIds.toSet();
+            for (final tid in targets) {
+              if (!failedSet.contains(tid)) {
+                alreadySent.add(tid);
+              }
+            }
+            if (eventId.isNotEmpty && alreadySent.isNotEmpty) {
+              deliveredByEvent[eventId] = alreadySent.toList();
+            }
+            alertOk = batch.allDelivered;
+          }
         }
       }
 
       if (locationOk && alertOk && eventId.isNotEmpty) {
         ackedIds.add(eventId);
+        deliveredByEvent.remove(eventId);
+        retryByEvent.remove(eventId);
+      } else if (eventId.isNotEmpty) {
+        final nextRetry = (retryByEvent[eventId] ?? 0) + 1;
+        if (nextRetry >= _maxGeofenceEventRetries) {
+          AppLogger.warn(
+            'ReceiverDashboard',
+            'Dropping geofence event $eventId after $_maxGeofenceEventRetries retries',
+          );
+          ackedIds.add(eventId);
+          deliveredByEvent.remove(eventId);
+          retryByEvent.remove(eventId);
+        } else {
+          retryByEvent[eventId] = nextRetry;
+        }
       }
     }
+
+    try {
+      if (deliveredByEvent.isEmpty) {
+        await CacheService.instance.remove(deliveryKey);
+      } else {
+        await CacheService.instance.set(deliveryKey, deliveredByEvent);
+      }
+      if (retryByEvent.isEmpty) {
+        await CacheService.instance.remove(retryKey);
+      } else {
+        await CacheService.instance.set(retryKey, retryByEvent);
+      }
+    } catch (_) {}
 
     if (ackedIds.isNotEmpty) {
       await NativeGeofenceService.ackPendingEvents(ackedIds);
@@ -767,6 +947,7 @@ class ReceiverDashboardController extends GetxController {
       _locationTimer?.cancel();
       _locationTimer = null;
       _locationStarted = false;
+      _cleanupTrackingChannel();
       isSharingLocation.value = false;
       hasLocationIssue.value = false;
       locationStatusMessage.value = "Sharing paused by you";
@@ -789,16 +970,47 @@ class ReceiverDashboardController extends GetxController {
 
   Future<bool> _showHealthConnectDisclosure() => showHealthConnectDisclosureDialog();
 
+  /// Returns true ONLY when the receiver has active tracking consent and has
+  /// not paused sharing (DPDP Sec 6 gate for non-SOS telemetry).
+  bool _canShareTelemetry(String? userId) {
+    if (userId == null || userId.isEmpty) return false;
+    return ConsentService.hasActiveTrackingConsent(userId) &&
+        !ConsentService.isSharingPaused(userId);
+  }
+
   Future<void> _notifyCaregiverAppOpened() async {
     try {
+      final uid = supabase.auth.currentUser?.id;
+      if (uid == null || uid.isEmpty) return;
+      if (!_canShareTelemetry(uid)) {
+        debugPrint("⏭️ Skipping app_opened notification (consent missing or sharing paused)");
+        return;
+      }
+
+      final debounceKey = CacheService.userKey(uid, 'last_app_opened_notify');
+      DateTime? lastSent;
+      try {
+        lastSent = CacheService.instance.getTimestamp(debounceKey);
+      } catch (_) {}
+
+      if (!shouldNotifyAppOpened(lastSentAt: lastSent, now: DateTime.now())) {
+        debugPrint("⏭️ Skipping app_opened notification (6h debounce active)");
+        return;
+      }
+
       final caregiverIds = await _getCaregiverIds().timeout(_networkTimeout);
       if (caregiverIds.isNotEmpty) {
-        await _notifyAllCaregivers(
+        final delivered = await _notifyAllCaregivers(
           caregiverIds: caregiverIds,
           title: "Receiver Online",
           body: "The care receiver has just opened the app.",
           type: "app_opened",
         );
+        if (delivered) {
+          try {
+            await CacheService.instance.set(debounceKey, {'sent': true});
+          } catch (_) {}
+        }
       }
     } catch (e) {
       debugPrint("⚠️ Failed to notify caregiver on app open: $e");
@@ -820,8 +1032,11 @@ class ReceiverDashboardController extends GetxController {
     debugPrint("🧹 ReceiverDashboardController disposed");
     NativeGeofenceService.setTransitionListener(null);
     _authStateSub?.cancel();
-    if (!_skipFlushOnClose && supabase.auth.currentUser != null) {
-      flushLocationToDatabase();
+    if (!_skipFlushOnClose) {
+      final uid = supabase.auth.currentUser?.id;
+      if (_canShareTelemetry(uid)) {
+        flushLocationToDatabase();
+      }
     }
     _cleanupTrackingChannel();
     _stepsFlushTimer?.cancel();
@@ -882,6 +1097,7 @@ class ReceiverDashboardController extends GetxController {
     // so slow GPS fixes, OS prompts, or Health Connect never block the UI.
     if (hasUser && !isClosed) {
       final uid = supabase.auth.currentUser!.id;
+      unawaited(ConsentService.hydrateFromRemote(uid));
       hasTrackingConsent.value = ConsentService.hasActiveTrackingConsent(uid);
       isSharingPaused.value = ConsentService.isSharingPaused(uid);
 
@@ -962,11 +1178,6 @@ class ReceiverDashboardController extends GetxController {
   // DEVICE STATUS
   
   Future<void> syncDeviceStatus() async {
-    if (lastDeviceSync != null &&
-        DateTime.now().difference(lastDeviceSync!).inMinutes < 5) {
-      return;
-    }
-
     final user = supabase.auth.currentUser;
     if (user == null) return;
 
@@ -975,6 +1186,24 @@ class ReceiverDashboardController extends GetxController {
 
     batteryLevel.value = level;
     isCharging.value = chargingState == BatteryState.charging;
+
+    // Gate remote device telemetry upload behind active consent & not paused.
+    if (!_canShareTelemetry(user.id)) {
+      debugPrint("⏭️ Skipping device_status upload (consent missing or sharing paused)");
+      return;
+    }
+
+    final syncKey = CacheService.userKey(user.id, 'last_device_sync');
+    if (lastDeviceSync == null) {
+      try {
+        lastDeviceSync = CacheService.instance.getTimestamp(syncKey);
+      } catch (_) {}
+    }
+
+    if (lastDeviceSync != null &&
+        DateTime.now().difference(lastDeviceSync!).inMinutes < 5) {
+      return;
+    }
 
     await supabase.from('device_status').upsert(
       {
@@ -988,6 +1217,9 @@ class ReceiverDashboardController extends GetxController {
 
     // Record sync time ONLY after upsert succeeds so offline failures retry cleanly.
     lastDeviceSync = DateTime.now();
+    try {
+      await CacheService.instance.set(syncKey, {'synced': true});
+    } catch (_) {}
 
     if (Get.isRegistered<ActivityController>()) {
       Get.find<ActivityController>().markActive(syncToServer: false);
@@ -1243,7 +1475,7 @@ class ReceiverDashboardController extends GetxController {
 
   Future<void> flushLocationToDatabase() async {
     final user = supabase.auth.currentUser;
-    if (user == null) return;
+    if (user == null || !_canShareTelemetry(user.id)) return;
     if (_lastLatitude != null && _lastLongitude != null) {
       await _syncLocationToPostgres(
         user.id,
@@ -1274,12 +1506,27 @@ class ReceiverDashboardController extends GetxController {
           ),
         );
       } catch (e) {
-        debugPrint("⚠️ getCurrentPosition (${accuracy.name}) timed out/failed ($e); trying last known position");
-        try {
-          position = await Geolocator.getLastKnownPosition();
-          usedLastKnown = position != null;
-        } catch (lastErr) {
-          debugPrint("⚠️ getLastKnownPosition failed: $lastErr");
+        debugPrint("⚠️ getCurrentPosition (${accuracy.name}) timed out/failed ($e)");
+        if (accuracy != LocationAccuracy.high) {
+          try {
+            debugPrint("📍 Retrying getCurrentPosition with high accuracy (GPS)");
+            position = await Geolocator.getCurrentPosition(
+              locationSettings: const LocationSettings(
+                accuracy: LocationAccuracy.high,
+                timeLimit: _locationTimeout,
+              ),
+            );
+          } catch (highErr) {
+            debugPrint("⚠️ getCurrentPosition (high) timed out/failed ($highErr); trying last known position");
+          }
+        }
+        if (position == null) {
+          try {
+            position = await Geolocator.getLastKnownPosition();
+            usedLastKnown = position != null;
+          } catch (lastErr) {
+            debugPrint("⚠️ getLastKnownPosition failed: $lastErr");
+          }
         }
       }
 
@@ -1735,16 +1982,24 @@ class ReceiverDashboardController extends GetxController {
   }
 
   /// Pure helper deciding whether a Health Connect step count requires a DB upsert.
+  /// Delegates to [ReceiverStepsService.shouldSyncSteps].
   static bool shouldSyncSteps({
     required int steps,
     required String dateKey,
     required int? lastSyncedSteps,
     required String? lastSyncedDate,
-  }) {
-    if (steps < 0) return false;
-    if (lastSyncedDate == dateKey && lastSyncedSteps == steps) return false;
-    return true;
-  }
+  }) =>
+      ReceiverStepsService.shouldSyncSteps(
+        steps: steps,
+        dateKey: dateKey,
+        lastSyncedSteps: lastSyncedSteps,
+        lastSyncedDate: lastSyncedDate,
+      );
+
+  late final ReceiverStepsService _stepsService =
+      ReceiverStepsService(supabase: supabase);
+  late final ReceiverSosCoordinator _sosCoordinator =
+      ReceiverSosCoordinator(supabase: supabase);
 
   Future<void> _fetchTodaySteps() async {
     if (_isSyncingSteps || isClosed) return;
@@ -1758,40 +2013,28 @@ class ReceiverDashboardController extends GetxController {
       final dateKey = DateFormat('yyyy-MM-dd').format(midnight);
 
       // Hydrate last-synced snapshot from disk cache once so restarts skip unchanged writes.
-      final cacheKey = CacheService.userKey(user.id, 'steps_sync_state');
       if (_lastSyncedStepDate == null) {
-        try {
-          final cached = CacheService.instance.get<Map<String, dynamic>>(
-            cacheKey,
-            fromJson: (j) => Map<String, dynamic>.from(j as Map),
-          );
-          if (cached != null) {
-            _lastSyncedStepDate = cached.data['date']?.toString();
-            _lastSyncedSteps = (cached.data['steps'] as num?)?.toInt();
-          }
-        } catch (_) {}
+        final state = _stepsService.loadSyncState(user.id);
+        _lastSyncedStepDate = state.date;
+        _lastSyncedSteps = state.steps;
       }
 
       // Midnight rollover: flush yesterday's final step total once so steps walked
       // between the last evening tick and 23:59 are not lost.
       if (_lastSyncedStepDate != null && _lastSyncedStepDate != dateKey) {
-        final prevDate = DateTime.tryParse(_lastSyncedStepDate!);
-        if (prevDate != null) {
-          final prevStart = DateTime(prevDate.year, prevDate.month, prevDate.day);
-          final prevEnd = prevStart
-              .add(const Duration(days: 1))
-              .subtract(const Duration(milliseconds: 1));
+        final prevWindow =
+            ReceiverStepsService.buildPriorDayWindow(_lastSyncedStepDate);
+        if (prevWindow != null) {
           try {
-            final prevSteps = await _health.getTotalStepsInInterval(prevStart, prevEnd);
+            final prevSteps = await _health.getTotalStepsInInterval(
+              prevWindow.start,
+              prevWindow.end,
+            );
             if (prevSteps != null && prevSteps >= 0 && prevSteps != _lastSyncedSteps) {
-              await supabase.from('steps_data').upsert(
-                {
-                  'user_id': user.id,
-                  'date': _lastSyncedStepDate!,
-                  'steps': prevSteps,
-                  'updated_at': DateTime.now().toUtc().toIso8601String(),
-                },
-                onConflict: 'user_id,date',
+              await _stepsService.upsertSteps(
+                userId: user.id,
+                dateKey: _lastSyncedStepDate!,
+                steps: prevSteps,
               );
               debugPrint("🌙 Flushed final prior-day steps for $_lastSyncedStepDate: $prevSteps");
             }
@@ -1819,24 +2062,15 @@ class ReceiverDashboardController extends GetxController {
         return;
       }
 
-      await supabase.from('steps_data').upsert(
-        {
-          'user_id': user.id,
-          'date': dateKey,
-          'steps': steps,
-          'updated_at': DateTime.now().toUtc().toIso8601String(),
-        },
-        onConflict: 'user_id,date',
+      await _stepsService.upsertSteps(
+        userId: user.id,
+        dateKey: dateKey,
+        steps: steps,
       );
 
       _lastSyncedStepDate = dateKey;
       _lastSyncedSteps = steps;
-      try {
-        await CacheService.instance.set(cacheKey, {
-          'date': dateKey,
-          'steps': steps,
-        });
-      } catch (_) {}
+      await _stepsService.saveSyncState(user.id, dateKey, steps);
 
       if (Get.isRegistered<ActivityController>()) {
         Get.find<ActivityController>().markActive(syncToServer: false);
@@ -1853,6 +2087,80 @@ class ReceiverDashboardController extends GetxController {
   
   // SOS
   
+  Future<void> _enqueueOfflineSos(String uid, Map<String, dynamic> entry) =>
+      _sosCoordinator.enqueueOfflineSos(uid, entry);
+
+  Future<void> flushPendingOfflineSos() async {
+    final user = supabase.auth.currentUser;
+    if (user == null) return;
+    final items = ReceiverSosCoordinator.pruneExpiredItems(
+      _sosCoordinator.loadPendingOfflineSos(user.id),
+      nowUtc: DateTime.now().toUtc(),
+    );
+    if (items.isEmpty) {
+      await _sosCoordinator.savePendingOfflineSos(user.id, const []);
+      return;
+    }
+
+    final remaining = <Map<String, dynamic>>[];
+    for (final item in items) {
+      try {
+        final sosAlertId = await _insertSosRow(
+          userId: user.id,
+          lat: (item['lat'] as num?)?.toDouble(),
+          lng: (item['lng'] as num?)?.toDouble(),
+          message: item['message']?.toString() ?? 'Emergency SOS triggered (delayed sync)',
+        );
+        final caregiverIds = await _getCaregiverIds();
+        if (caregiverIds.isNotEmpty) {
+          await _notifyAllCaregivers(
+            caregiverIds: caregiverIds,
+            title: item['title']?.toString() ?? 'EMERGENCY SOS',
+            body: item['body']?.toString() ?? 'Delayed SOS alert synced after reconnect.',
+            type: 'sos',
+            extraData: {
+              if (sosAlertId.isNotEmpty) 'sos_alert_id': sosAlertId,
+              'has_location': ((item['lat'] != null && item['lng'] != null)).toString(),
+              'delayed_sync': 'true',
+            },
+          );
+        }
+      } catch (_) {
+        remaining.add(item);
+      }
+    }
+
+    await _sosCoordinator.savePendingOfflineSos(user.id, remaining);
+  }
+
+  /// Inserts an SOS row using `null` when GPS is unavailable, falling back to
+  /// `0.0` ONLY if the live DB rejects NULL with PostgreSQL 23502.
+  Future<String> _insertSosRow({
+    required String userId,
+    required double? lat,
+    required double? lng,
+    required String message,
+  }) =>
+      _sosCoordinator.insertSosRow(
+        userId: userId,
+        lat: lat,
+        lng: lng,
+        message: message,
+      );
+
+  SnackBarAction _callEmergencyAction() {
+    return SnackBarAction(
+      label: 'CALL ${AppConfig.emergencyNumber}',
+      textColor: Colors.white,
+      onPressed: () {
+        unawaited(
+          launchUrl(Uri(scheme: 'tel', path: AppConfig.emergencyNumber))
+              .catchError((_) => false),
+        );
+      },
+    );
+  }
+
   Future<void> sendSOS() async {
     final user = supabase.auth.currentUser;
     if (user == null) return;
@@ -1865,10 +2173,16 @@ class ReceiverDashboardController extends GetxController {
 
     if (kDebugMode) debugPrint("🚨 SEND SOS tapped by ${user.id}");
 
+    bool hasLocation = false;
+    bool usedLastKnown = false;
+    double? lat;
+    double? lng;
+    String msg = 'Emergency SOS triggered';
+    String alertTitle = 'EMERGENCY SOS';
+    String alertBody = 'An SOS alert was triggered!';
+
     try {
-      // Always request a FRESH high-accuracy GPS fix first for SOS (never stale cache first).
       Position? position;
-      bool usedLastKnown = false;
       try {
         position = await Geolocator.getCurrentPosition(
           locationSettings: LocationSettings(
@@ -1884,11 +2198,10 @@ class ReceiverDashboardController extends GetxController {
         } catch (_) {}
       }
 
-      final hasLocation = position != null &&
+      hasLocation = position != null &&
           AdaptiveLocationPolicy.isValidLatLng(position.latitude, position.longitude);
-      final double lat = hasLocation ? position.latitude : 0.0;
-      final double lng = hasLocation ? position.longitude : 0.0;
-      String msg = 'Emergency SOS triggered';
+      lat = hasLocation ? position.latitude : null;
+      lng = hasLocation ? position.longitude : null;
       if (!hasLocation) {
         msg = 'Emergency SOS triggered (Location unavailable)';
       } else if (usedLastKnown) {
@@ -1898,36 +2211,32 @@ class ReceiverDashboardController extends GetxController {
         }
       }
 
-      if (kDebugMode) debugPrint("📍 SOS location: $lat, $lng (valid=$hasLocation, cached=$usedLastKnown)");
+      final senderName = userName.value.trim();
+      final alertCopy = ReceiverSosCoordinator.buildAlertCopy(
+        senderName: senderName,
+        hasLocation: hasLocation,
+        usedLastKnown: usedLastKnown,
+      );
+      alertTitle = alertCopy.title;
+      alertBody = alertCopy.body;
 
-      final insertedRow = await supabase
-          .from('sos_alerts')
-          .insert({
-            'user_id': user.id,
-            'lat': lat,
-            'lng': lng,
-            'message': msg,
-            'handled': false,
-          })
-          .select('id')
-          .single();
-      final sosAlertId = insertedRow['id']?.toString() ?? '';
+      if (kDebugMode) debugPrint("📍 SOS location valid=$hasLocation cached=$usedLastKnown");
 
-      // Notify ALL linked caregivers separately so FCM failure doesn't falsely report DB insert failure.
+      final sosAlertId = await _insertSosRow(
+        userId: user.id,
+        lat: lat,
+        lng: lng,
+        message: msg,
+      );
+
+      // Notify ALL linked caregivers and inspect truthful delivery outcome.
+      int linkedCount = 0;
+      int deliveredCount = 0;
       try {
         final caregiverIds = await _getCaregiverIds();
+        linkedCount = caregiverIds.length;
         if (caregiverIds.isNotEmpty) {
-          final senderName = userName.value.trim();
-          final alertTitle = senderName.isNotEmpty
-              ? 'SOS from $senderName'
-              : 'EMERGENCY SOS';
-          final subject = senderName.isNotEmpty ? senderName : 'Receiver';
-          final alertBody = hasLocation
-              ? (usedLastKnown
-                  ? '$subject triggered an SOS alert (using cached location).'
-                  : '$subject has triggered an SOS alert!')
-              : '$subject triggered an SOS alert (location unavailable).';
-          await _notifyAllCaregivers(
+          final batch = await _notifyAllCaregiversBatch(
             caregiverIds: caregiverIds,
             title: alertTitle,
             body: alertBody,
@@ -1938,6 +2247,7 @@ class ReceiverDashboardController extends GetxController {
               'has_location': hasLocation.toString(),
             },
           );
+          deliveredCount = batch.sentCount;
         }
       } catch (fcmErr) {
         debugPrint("⚠️ SOS saved to DB, but push notification failed: $fcmErr");
@@ -1947,30 +2257,71 @@ class ReceiverDashboardController extends GetxController {
         Get.find<ActivityController>().markActive(syncToServer: false);
       }
 
-      final sosMessage = hasLocation
-          ? "Alert sent to caregiver(s). For immediate emergencies, call ${AppConfig.emergencyNumber}."
-          : "Alert sent (GPS unavailable). For immediate emergencies, call ${AppConfig.emergencyNumber}.";
-      UserErrorMessages.announce(Get.context, 'SOS Request Sent. $sosMessage');
-      AppSnackbar.show(
-        "SOS Request Sent",
-        sosMessage,
-        backgroundColor: Colors.red.shade600,
-        colorText: Colors.white,
-        snackPosition: SnackPosition.BOTTOM,
-        duration: const Duration(seconds: 4),
-      );
+      if (linkedCount > 0 && deliveredCount == linkedCount) {
+        final sosMessage = hasLocation
+            ? "Alert sent to $deliveredCount caregiver(s). For immediate emergencies, call ${AppConfig.emergencyNumber}."
+            : "Alert sent (GPS unavailable). For immediate emergencies, call ${AppConfig.emergencyNumber}.";
+        UserErrorMessages.announce(Get.context, 'SOS Sent. $sosMessage');
+        AppSnackbar.show(
+          "SOS Sent",
+          sosMessage,
+          backgroundColor: Colors.red.shade600,
+          colorText: Colors.white,
+          snackPosition: SnackPosition.BOTTOM,
+          duration: const Duration(seconds: 5),
+        );
+      } else if (deliveredCount > 0 && deliveredCount < linkedCount) {
+        final partialMsg =
+            "Saved & sent to $deliveredCount of $linkedCount caregivers. Call ${AppConfig.emergencyNumber} for immediate help.";
+        UserErrorMessages.announce(Get.context, 'SOS Partially Sent. $partialMsg');
+        AppSnackbar.show(
+          "SOS Partially Sent",
+          partialMsg,
+          backgroundColor: Colors.orange.shade800,
+          colorText: Colors.white,
+          snackPosition: SnackPosition.BOTTOM,
+          duration: const Duration(seconds: 7),
+          action: _callEmergencyAction(),
+        );
+      } else {
+        final notDeliveredMsg = linkedCount == 0
+            ? "No linked caregiver found. Call ${AppConfig.emergencyNumber} directly for help."
+            : "Saved to server, but push notification could not be delivered. Call ${AppConfig.emergencyNumber} directly.";
+        UserErrorMessages.announce(
+          Get.context,
+          'SOS Saved — Push Not Delivered. $notDeliveredMsg',
+        );
+        AppSnackbar.show(
+          "SOS Saved — Push Not Delivered",
+          notDeliveredMsg,
+          backgroundColor: Colors.red.shade800,
+          colorText: Colors.white,
+          snackPosition: SnackPosition.BOTTOM,
+          duration: const Duration(seconds: 8),
+          action: _callEmergencyAction(),
+        );
+      }
     } catch (e) {
       debugPrint("❌ SOS INSERT FAILED: ${e.runtimeType}");
+      await _enqueueOfflineSos(user.id, {
+        'lat': lat,
+        'lng': lng,
+        'message': msg,
+        'title': alertTitle,
+        'body': alertBody,
+        'queued_at': DateTime.now().toUtc().toIso8601String(),
+      });
       final failMsg =
-          "Could not send alert. Please call ${AppConfig.emergencyNumber} / emergency services directly.";
-      UserErrorMessages.announce(Get.context, 'SOS Failed. $failMsg');
+          "Offline — SOS queued for retry. Call ${AppConfig.emergencyNumber} / emergency services now.";
+      UserErrorMessages.announce(Get.context, 'Offline — SOS Queued. $failMsg');
       AppSnackbar.show(
-        "SOS Failed",
+        "Offline — SOS Queued. Call ${AppConfig.emergencyNumber} Now",
         failMsg,
-        backgroundColor: Colors.red.shade700,
+        backgroundColor: Colors.red.shade900,
         colorText: Colors.white,
         snackPosition: SnackPosition.BOTTOM,
-        duration: const Duration(seconds: 6),
+        duration: const Duration(seconds: 10),
+        action: _callEmergencyAction(),
       );
     } finally {
       _isSendingSOS = false;
@@ -2138,9 +2489,16 @@ class ReceiverDashboardController extends GetxController {
 
   /// Returns ALL linked caregiver IDs for the current receiver (never uses
   /// `.maybeSingle()` so multi-caregiver accounts never drop alerts with PGRST116).
-  Future<List<String>> _getCaregiverIds() async {
+  /// Cached in memory with a 5-minute TTL (invalidated on link/unlink/resume/logout).
+  // TODO: add `.eq('status', 'active')` once confirmed by live schema SQL check.
+  Future<List<String>> _getCaregiverIds({bool forceRefresh = false}) async {
     final uid = supabase.auth.currentUser?.id;
     if (uid == null) return const [];
+    final now = DateTime.now();
+    if (!forceRefresh &&
+        isCaregiverIdsCacheValid(cachedAt: _caregiverIdsCachedAt, now: now)) {
+      return _cachedCaregiverIds;
+    }
     final rows = await supabase
         .from('care_links')
         .select('caregiver_id')
@@ -2154,12 +2512,31 @@ class ReceiverDashboardController extends GetxController {
     }
     _cachedCaregiverIds = ids;
     _cachedCaregiverId = ids.isNotEmpty ? ids.first : null;
+    _caregiverIdsCachedAt = now;
     return ids;
   }
 
   Future<String?> _getCaregiverId() async {
     final ids = await _getCaregiverIds();
     return ids.isNotEmpty ? ids.first : null;
+  }
+
+  /// Fans out via batched `send-fcm` (single call with legacy fallback) and
+  /// returns full delivery counts so SOS/alerts can report truthful status.
+  Future<FcmBatchResult> _notifyAllCaregiversBatch({
+    required List<String> caregiverIds,
+    required String title,
+    required String body,
+    required String type,
+    Map<String, String>? extraData,
+  }) {
+    return FcmService.sendBatchNotification(
+      receiverIds: caregiverIds,
+      title: title,
+      body: body,
+      type: type,
+      extraData: extraData,
+    );
   }
 
   /// Fans out an FCM notification to every linked caregiver with per-recipient
@@ -2172,24 +2549,14 @@ class ReceiverDashboardController extends GetxController {
     Map<String, String>? extraData,
   }) async {
     if (caregiverIds.isEmpty) return false;
-    final results = await Future.wait(
-      caregiverIds.map((cid) async {
-        try {
-          final res = await FcmService.sendNotification(
-            receiverId: cid,
-            title: title,
-            body: body,
-            type: type,
-            extraData: extraData,
-          );
-          return res.success;
-        } catch (e) {
-          debugPrint("⚠️ Failed notifying caregiver $cid ($type): $e");
-          return false;
-        }
-      }),
+    final res = await _notifyAllCaregiversBatch(
+      caregiverIds: caregiverIds,
+      title: title,
+      body: body,
+      type: type,
+      extraData: extraData,
     );
-    return results.every((ok) => ok);
+    return res.allDelivered;
   }
 
   Future<void> refreshQuickData() async {

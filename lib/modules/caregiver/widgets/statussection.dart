@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
 import '../../../app/utils/battery_utils.dart';
+import '../../../app/widgets/spinning_refresh_icon.dart';
 import '../controllers/caregiver_dashboard_controller.dart';
 
 class StatusSection extends StatefulWidget {
@@ -175,44 +176,47 @@ class _StatusSectionState extends State<StatusSection>
               const SizedBox(width: 6),
 
               // Sync
-              GestureDetector(
-                onTap: syncing ? null : controller.refreshData,
-                child: Container(
-                  height: 32,
-                  padding: const EdgeInsets.symmetric(horizontal: 9),
-                  decoration: BoxDecoration(
-                    color: syncBgColor,
-                    borderRadius: BorderRadius.circular(20),
-                    border:
-                    Border.all(color: syncBorderColor),
-                  ),
-                  child: Row(
-                    children: [
-                      Text(
-                        _adaptiveSyncLabel(lastSync, now.value),
-                        style: GoogleFonts.manrope(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w600,
-                          color: syncTextColor,
+              Semantics(
+                button: true,
+                enabled: !syncing,
+                label: syncing
+                    ? 'Refreshing receiver location and status'
+                    : 'Refresh receiver location and status',
+                excludeSemantics: true,
+                onTap: syncing
+                    ? null
+                    : () => controller.refreshData(showFeedback: true),
+                child: GestureDetector(
+                  onTap: syncing
+                      ? null
+                      : () => controller.refreshData(showFeedback: true),
+                  child: Container(
+                    height: 32,
+                    padding: const EdgeInsets.symmetric(horizontal: 9),
+                    decoration: BoxDecoration(
+                      color: syncBgColor,
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(color: syncBorderColor),
+                    ),
+                    child: Row(
+                      children: [
+                        Text(
+                          _adaptiveSyncLabel(lastSync, now.value),
+                          style: GoogleFonts.manrope(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                            color: syncTextColor,
+                          ),
                         ),
-                      ),
-                      const SizedBox(width: 4),
-                      TweenAnimationBuilder<double>(
-                        tween: Tween(begin: 0, end: syncing ? 4 : 0),
-                        duration: const Duration(seconds: 1),
-                        builder: (context, value, child) {
-                          return Transform.rotate(
-                            angle: value * 3.14,
-                            child: child,
-                          );
-                        },
-                        child: Icon(
-                          Icons.sync,
+                        const SizedBox(width: 4),
+                        SpinningRefreshIcon(
+                          isSpinning: syncing,
+                          icon: Icons.sync,
                           size: 14,
                           color: syncTextColor,
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
               ),

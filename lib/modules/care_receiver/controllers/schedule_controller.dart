@@ -12,6 +12,7 @@ import '../../../../core/repositories/task_repository.dart';
 import '../../../../core/services/fcm_service.dart';
 import '../../../../core/services/native_alarm_service.dart';
 import '../../../../core/services/reciever_service.dart';
+import '../../../../core/services/repeat_schedule_helper.dart';
 import '../../events/controllers/events_controller.dart';
 import '../../tasks/controllers/task_controller.dart';
 
@@ -126,52 +127,9 @@ class ScheduleController extends GetxController {
       ..sort((a, b) => a.time.compareTo(b.time));
   }
 
-  /// Visibility rules for a task on [day].
-  static bool shouldAppearOnDay(TaskModel task, DateTime day) {
-    if (task.datetime == null) return false;
-
-    final taskStart = DateTime.parse(task.datetime!).toLocal();
-    final taskStartDate = DateTime(
-      taskStart.year,
-      taskStart.month,
-      taskStart.day,
-    );
-    final targetDate = DateTime(day.year, day.month, day.day);
-
-    // Never show before task start date
-    if (targetDate.isBefore(taskStartDate)) return false;
-
-    switch (task.repeatType) {
-      case 'none':
-        return _sameDay(taskStartDate, targetDate);
-
-      case 'tomorrow':
-        final tomorrow = taskStartDate.add(const Duration(days: 1));
-        return _sameDay(taskStartDate, targetDate) ||
-            _sameDay(tomorrow, targetDate);
-
-      case 'daily':
-        return true;
-
-      case 'weekly':
-        return taskStartDate.weekday == targetDate.weekday;
-
-      case 'custom':
-        final weekday = _weekday(targetDate.weekday);
-        final normalizedDays =
-            task.repeatDays.map((d) => d.toLowerCase().trim()).toList();
-        return normalizedDays.contains(weekday);
-
-      default:
-        return false;
-    }
-  }
-
-  static String _weekday(int d) =>
-      ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'][d - 1];
-
-  static bool _sameDay(DateTime a, DateTime b) =>
-      a.year == b.year && a.month == b.month && a.day == b.day;
+  /// Visibility rules for a task on [day]. Delegates to [RepeatScheduleHelper].
+  static bool shouldAppearOnDay(TaskModel task, DateTime day) =>
+      RepeatScheduleHelper.appearsOnDay(task, day);
 
   // loading data with request-generation guard against rapid date switches
   Future<void> loadForCurrentUser(DateTime day) async {
@@ -262,12 +220,12 @@ class ScheduleController extends GetxController {
         }
       }
 
-      // Notify caregiver immediately that today's dose was completed.
+      // Notify all linked caregivers immediately via batched send-fcm.
       try {
-        final caregiverId = await ReceiverService.getLinkedCaregiverId();
-        if (caregiverId != null && caregiverId.isNotEmpty) {
-          await FcmService.sendNotification(
-            receiverId: caregiverId,
+        final caregiverIds = await ReceiverService.getLinkedCaregiverIds();
+        if (caregiverIds.isNotEmpty) {
+          await FcmService.sendBatchNotification(
+            receiverIds: caregiverIds,
             title: 'Dose Taken',
             body: 'Receiver completed: ${saved.title}',
             type: 'task_completed',

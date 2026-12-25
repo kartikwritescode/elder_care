@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:get/get.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../../core/services/adaptive_location_policy.dart';
+import '../../../core/services/consent_service.dart';
 
 class ActivityController extends GetxController {
   final SupabaseClient? _supabase;
@@ -149,6 +150,10 @@ class ActivityController extends GetxController {
     try {
       final user = supabase.auth.currentUser;
       if (user == null) return;
+      if (!ConsentService.hasActiveTrackingConsent(user.id) ||
+          ConsentService.isSharingPaused(user.id)) {
+        return;
+      }
 
       await supabase.from('user_locations').upsert({
         'user_id': user.id,

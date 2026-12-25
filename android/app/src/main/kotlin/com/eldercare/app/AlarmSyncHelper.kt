@@ -9,7 +9,6 @@ import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
-import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -20,24 +19,67 @@ import java.util.concurrent.Executors
 /**
  * Lightweight native background sync helper (zero external dependencies).
  *
- * 1. Immediately flushes `dose_outbox` events (`taken`, `snoozed`, `dismissed`, `missed`)
- *    to Supabase `record_dose_event` RPC even when Flutter is killed.
- * 2. Sends caregiver FCM alerts (`task_completed`, `alarm_snoozed`, `alarm_missed`) via `send-fcm`.
- * 3. Pulls authoritative `tasks` + `events` on `sync_schedules` FCM push to reconcile AlarmManager.
- *
- * All failures safely leave items queued in `dose_outbox` for retry on next app open/resume/alarm.
+ * Phase 3 Hardening:
+ *  - Dedicated urgent executor for SOS acknowledgements (never blocked behind sync).
+ *  - Uses [NativeAuthTokenManager] (locked refresh, 401 retry once, HTTPS check).
+ *  - Splits `dose_outbox` into `rpc_confirmed` vs `fcm_pending` so failed caregiver
+ *    FCM alerts are retried without re-calling RPC or losing the alert!
+ *  - Retry cap (5) + 24h TTL + permanent 4xx drop to stop poison-pill loops.
+ *  - Preserves local `event_*` alarms when `/rest/v1/events` fails during sync.
+ *  - URL-encodes dynamic query IDs and scrubs UUIDs/URLs from release Log.w/e.
  */
 object AlarmSyncHelper {
     private const val TAG = "AlarmSyncHelper"
-    private val executor = Executors.newSingleThreadExecutor()
+    private const val MAX_OUTBOX_RETRIES = 5
+    private const val MAX_OUTBOX_AGE_MS = 24 * 60 * 60 * 1000L
+    private val syncExecutor = Executors.newSingleThreadExecutor()
+    private val sosExecutor = Executors.newSingleThreadExecutor()
+    private const val CAREGIVER_CACHE_TTL_MS = 5 * 60 * 1000L
+    @Volatile
+    private var cachedCaregiverUserId: String = ""
+    @Volatile
+    private var cachedCaregiverIds: List<String> = emptyList()
+    @Volatile
+    private var cachedCaregiverAtMs: Long = 0L
+
+    private fun fetchCaregiverIdsCached(auth: SupabaseAuthContext): List<String> {
+        val now = System.currentTimeMillis()
+        if (cachedCaregiverUserId == auth.userId &&
+            cachedCaregiverIds.isNotEmpty() &&
+            (now - cachedCaregiverAtMs) in 0 until CAREGIVER_CACHE_TTL_MS
+        ) {
+            return cachedCaregiverIds
+        }
+        val encodedUid = NativeAuthTokenManager.encodeQueryValue(auth.userId)
+        val (_, pair) = fetchJsonArrayWithStatus(
+            auth,
+            "${auth.supabaseUrl}/rest/v1/care_links?receiver_id=eq.$encodedUid&select=caregiver_id"
+        )
+        val fetched = mutableListOf<String>()
+        if (pair != null) {
+            for (i in 0 until pair.length()) {
+                val cid = pair.optJSONObject(i)?.optString("caregiver_id")?.trim().orEmpty()
+                if (cid.isNotEmpty() && !fetched.contains(cid)) fetched.add(cid)
+            }
+        }
+        val resolved = fetched.ifEmpty {
+            listOfNotNull(auth.caregiverId).filter { it.isNotBlank() }
+        }
+        if (resolved.isNotEmpty()) {
+            cachedCaregiverUserId = auth.userId
+            cachedCaregiverIds = resolved
+            cachedCaregiverAtMs = now
+        }
+        return resolved
+    }
 
     fun flushOutboxAsync(context: Context, onComplete: (() -> Unit)? = null) {
         val appContext = context.applicationContext
-        executor.execute {
+        syncExecutor.execute {
             try {
                 flushOutboxBlocking(appContext)
             } catch (e: Exception) {
-                Log.w(TAG, "flushOutboxAsync error", e)
+                Log.w(TAG, "flushOutboxAsync error (${e.javaClass.simpleName})")
             } finally {
                 onComplete?.invoke()
             }
@@ -46,11 +88,11 @@ object AlarmSyncHelper {
 
     fun syncSchedulesFromServerAsync(context: Context, onComplete: (() -> Unit)? = null) {
         val appContext = context.applicationContext
-        executor.execute {
+        syncExecutor.execute {
             try {
                 syncSchedulesFromServerBlocking(appContext)
             } catch (e: Exception) {
-                Log.w(TAG, "syncSchedulesFromServerAsync error", e)
+                Log.w(TAG, "syncSchedulesFromServerAsync error (${e.javaClass.simpleName})")
             } finally {
                 onComplete?.invoke()
             }
@@ -68,11 +110,11 @@ object AlarmSyncHelper {
             return
         }
         val appContext = context.applicationContext
-        executor.execute {
+        sosExecutor.execute {
             try {
                 markSosAlertHandledBlocking(appContext, cleanId)
             } catch (e: Exception) {
-                Log.w(TAG, "markSosAlertHandledAsync error for $cleanId", e)
+                Log.w(TAG, "markSosAlertHandledAsync error (${e.javaClass.simpleName})")
                 AlarmScheduler.addPendingHandledSosId(appContext, cleanId)
             } finally {
                 onComplete?.invoke()
@@ -84,17 +126,45 @@ object AlarmSyncHelper {
         val cleanId = sosAlertId.trim()
         if (cleanId.isEmpty()) return false
 
-        val rawAuth = GeofencePrefs.getAuthContext(context)
-        if (rawAuth == null) {
-            Log.w(TAG, "No auth context available to mark SOS $cleanId handled; queuing locally")
+        val initialAuth = NativeAuthTokenManager.getValidAuth(context)
+        if (initialAuth == null) {
+            Log.w(TAG, "No valid auth context to mark SOS handled; queuing locally")
             AlarmScheduler.addPendingHandledSosId(context, cleanId)
             return false
         }
 
-        val auth = refreshTokenIfNeeded(context, rawAuth) ?: rawAuth
+        val (_, codeOpt) = NativeAuthTokenManager.executeWith401Retry(
+            context = context,
+            initialAuth = initialAuth,
+            statusOf = { it }
+        ) { auth ->
+            patchSosHandledHttp(auth, cleanId)
+        }
+        val code = codeOpt ?: -1
+
+        return when {
+            code in 200..299 -> {
+                Log.i(TAG, "Marked sos_alerts handled=true (HTTP $code)")
+                AlarmScheduler.clearPendingHandledSosIds(context, setOf(cleanId))
+                true
+            }
+            code == 400 || code == 404 -> {
+                Log.w(TAG, "sos_alerts PATCH returned HTTP $code; clearing stale pending state")
+                AlarmScheduler.clearPendingHandledSosIds(context, setOf(cleanId))
+                false
+            }
+            else -> {
+                Log.w(TAG, "sos_alerts PATCH returned HTTP $code; queuing for retry")
+                AlarmScheduler.addPendingHandledSosId(context, cleanId)
+                false
+            }
+        }
+    }
+
+    private fun patchSosHandledHttp(auth: SupabaseAuthContext, cleanId: String): Int {
         var conn: HttpURLConnection? = null
         return try {
-            val encodedId = URLEncoder.encode(cleanId, "UTF-8")
+            val encodedId = NativeAuthTokenManager.encodeQueryValue(cleanId)
             val url = URL("${auth.supabaseUrl}/rest/v1/sos_alerts?id=eq.$encodedId")
             val body = JSONObject().put("handled", true).toString()
             conn = (url.openConnection() as HttpURLConnection).apply {
@@ -109,76 +179,56 @@ object AlarmSyncHelper {
                 OutputStreamWriter(outputStream, Charsets.UTF_8).use { it.write(body) }
             }
             val code = conn.responseCode
-            when {
-                code in 200..299 -> {
-                    Log.i(TAG, "Marked sos_alerts id=$cleanId handled=true (HTTP $code)")
-                    AlarmScheduler.clearPendingHandledSosIds(context, setOf(cleanId))
-                    true
-                }
-                code == 400 || code == 404 -> {
-                    // Row no longer exists or ID invalid; clear stale local pending state.
-                    Log.w(TAG, "sos_alerts PATCH returned HTTP $code for id=$cleanId; clearing stale pending state")
-                    AlarmScheduler.clearPendingHandledSosIds(context, setOf(cleanId))
-                    false
-                }
-                else -> {
-                    Log.w(TAG, "sos_alerts PATCH returned HTTP $code for id=$cleanId; queuing for retry")
-                    AlarmScheduler.addPendingHandledSosId(context, cleanId)
-                    false
-                }
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed PATCHing sos_alerts id=$cleanId; queuing for retry", e)
-            AlarmScheduler.addPendingHandledSosId(context, cleanId)
-            false
+            if (code !in 200..299) NativeAuthTokenManager.drainErrorStream(conn)
+            code
+        } catch (_: Exception) {
+            -1
         } finally {
             conn?.disconnect()
         }
     }
 
-    private fun refreshTokenIfNeeded(context: Context, auth: SupabaseAuthContext): SupabaseAuthContext? {
-        val now = System.currentTimeMillis()
-        if (auth.tokenExpiresAtMs > now + 30_000L) return auth
-        val refreshToken = auth.refreshToken?.takeIf { it.isNotBlank() } ?: return auth
+    internal data class DoseRpcResult(
+        val ok: Boolean,
+        val isDuplicate: Boolean = false,
+        val httpStatus: Int = -1
+    )
 
-        var conn: HttpURLConnection? = null
-        return try {
-            val url = URL("${auth.supabaseUrl}/auth/v1/token?grant_type=refresh_token")
-            val body = JSONObject().put("refresh_token", refreshToken).toString()
-            conn = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = 6_000
-                readTimeout = 6_000
-                setRequestProperty("Content-Type", "application/json")
-                setRequestProperty("apikey", auth.supabaseAnonKey)
-                doOutput = true
-                OutputStreamWriter(outputStream, Charsets.UTF_8).use { it.write(body) }
-            }
-            if (conn.responseCode in 200..299) {
-                val response = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }
-                val json = JSONObject(response)
-                val newAccess = json.optString("access_token")
-                val newRefresh = json.optString("refresh_token").ifBlank { refreshToken }
-                val expiresIn = json.optLong("expires_in", 3600L)
-                if (newAccess.isNotBlank()) {
-                    val newExpiresAt = System.currentTimeMillis() + expiresIn * 1000L
-                    GeofencePrefs.updateTokens(context, newAccess, newRefresh, newExpiresAt)
-                    auth.copy(
-                        accessToken = newAccess,
-                        refreshToken = newRefresh,
-                        tokenExpiresAtMs = newExpiresAt
-                    )
-                } else auth
-            } else auth
-        } catch (e: Exception) {
-            Log.w(TAG, "Token refresh skipped/failed", e)
-            auth
-        } finally {
-            conn?.disconnect()
-        }
+    internal enum class OutboxDisposition {
+        REMOVE,
+        MARK_RPC_CONFIRMED_RETRY_FCM,
+        RETRY_LATER
     }
 
-    private data class DoseRpcResult(val ok: Boolean, val isDuplicate: Boolean = false)
+    /**
+     * Pure helper for JVM unit tests determining next state for a dose_outbox item.
+     */
+    internal fun computeOutboxDisposition(
+        rpcOk: Boolean,
+        isDuplicate: Boolean,
+        rpcStatus: Int,
+        needsCaregiverAlert: Boolean,
+        fcmSent: Boolean,
+        retryCount: Int,
+        ageMs: Long
+    ): OutboxDisposition {
+        val isPermanentClientError = rpcStatus in listOf(400, 403, 404, 422)
+        if (!rpcOk) {
+            return if (isPermanentClientError || retryCount >= MAX_OUTBOX_RETRIES || ageMs > MAX_OUTBOX_AGE_MS) {
+                OutboxDisposition.REMOVE
+            } else {
+                OutboxDisposition.RETRY_LATER
+            }
+        }
+        if (needsCaregiverAlert && !isDuplicate && !fcmSent) {
+            return if (retryCount >= MAX_OUTBOX_RETRIES || ageMs > MAX_OUTBOX_AGE_MS) {
+                OutboxDisposition.REMOVE
+            } else {
+                OutboxDisposition.MARK_RPC_CONFIRMED_RETRY_FCM
+            }
+        }
+        return OutboxDisposition.REMOVE
+    }
 
     private fun flushOutboxBlocking(context: Context) {
         val pending = AlarmScheduler.claimPendingDoseEvents(context)
@@ -192,8 +242,9 @@ object AlarmSyncHelper {
         val confirmedIds = mutableSetOf<String>()
 
         try {
-            val rawAuth = GeofencePrefs.getAuthContext(context) ?: return
-            val auth = refreshTokenIfNeeded(context, rawAuth) ?: return
+            val initialAuth = NativeAuthTokenManager.getValidAuth(context) ?: return
+            var auth: SupabaseAuthContext = initialAuth
+            val nowMs = System.currentTimeMillis()
 
             for (i in 0 until pending.length()) {
                 val event = pending.optJSONObject(i) ?: continue
@@ -201,51 +252,124 @@ object AlarmSyncHelper {
                 val rootTaskId = event.optString("root_task_id")
                 val action = event.optString("action")
                 val title = event.optString("title", "Medication")
-                val scheduledForMs = event.optLong("scheduled_for_ms", System.currentTimeMillis())
+                val scheduledForMs = event.optLong("scheduled_for_ms", nowMs)
                 val localDate = event.optString("local_date", AlarmScheduler.formatLocalDate(scheduledForMs))
-                val actedAtMs = event.optLong("acted_at_ms", System.currentTimeMillis())
+                val actedAtMs = event.optLong("acted_at_ms", nowMs)
                 val snoozeCount = event.optInt("snooze_count", 0)
+                val alreadyRpcConfirmed = event.optBoolean("rpc_confirmed", false)
+                val prevRetries = event.optInt("retry_count", 0)
+                val ageMs = (nowMs - actedAtMs).coerceAtLeast(0L)
 
                 val taskIdLong = rootTaskId.toLongOrNull()
-                val rpcResult = if (taskIdLong != null) {
-                    callRecordDoseEventRpc(
-                        auth = auth,
-                        taskId = taskIdLong,
-                        scheduledForIso = toUtcIso(scheduledForMs),
-                        localDate = localDate,
-                        action = action,
-                        actedAtIso = toUtcIso(actedAtMs),
-                        snoozeCount = snoozeCount,
-                        clientEventId = clientEventId,
-                        title = title
-                    )
+                val rpcResult = if (alreadyRpcConfirmed) {
+                    DoseRpcResult(ok = true, isDuplicate = false, httpStatus = 200)
+                } else if (taskIdLong != null) {
+                    val (updatedAuth, res) = NativeAuthTokenManager.executeWith401Retry(
+                        context = context,
+                        initialAuth = auth,
+                        statusOf = { it.httpStatus }
+                    ) { activeAuth ->
+                        callRecordDoseEventRpc(
+                            auth = activeAuth,
+                            taskId = taskIdLong,
+                            scheduledForIso = toUtcIso(scheduledForMs),
+                            localDate = localDate,
+                            action = action,
+                            actedAtIso = toUtcIso(actedAtMs),
+                            snoozeCount = snoozeCount,
+                            clientEventId = clientEventId,
+                            title = title
+                        )
+                    }
+                    if (updatedAuth != null) auth = updatedAuth
+                    res ?: DoseRpcResult(ok = false, httpStatus = -1)
                 } else {
-                    // Non-numeric ID (e.g., event_<id> or UUID alarm_instances) -> try alarm_instances ack.
-                    DoseRpcResult(ok = acknowledgeLegacyAlarmInstance(auth, rootTaskId, toUtcIso(actedAtMs)))
+                    val (updatedAuth, status) = NativeAuthTokenManager.executeWith401Retry(
+                        context = context,
+                        initialAuth = auth,
+                        statusOf = { it }
+                    ) { activeAuth ->
+                        acknowledgeLegacyAlarmInstance(activeAuth, rootTaskId, toUtcIso(actedAtMs))
+                    }
+                    if (updatedAuth != null) auth = updatedAuth
+                    val code = status ?: -1
+                    DoseRpcResult(ok = code in 200..299, httpStatus = code)
                 }
 
-                // Notify caregiver exactly once per client_event_id and only after confirmed new write.
-                if (rpcResult.ok && !rpcResult.isDuplicate && !auth.caregiverId.isNullOrBlank()) {
+                val caregiverIds = if (action in setOf("taken", "snoozed", "missed", "dismissed")) {
+                    fetchCaregiverIdsCached(auth)
+                } else {
+                    emptyList()
+                }
+                val needsCaregiverAlert = caregiverIds.isNotEmpty()
+                var fcmSent = false
+
+                // Notify ALL linked caregivers once per client_event_id and only after confirmed write.
+                if (rpcResult.ok && !rpcResult.isDuplicate && needsCaregiverAlert) {
                     if (AlarmScheduler.tryClaimDoseNotification(context, clientEventId)) {
-                        val sent = notifyCaregiverBestEffort(
-                            auth = auth,
-                            caregiverId = auth.caregiverId,
-                            title = title,
-                            action = action,
-                            alarmId = rootTaskId,
-                            snoozeCount = snoozeCount,
-                            clientEventId = clientEventId
-                        )
-                        if (!sent) {
+                        val (updatedAuth, sentOpt) = NativeAuthTokenManager.executeWith401Retry(
+                            context = context,
+                            initialAuth = auth,
+                            statusOf = { it.first }
+                        ) { activeAuth ->
+                            notifyCaregiversBestEffort(
+                                auth = activeAuth,
+                                caregiverIds = caregiverIds,
+                                title = title,
+                                action = action,
+                                alarmId = rootTaskId,
+                                snoozeCount = snoozeCount,
+                                clientEventId = clientEventId
+                            )
+                        }
+                        if (updatedAuth != null) auth = updatedAuth
+                        fcmSent = sentOpt?.second == true
+                        if (!fcmSent) {
                             AlarmScheduler.releaseDoseNotificationClaim(context, clientEventId)
                         }
                     } else {
-                        Log.i(TAG, "Skipping duplicate caregiver push for client_event_id=$clientEventId")
+                        fcmSent = true
+                        Log.d(TAG, "Skipping duplicate caregiver push for already-claimed dose event")
                     }
                 }
 
-                if (rpcResult.ok && clientEventId.isNotBlank()) {
-                    confirmedIds.add(clientEventId)
+                val nextRetries = prevRetries + 1
+                when (
+                    computeOutboxDisposition(
+                        rpcOk = rpcResult.ok,
+                        isDuplicate = rpcResult.isDuplicate,
+                        rpcStatus = rpcResult.httpStatus,
+                        needsCaregiverAlert = needsCaregiverAlert,
+                        fcmSent = fcmSent,
+                        retryCount = nextRetries,
+                        ageMs = ageMs
+                    )
+                ) {
+                    OutboxDisposition.REMOVE -> {
+                        if (clientEventId.isNotBlank()) confirmedIds.add(clientEventId)
+                    }
+                    OutboxDisposition.MARK_RPC_CONFIRMED_RETRY_FCM -> {
+                        if (clientEventId.isNotBlank()) {
+                            AlarmScheduler.updateDoseOutboxItem(
+                                context = context,
+                                clientEventId = clientEventId,
+                                rpcConfirmed = true,
+                                fcmPending = true,
+                                retryCount = nextRetries
+                            )
+                        }
+                    }
+                    OutboxDisposition.RETRY_LATER -> {
+                        if (clientEventId.isNotBlank()) {
+                            AlarmScheduler.updateDoseOutboxItem(
+                                context = context,
+                                clientEventId = clientEventId,
+                                rpcConfirmed = alreadyRpcConfirmed,
+                                fcmPending = alreadyRpcConfirmed,
+                                retryCount = nextRetries
+                            )
+                        }
+                    }
                 }
             }
         } finally {
@@ -298,25 +422,26 @@ object AlarmSyncHelper {
             when {
                 code in 200..299 -> {
                     val responseText = try {
-                        BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }
+                        BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
                     } catch (_: Exception) {
                         ""
                     }
                     val isDup = parseDuplicateFlag(responseText)
-                    DoseRpcResult(ok = true, isDuplicate = isDup)
+                    DoseRpcResult(ok = true, isDuplicate = isDup, httpStatus = code)
                 }
                 code == HttpURLConnection.HTTP_CONFLICT -> {
-                    Log.i(TAG, "record_dose_event returned HTTP 409 (duplicate $clientEventId)")
-                    DoseRpcResult(ok = true, isDuplicate = true)
+                    Log.i(TAG, "record_dose_event returned HTTP 409 (duplicate)")
+                    DoseRpcResult(ok = true, isDuplicate = true, httpStatus = code)
                 }
                 else -> {
-                    Log.w(TAG, "record_dose_event RPC returned HTTP $code; leaving event in outbox")
-                    DoseRpcResult(ok = false)
+                    NativeAuthTokenManager.drainErrorStream(conn)
+                    Log.w(TAG, "record_dose_event RPC returned HTTP $code")
+                    DoseRpcResult(ok = false, httpStatus = code)
                 }
             }
         } catch (e: Exception) {
-            Log.w(TAG, "record_dose_event RPC failed; leaving event in outbox", e)
-            DoseRpcResult(ok = false)
+            Log.w(TAG, "record_dose_event RPC failed (${e.javaClass.simpleName})")
+            DoseRpcResult(ok = false, httpStatus = -1)
         } finally {
             conn?.disconnect()
         }
@@ -339,11 +464,12 @@ object AlarmSyncHelper {
         auth: SupabaseAuthContext,
         instanceId: String,
         actedAtIso: String
-    ): Boolean {
-        if (instanceId.startsWith("event_") || instanceId == "SOS") return false
+    ): Int {
+        if (instanceId.startsWith("event_") || instanceId == "SOS") return 400
         var conn: HttpURLConnection? = null
         return try {
-            val url = URL("${auth.supabaseUrl}/rest/v1/alarm_instances?id=eq.$instanceId")
+            val encodedId = NativeAuthTokenManager.encodeQueryValue(instanceId)
+            val url = URL("${auth.supabaseUrl}/rest/v1/alarm_instances?id=eq.$encodedId")
             val body = JSONObject()
                 .put("status", "acknowledged")
                 .put("acknowledged_at", actedAtIso)
@@ -359,49 +485,54 @@ object AlarmSyncHelper {
                 doOutput = true
                 OutputStreamWriter(outputStream, Charsets.UTF_8).use { it.write(body) }
             }
-            conn.responseCode in 200..299
+            val code = conn.responseCode
+            if (code !in 200..299) NativeAuthTokenManager.drainErrorStream(conn)
+            code
         } catch (_: Exception) {
-            false
+            -1
         } finally {
             conn?.disconnect()
         }
     }
 
-    private fun notifyCaregiverBestEffort(
+    private fun notifyCaregiversBestEffort(
         auth: SupabaseAuthContext,
-        caregiverId: String,
+        caregiverIds: List<String>,
         title: String,
         action: String,
         alarmId: String,
         snoozeCount: Int,
         clientEventId: String = ""
-    ): Boolean {
-        val (type, notifTitle, notifBody) = when (action) {
-            "taken" -> Triple("task_completed", "Dose Taken", "Care receiver took: $title")
-            "snoozed" -> Triple("alarm_snoozed", "Dose Snoozed", "Care receiver snoozed $title (#$snoozeCount)")
-            "missed" -> Triple("alarm_missed", "Missed Dose Alert!", "Care receiver missed: $title")
-            "dismissed" -> Triple("alarm_dismissed", "Reminder Dismissed", "Care receiver dismissed $title without marking taken")
-            else -> return false
+    ): Pair<Int, Boolean> {
+        if (caregiverIds.isEmpty()) return 400 to false
+        val (type, channelId, notifTitle, notifBody) = when (action) {
+            "taken" -> Quad("task_completed", "update_channel", "Dose Taken", "Care receiver took: $title")
+            "snoozed" -> Quad("alarm_snoozed", "update_channel", "Dose Snoozed", "Care receiver snoozed $title (#$snoozeCount)")
+            "missed" -> Quad("alarm_missed", "alarm_channel", "Missed Dose Alert!", "Care receiver missed: $title")
+            "dismissed" -> Quad("alarm_dismissed", "update_channel", "Reminder Dismissed", "Care receiver dismissed $title without marking taken")
+            else -> return 400 to false
         }
+
+        val payload = JSONObject().apply {
+            put("receiverIds", JSONArray(caregiverIds))
+            put("data", JSONObject().apply {
+                put("type", type)
+                put("channel_id", channelId)
+                put("alarm_id", alarmId)
+                put("title", notifTitle)
+                put("body", notifBody)
+                put("action", action)
+                if (clientEventId.isNotBlank()) put("client_event_id", clientEventId)
+            })
+            put("notification", JSONObject().apply {
+                put("title", notifTitle)
+                put("body", notifBody)
+            })
+        }.toString()
 
         var conn: HttpURLConnection? = null
         return try {
             val url = URL("${auth.supabaseUrl}/functions/v1/send-fcm")
-            val payload = JSONObject().apply {
-                put("receiverId", caregiverId)
-                put("data", JSONObject().apply {
-                    put("type", type)
-                    put("alarm_id", alarmId)
-                    put("title", notifTitle)
-                    put("body", notifBody)
-                    put("action", action)
-                    if (clientEventId.isNotBlank()) put("client_event_id", clientEventId)
-                })
-                put("notification", JSONObject().apply {
-                    put("title", notifTitle)
-                    put("body", notifBody)
-                })
-            }.toString()
             conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 5_000
@@ -413,15 +544,66 @@ object AlarmSyncHelper {
                 OutputStreamWriter(outputStream, Charsets.UTF_8).use { it.write(payload) }
             }
             val code = conn.responseCode
-            Log.d(TAG, "Caregiver alert ($type) HTTP $code")
-            code in 200..299
+            if (code in 200..299) {
+                val respText = try {
+                    BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+                } catch (_: Exception) {
+                    ""
+                }
+                val retryable = HeartbeatWorker.parseRetryableRecipientsFromBatch(respText, caregiverIds)
+                Log.d(TAG, "Caregiver batch alert ($type, count=${caregiverIds.size}) HTTP $code")
+                return code to retryable.isEmpty()
+            }
+            NativeAuthTokenManager.drainErrorStream(conn)
+            if (code == 400) {
+                // Backward-compatible fallback for legacy single-recipient send-fcm.
+                var allOk = true
+                var lastCode = code
+                for (cid in caregiverIds) {
+                    val single = JSONObject(payload).apply {
+                        remove("receiverIds")
+                        put("receiverId", cid)
+                    }.toString()
+                    val (sc, ok) = postSingleSendFcm(auth, single)
+                    lastCode = sc
+                    if (!ok) allOk = false
+                }
+                return lastCode to allOk
+            }
+            code to false
         } catch (e: Exception) {
-            Log.w(TAG, "Caregiver alert ($type) failed", e)
-            false
+            Log.w(TAG, "Caregiver batch alert ($type) failed (${e.javaClass.simpleName})")
+            -1 to false
         } finally {
             conn?.disconnect()
         }
     }
+
+    private fun postSingleSendFcm(auth: SupabaseAuthContext, payload: String): Pair<Int, Boolean> {
+        var conn: HttpURLConnection? = null
+        return try {
+            val url = URL("${auth.supabaseUrl}/functions/v1/send-fcm")
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 5_000
+                readTimeout = 5_000
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("apikey", auth.supabaseAnonKey)
+                setRequestProperty("Authorization", "Bearer ${auth.accessToken}")
+                doOutput = true
+                OutputStreamWriter(outputStream, Charsets.UTF_8).use { it.write(payload) }
+            }
+            val code = conn.responseCode
+            if (code !in 200..299) NativeAuthTokenManager.drainErrorStream(conn)
+            code to (code in 200..299)
+        } catch (_: Exception) {
+            -1 to false
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
     /**
      * Resolves the next valid trigger time for a server-pulled task during reconciliation.
@@ -477,16 +659,24 @@ object AlarmSyncHelper {
     }
 
     private fun syncSchedulesFromServerBlocking(context: Context) {
-        val rawAuth = GeofencePrefs.getAuthContext(context) ?: return
-        val auth = refreshTokenIfNeeded(context, rawAuth) ?: return
+        val initialAuth = NativeAuthTokenManager.getValidAuth(context) ?: return
         val now = System.currentTimeMillis()
         val records = mutableListOf<AlarmScheduleRecord>()
+        val encodedUserId = NativeAuthTokenManager.encodeQueryValue(initialAuth.userId)
 
-        // 1. Fetch active tasks for receiver
-        val tasksArr = fetchJsonArray(
-            auth,
-            "${auth.supabaseUrl}/rest/v1/tasks?receiver_id=eq.${auth.userId}&alarm_enabled=eq.true&select=*"
-        ) ?: return // Keep existing alarms untouched on network error
+        // 1. Fetch active tasks for receiver (with single 401 retry)
+        val (authAfterTasks, tasksPair) = NativeAuthTokenManager.executeWith401Retry(
+            context = context,
+            initialAuth = initialAuth,
+            statusOf = { it.first }
+        ) { activeAuth ->
+            fetchJsonArrayWithStatus(
+                activeAuth,
+                "${activeAuth.supabaseUrl}/rest/v1/tasks?receiver_id=eq.$encodedUserId&alarm_enabled=eq.true&select=*"
+            )
+        }
+        val tasksArr = tasksPair?.second ?: return // Keep existing alarms untouched on network error
+        val auth = authAfterTasks ?: initialAuth
 
         for (i in 0 until tasksArr.length()) {
             val row = tasksArr.optJSONObject(i) ?: continue
@@ -546,12 +736,19 @@ object AlarmSyncHelper {
             )
         }
 
-        // 2. Fetch upcoming events for receiver
-        val nowIso = toUtcIso(now - AlarmScheduler.PAST_GRACE_MS)
-        val eventsArr = fetchJsonArray(
-            auth,
-            "${auth.supabaseUrl}/rest/v1/events?receiver_id=eq.${auth.userId}&event_time=gte.$nowIso&select=*"
-        )
+        // 2. Fetch upcoming events for receiver (preserve local event_* if this request fails!)
+        val nowIso = NativeAuthTokenManager.encodeQueryValue(toUtcIso(now - AlarmScheduler.PAST_GRACE_MS))
+        val (_, eventsPair) = NativeAuthTokenManager.executeWith401Retry(
+            context = context,
+            initialAuth = auth,
+            statusOf = { it.first }
+        ) { activeAuth ->
+            fetchJsonArrayWithStatus(
+                activeAuth,
+                "${activeAuth.supabaseUrl}/rest/v1/events?receiver_id=eq.$encodedUserId&event_time=gte.$nowIso&select=*"
+            )
+        }
+        val eventsArr = eventsPair?.second
         if (eventsArr != null) {
             for (i in 0 until eventsArr.length()) {
                 val row = eventsArr.optJSONObject(i) ?: continue
@@ -575,12 +772,18 @@ object AlarmSyncHelper {
                     )
                 )
             }
+        } else {
+            Log.w(TAG, "Events fetch failed during sync; preserving existing local event_* alarms")
         }
 
-        AlarmScheduler.syncSnapshot(context, records)
+        AlarmScheduler.syncSnapshot(
+            context = context,
+            snapshot = records,
+            preserveExistingEvents = (eventsArr == null)
+        )
     }
 
-    private fun fetchJsonArray(auth: SupabaseAuthContext, urlString: String): JSONArray? {
+    private fun fetchJsonArrayWithStatus(auth: SupabaseAuthContext, urlString: String): Pair<Int, JSONArray?> {
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
@@ -590,16 +793,20 @@ object AlarmSyncHelper {
                 setRequestProperty("apikey", auth.supabaseAnonKey)
                 setRequestProperty("Authorization", "Bearer ${auth.accessToken}")
             }
-            if (conn.responseCode in 200..299) {
-                val text = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }
-                JSONArray(text)
+            val code = conn.responseCode
+            if (code in 200..299) {
+                val text = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+                code to JSONArray(text)
             } else {
-                Log.w(TAG, "GET $urlString returned HTTP ${conn.responseCode}")
-                null
+                NativeAuthTokenManager.drainErrorStream(conn)
+                val safePath = urlString.substringAfter("/rest/v1/", "rest").substringBefore('?')
+                Log.w(TAG, "GET $safePath returned HTTP $code")
+                code to null
             }
         } catch (e: Exception) {
-            Log.w(TAG, "GET $urlString failed", e)
-            null
+            val safePath = urlString.substringAfter("/rest/v1/", "rest").substringBefore('?')
+            Log.w(TAG, "GET $safePath failed (${e.javaClass.simpleName})")
+            -1 to null
         } finally {
             conn?.disconnect()
         }

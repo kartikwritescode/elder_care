@@ -1,6 +1,6 @@
 package com.eldercare.app
 
-import android.app.KeyguardManager
+import android.app.NotificationManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -18,6 +18,7 @@ import androidx.core.content.ContextCompat
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 class AlarmActivity : ComponentActivity() {
     private var tvTime: TextView? = null
@@ -43,6 +44,7 @@ class AlarmActivity : ComponentActivity() {
     private var currentIsSOS: Boolean = false
     private var currentSosAlertId: String? = null
     private var currentSosBody: String? = null
+    private val hasActed = AtomicBoolean(false)
 
     private val alarmBroadcastReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -77,13 +79,13 @@ class AlarmActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
             setTurnScreenOn(true)
-            val keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
-            keyguardManager.requestDismissKeyguard(this, null)
+            // Keep screen awake on API 27+ without forcing a PIN/biometric prompt
+            // over urgent SOS or medication buttons.
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else {
             @Suppress("DEPRECATION")
             window.addFlags(
                 WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-                    WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD or
                     WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
                     WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
             )
@@ -112,14 +114,20 @@ class AlarmActivity : ComponentActivity() {
         bindFromIntent(intent)
 
         btnStop?.setOnClickListener {
+            if (!hasActed.compareAndSet(false, true)) return@setOnClickListener
             Log.d("ALARM_DEBUG", "Alarm dismissed by user: $currentAlarmId")
             if (currentIsSOS) {
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                nm?.cancel(AlarmScheduler.requestCodeFor("fcm_fs_notif", currentAlarmId))
+                nm?.cancel(AlarmScheduler.requestCodeFor("alarm_service_notif", currentAlarmId))
                 val sosId = currentSosAlertId
                 if (!sosId.isNullOrEmpty()) {
                     AlarmScheduler.addPendingHandledSosId(this, sosId)
                     AlarmSyncHelper.markSosAlertHandledAsync(this, sosId)
                 }
-            } else if (currentRootTaskId != "unknown") {
+            } else if (currentRootTaskId != "unknown" &&
+                !AlarmScheduler.wasOccurrenceActed(this, currentRootTaskId, currentScheduledForMs)
+            ) {
                 AlarmScheduler.cancelSnoozesOnly(this, currentRootTaskId)
                 AlarmScheduler.enqueueDoseEvent(
                     context = this,
@@ -138,46 +146,52 @@ class AlarmActivity : ComponentActivity() {
 
         btnSnooze?.setOnClickListener {
             if (currentIsSOS || currentSnoozeCount >= currentMaxSnoozes) return@setOnClickListener
+            if (!hasActed.compareAndSet(false, true)) return@setOnClickListener
             val nextCount = currentSnoozeCount + 1
             val snoozeTime = System.currentTimeMillis() + (currentSnoozeMinutes * 60 * 1000L)
             val normalizedSnoozeId = AlarmScheduler.snoozeIdFor(currentRootTaskId)
 
             Log.d("ALARM_DEBUG", "Alarm snoozed ($nextCount/$currentMaxSnoozes) for $currentSnoozeMinutes mins: $normalizedSnoozeId")
 
-            AlarmScheduler.scheduleRecord(
-                context = this,
-                record = AlarmScheduleRecord(
-                    id = normalizedSnoozeId,
-                    triggerTime = snoozeTime,
-                    title = currentTitle,
-                    dosage = currentDosage,
-                    instructions = currentInstructions,
-                    repeatType = "none",
-                    snoozeCount = nextCount,
-                    maxSnoozes = currentMaxSnoozes,
-                    snoozeMinutes = currentSnoozeMinutes,
-                    scheduledForMs = currentScheduledForMs
-                ),
-                skipIfPast = false
-            )
+            if (!AlarmScheduler.wasOccurrenceActed(this, currentRootTaskId, currentScheduledForMs)) {
+                AlarmScheduler.scheduleRecord(
+                    context = this,
+                    record = AlarmScheduleRecord(
+                        id = normalizedSnoozeId,
+                        triggerTime = snoozeTime,
+                        title = currentTitle,
+                        dosage = currentDosage,
+                        instructions = currentInstructions,
+                        repeatType = "none",
+                        snoozeCount = nextCount,
+                        maxSnoozes = currentMaxSnoozes,
+                        snoozeMinutes = currentSnoozeMinutes,
+                        scheduledForMs = currentScheduledForMs
+                    ),
+                    skipIfPast = false
+                )
 
-            AlarmScheduler.enqueueDoseEvent(
-                context = this,
-                alarmId = currentAlarmId,
-                rootTaskId = currentRootTaskId,
-                title = currentTitle,
-                scheduledForMs = currentScheduledForMs,
-                action = "snoozed",
-                actedAtMs = System.currentTimeMillis(),
-                snoozeCount = nextCount
-            )
-            AlarmSyncHelper.flushOutboxAsync(this)
+                AlarmScheduler.enqueueDoseEvent(
+                    context = this,
+                    alarmId = currentAlarmId,
+                    rootTaskId = currentRootTaskId,
+                    title = currentTitle,
+                    scheduledForMs = currentScheduledForMs,
+                    action = "snoozed",
+                    actedAtMs = System.currentTimeMillis(),
+                    snoozeCount = nextCount
+                )
+                AlarmSyncHelper.flushOutboxAsync(this)
+            }
             stopCurrentAlarm()
         }
 
         btnTake?.setOnClickListener {
+            if (!hasActed.compareAndSet(false, true)) return@setOnClickListener
             Log.d("ALARM_DEBUG", "Medication marked as TAKEN for root=$currentRootTaskId")
-            if (currentRootTaskId != "unknown") {
+            if (currentRootTaskId != "unknown" &&
+                !AlarmScheduler.wasOccurrenceActed(this, currentRootTaskId, currentScheduledForMs)
+            ) {
                 AlarmScheduler.cancelSnoozesOnly(this, currentRootTaskId)
                 AlarmScheduler.enqueueDoseEvent(
                     context = this,
@@ -204,6 +218,7 @@ class AlarmActivity : ComponentActivity() {
 
     private fun bindFromIntent(source: Intent?) {
         if (source == null) return
+        hasActed.set(false)
         currentAlarmId = source.getStringExtra("alarm_id")?.trim()?.takeIf { it.isNotEmpty() } ?: "unknown"
         currentRootTaskId = source.getStringExtra("root_task_id")?.trim()?.takeIf { it.isNotEmpty() }
             ?: AlarmScheduler.rootAlarmId(currentAlarmId)

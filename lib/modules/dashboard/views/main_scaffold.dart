@@ -40,14 +40,6 @@ class _MainScaffoldState extends State<MainScaffold> {
   late final List<Widget> caregiverScreens;
   late final List<Widget> receiverScreens;
   final Set<int> _activatedTabs = {0};
-  Worker? _receiverWorker;
-
-  @override
-  void dispose() {
-    _receiverWorker?.dispose();
-    _receiverWorker = null;
-    super.dispose();
-  }
 
   @override
   void initState() {
@@ -81,6 +73,7 @@ class _MainScaffoldState extends State<MainScaffold> {
     }
     if (user?.role == 'caregiver') {
       if (Get.isRegistered<ReceiverDashboardController>()) {
+        Get.find<ReceiverDashboardController>().prepareForLogout();
         Get.delete<ReceiverDashboardController>(force: true);
       }
       if (Get.isRegistered<ReceiverLocationController>()) {
@@ -92,39 +85,12 @@ class _MainScaffoldState extends State<MainScaffold> {
       }
     }
 
-    // 2️⃣ Caregiver task wiring (SINGLE SOURCE OF TRUTH)
+    // 2️⃣ Caregiver controller initialization (CaregiverDashboardController.loadReceiver()
+    // is the single source of truth for loading tasks/events on receiver change).
     if (user?.role == 'caregiver') {
-      debugPrint("🧵 Wiring caregiver task listeners");
-
       if (!Get.isRegistered<CaregiverDashboardController>()) {
         Get.put(CaregiverDashboardController(), permanent: true);
       }
-
-      final caregiverController = Get.find<CaregiverDashboardController>();
-      final taskController = Get.find<TaskController>();
-
-      // Load immediately if already linked
-      final rid = caregiverController.receiverId.value;
-      if (rid.isNotEmpty) {
-        taskController.loadTasksForReceiver(rid);
-      }
-
-      // Load when receiver gets linked later
-      _receiverWorker?.dispose();
-      _receiverWorker = ever<String?>(caregiverController.receiverId, (rid) {
-        debugPrint("📡 receiverId changed → $rid");
-
-        if (rid == null || rid.isEmpty) {
-          debugPrint("⚠️ receiverId empty, skipping task load");
-          return;
-        }
-
-        if (taskController.currentReceiverId != rid) {
-          debugPrint("📥 Loading tasks for receiver $rid");
-          taskController.loadTasksForReceiver(rid);
-        }
-      });
-
     }
 
     // 3️⃣ Receiver-only controllers

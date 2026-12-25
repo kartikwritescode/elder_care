@@ -6,7 +6,9 @@ import 'package:intl/intl.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../../core/models/task_model.dart';
+import '../../../core/repositories/dose_log_repository.dart';
 import '../../../core/services/notification_service.dart';
+import '../../../core/services/repeat_schedule_helper.dart';
 import '../../tasks/controllers/task_controller.dart';
 
 /// Pure summary counts for Today's Dose Summary card.
@@ -33,51 +35,20 @@ class AlarmHealthDoseCard extends StatefulWidget {
   final String receiverId;
   const AlarmHealthDoseCard({super.key, required this.receiverId});
 
-  static const List<String> _weekdayKeys = [
-    'mon',
-    'tue',
-    'wed',
-    'thu',
-    'fri',
-    'sat',
-    'sun',
-  ];
-
   /// Returns whether [task] has a scheduled occurrence on local calendar day [day].
+  /// Delegates to [RepeatScheduleHelper.appearsOnDay].
   static bool isTaskScheduledForDate(TaskModel task, DateTime day) {
     if (!task.alarmEnabled || task.deletedAt != null) return false;
-    final targetDay = DateTime(day.year, day.month, day.day);
     final repeat = task.repeatType.toLowerCase().trim();
-
-    DateTime? startDay;
-    if (task.datetime != null && task.datetime!.isNotEmpty) {
-      final parsed = DateTime.tryParse(task.datetime!)?.toLocal();
-      if (parsed != null) {
-        startDay = DateTime(parsed.year, parsed.month, parsed.day);
-      }
+    // Preserve legacy behavior: daily tasks with missing datetime still count today.
+    if (repeat == 'daily' && (task.datetime == null || task.datetime!.isEmpty)) {
+      return true;
     }
-
-    switch (repeat) {
-      case 'none':
-        return startDay != null && startDay == targetDay;
-      case 'tomorrow':
-        if (startDay == null) return false;
-        final day2 = DateTime(startDay.year, startDay.month, startDay.day + 1);
-        return targetDay == startDay || targetDay == day2;
-      case 'daily':
-        return startDay == null || !targetDay.isBefore(startDay);
-      case 'weekly':
-        if (startDay == null) return false;
-        return !targetDay.isBefore(startDay) && startDay.weekday == targetDay.weekday;
-      case 'custom':
-        if (startDay != null && targetDay.isBefore(startDay)) return false;
-        final todayKey = _weekdayKeys[targetDay.weekday - 1];
-        return task.repeatDays
-            .map((d) => d.toLowerCase().trim())
-            .contains(todayKey);
-      default:
-        return false;
-    }
+    return RepeatScheduleHelper.appearsOnDay(
+      task,
+      day,
+      requireAlarmEnabled: true,
+    );
   }
 
   /// Combines today's `dose_logs` rows with unacted alarm-enabled tasks scheduled
@@ -226,24 +197,17 @@ class _AlarmHealthDoseCardState extends State<AlarmHealthDoseCard>
 
     final now = DateTime.now();
     final todayKey = DateFormat('yyyy-MM-dd').format(now);
-    List<Map<String, dynamic>> doseLogRows = const [];
-    bool usedDoseLogs = false;
+    final doseLogRepo = Get.isRegistered<DoseLogRepository>()
+        ? Get.find<DoseLogRepository>()
+        : DoseLogRepository(supabase: _supabase);
 
-    try {
-      final rows = await _supabase
-          .from('dose_logs')
-          .select('task_id, status')
-          .eq('receiver_id', rid)
-          .eq('local_date', todayKey);
-
-      doseLogRows = (rows as List)
-          .whereType<Map>()
-          .map((r) => Map<String, dynamic>.from(r))
-          .toList();
-      usedDoseLogs = true;
-    } catch (_) {
-      // Table not deployed yet — gracefully fall back to TaskController state.
-    }
+    final fetchedDoseRows = await doseLogRepo.fetchForDay(
+      receiverId: rid,
+      localDate: todayKey,
+      limit: 200,
+    );
+    final usedDoseLogs = fetchedDoseRows != null;
+    final doseLogRows = fetchedDoseRows ?? const <Map<String, dynamic>>[];
 
     final tasks = Get.isRegistered<TaskController>()
         ? List<TaskModel>.from(Get.find<TaskController>().tasks)
@@ -258,21 +222,15 @@ class _AlarmHealthDoseCardState extends State<AlarmHealthDoseCard>
     );
 
     final issues = <String>[];
-    try {
-      final health = await _supabase
-          .from('device_alarm_health')
-          .select()
-          .eq('user_id', rid)
-          .maybeSingle();
-      if (health != null) {
-        if (health['notifications_granted'] == false) issues.add('Notifications off');
-        if (health['exact_alarm_granted'] == false) issues.add('Exact alarm denied');
-        if (health['full_screen_granted'] == false) issues.add('Full-screen blocked');
-        if (health['battery_opt_exempt'] == false) issues.add('Battery saver active');
-        final vol = (health['alarm_stream_volume'] as num?)?.toInt() ?? 1;
-        if (vol <= 0) issues.add('Alarm volume muted');
-      }
-    } catch (_) {}
+    final health = await doseLogRepo.fetchDeviceAlarmHealth(rid);
+    if (health != null) {
+      if (health['notifications_granted'] == false) issues.add('Notifications off');
+      if (health['exact_alarm_granted'] == false) issues.add('Exact alarm denied');
+      if (health['full_screen_granted'] == false) issues.add('Full-screen blocked');
+      if (health['battery_opt_exempt'] == false) issues.add('Battery saver active');
+      final vol = (health['alarm_stream_volume'] as num?)?.toInt() ?? 1;
+      if (vol <= 0) issues.add('Alarm volume muted');
+    }
 
     if (!mounted) return;
     setState(() {

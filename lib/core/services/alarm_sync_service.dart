@@ -9,9 +9,11 @@ import '../models/event_model.dart';
 import '../models/task_model.dart';
 import '../repositories/event_repository.dart';
 import '../repositories/task_repository.dart';
+import 'app_logger.dart';
 import 'fcm_service.dart';
 import 'native_alarm_service.dart';
 import 'reciever_service.dart';
+import 'repeat_schedule_helper.dart';
 
 /// Server-to-device alarm reconciliation, durable dose-outbox flushing,
 /// and device alarm-health reporting.
@@ -20,17 +22,15 @@ class AlarmSyncService {
 
   static final Rxn<AlarmReadiness> latestReadiness = Rxn<AlarmReadiness>();
   static bool _isFlushingOutbox = false;
+  static bool _pendingOutboxFlush = false;
   static bool _isSyncingSchedules = false;
-
-  static const Set<String> _weekdayMap = {
-    'mon',
-    'tue',
-    'wed',
-    'thu',
-    'fri',
-    'sat',
-    'sun',
-  };
+  static bool _pendingResync = false;
+  static String? _pendingResyncUserId;
+  static SupabaseClient? _pendingResyncSupabase;
+  static TaskRepository? _pendingResyncTaskRepo;
+  static EventRepository? _pendingResyncEventRepo;
+  static bool _pendingResyncNotifyControllers = true;
+  static bool _pendingResyncNativeAlarms = true;
 
   /// Normalizes any legacy nested snooze ID (`snooze_snooze_42`, `snooze:42`)
   /// back to the canonical root ID (`42`).
@@ -47,104 +47,17 @@ class AlarmSyncService {
   }
 
   /// Computes the next valid trigger time for [task] in local wall-clock time.
-  /// Returns `null` for expired one-time tasks or invalid custom schedules.
+  /// Delegates to the shared [RepeatScheduleHelper].
   static DateTime? computeNextTriggerTime(
     TaskModel task, {
     DateTime? now,
     Duration pastGrace = const Duration(minutes: 5),
-  }) {
-    if (!task.alarmEnabled || task.deletedAt != null) return null;
-    if (task.repeatType == 'none' && task.isCompleted) return null;
-    if (task.datetime == null || task.datetime!.isEmpty) return null;
-
-    DateTime base;
-    try {
-      base = DateTime.parse(task.datetime!).toLocal();
-    } catch (_) {
-      return null;
-    }
-
-    int hour = base.hour;
-    int minute = base.minute;
-    if (task.localTime != null && task.localTime!.isNotEmpty) {
-      final parts = task.localTime!.split(':');
-      final parsedH = parts.isNotEmpty ? int.tryParse(parts[0]) : null;
-      final parsedM = parts.length > 1 ? int.tryParse(parts[1]) : null;
-      if (parsedH != null && parsedM != null) {
-        hour = parsedH.clamp(0, 23);
-        minute = parsedM.clamp(0, 59);
-      }
-    }
-
-    final current = now ?? DateTime.now();
-    final minAllowed = current.subtract(pastGrace);
-    var candidate = DateTime(base.year, base.month, base.day, hour, minute);
-
-    switch (task.repeatType.toLowerCase().trim()) {
-      case 'none':
-        return candidate.isBefore(minAllowed) ? null : candidate;
-
-      case 'tomorrow':
-        if (!candidate.isBefore(minAllowed)) return candidate;
-        final day2 = DateTime(base.year, base.month, base.day + 1, hour, minute);
-        return day2.isBefore(minAllowed) ? null : day2;
-
-      case 'daily':
-        var guard = 0;
-        while (!candidate.isAfter(current) && guard < 370) {
-          candidate = DateTime(
-            candidate.year,
-            candidate.month,
-            candidate.day + 1,
-            hour,
-            minute,
-          );
-          guard++;
-        }
-        return candidate.isAfter(current) ? candidate : null;
-
-      case 'weekly':
-        var guard = 0;
-        while (!candidate.isAfter(current) && guard < 60) {
-          candidate = DateTime(
-            candidate.year,
-            candidate.month,
-            candidate.day + 7,
-            hour,
-            minute,
-          );
-          guard++;
-        }
-        return candidate.isAfter(current) ? candidate : null;
-
-      case 'custom':
-        final allowed = task.repeatDays
-            .map((d) => d.toLowerCase().trim())
-            .where((d) => _weekdayMap.contains(d))
-            .toSet();
-        if (allowed.isEmpty) return null;
-        var guard = 0;
-        while ((!candidate.isAfter(current) ||
-                !allowed.contains(_weekdayKey(candidate.weekday))) &&
-            guard < 370) {
-          candidate = DateTime(
-            candidate.year,
-            candidate.month,
-            candidate.day + 1,
-            hour,
-            minute,
-          );
-          guard++;
-        }
-        return guard < 370 && candidate.isAfter(current) ? candidate : null;
-
-      default:
-        return null;
-    }
-  }
-
-  static String _weekdayKey(int weekday) =>
-      const ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'][weekday - 1];
+  }) =>
+      RepeatScheduleHelper.computeNextTriggerTime(
+        task,
+        now: now,
+        pastGrace: pastGrace,
+      );
 
   /// Reconciles all active tasks & upcoming events from Supabase into native AlarmManager.
   /// Fixes reinstall, new phone, Force Stop relaunch, and missed offline FCM pushes.
@@ -162,7 +75,18 @@ class AlarmSyncService {
     bool notifyControllers = true,
     bool syncNativeAlarms = true,
   }) async {
-    if (_isSyncingSchedules || userId.isEmpty) return const {};
+    if (userId.isEmpty) return const {};
+    if (_isSyncingSchedules) {
+      // Queue a trailing pass instead of silently dropping overlapping schedule updates.
+      _pendingResync = true;
+      _pendingResyncUserId = userId;
+      _pendingResyncSupabase = supabase;
+      _pendingResyncTaskRepo = taskRepo;
+      _pendingResyncEventRepo = eventRepo;
+      _pendingResyncNotifyControllers = notifyControllers;
+      _pendingResyncNativeAlarms = syncNativeAlarms;
+      return const {};
+    }
     _isSyncingSchedules = true;
     try {
       final resolvedTaskRepo = taskRepo ??
@@ -248,6 +172,29 @@ class AlarmSyncService {
       return const {};
     } finally {
       _isSyncingSchedules = false;
+      if (_pendingResync) {
+        final nextUid = _pendingResyncUserId;
+        final nextSupa = _pendingResyncSupabase;
+        final nextTaskRepo = _pendingResyncTaskRepo;
+        final nextEventRepo = _pendingResyncEventRepo;
+        final nextNotify = _pendingResyncNotifyControllers;
+        final nextSyncNative = _pendingResyncNativeAlarms;
+        _pendingResync = false;
+        _pendingResyncUserId = null;
+        _pendingResyncSupabase = null;
+        _pendingResyncTaskRepo = null;
+        _pendingResyncEventRepo = null;
+        if (nextUid != null && nextUid.isNotEmpty) {
+          await syncAllAlarmsToDevice(
+            userId: nextUid,
+            supabase: nextSupa,
+            taskRepo: nextTaskRepo,
+            eventRepo: nextEventRepo,
+            notifyControllers: nextNotify,
+            syncNativeAlarms: nextSyncNative,
+          );
+        }
+      }
     }
   }
 
@@ -333,6 +280,7 @@ class AlarmSyncService {
     required SupabaseClient supabase,
     required String userId,
     TaskRepository? taskRepo,
+    Future<List<TaskModel>> Function()? loadRemoteTasksOnce,
     Duration timeout = const Duration(seconds: 10),
   }) async {
     return flushPendingDoseEventsWithAdapters(
@@ -342,17 +290,17 @@ class AlarmSyncService {
       clearEvents: (ids) => NativeAlarmService.clearPendingDoseEvents(ids),
       claimNotification: (eid) => NativeAlarmService.tryClaimDoseNotification(eid),
       releaseNotification: (eid) => NativeAlarmService.releaseDoseNotificationClaim(eid),
-      getCaregiverId: () => ReceiverService.getLinkedCaregiverId().timeout(timeout),
-      sendOutcomeNotification: ({
-        required String caregiverId,
+      getCaregiverIds: () => ReceiverService.getLinkedCaregiverIds().timeout(timeout),
+      sendBatchOutcomeNotification: ({
+        required List<String> caregiverIds,
         required String title,
         required String action,
         required String alarmId,
         required int snoozeCount,
         required String clientEventId,
       }) =>
-          _notifyCaregiverOutcome(
-            caregiverId: caregiverId,
+          _notifyCaregiversOutcome(
+            caregiverIds: caregiverIds,
             title: title,
             action: action,
             alarmId: alarmId,
@@ -368,9 +316,11 @@ class AlarmSyncService {
                 ? Get.find<TaskRepository>()
                 : TaskRepository(supabase: supabase));
         if (taskId != null && action == 'taken') {
-          final remoteTasks = await resolvedRepo
-              .getTasks(userId, forceRemote: true)
-              .timeout(timeout);
+          final remoteTasks = loadRemoteTasksOnce != null
+              ? await loadRemoteTasksOnce()
+              : await resolvedRepo
+                  .getTasks(userId, forceRemote: true)
+                  .timeout(timeout);
           final matching = remoteTasks.firstWhereOrNull((t) => t.id == taskId);
           if (matching != null && localDate.isNotEmpty) {
             final updated = TaskRepository.applyCompletionForDay(matching, localDate);
@@ -382,7 +332,7 @@ class AlarmSyncService {
         if (taskId != null) return true;
         if (rootId.startsWith('event_')) return true;
         try {
-          await supabase
+          final updated = await supabase
               .from('alarm_instances')
               .update({
                 'status': action == 'taken' ? 'acknowledged' : action,
@@ -391,7 +341,14 @@ class AlarmSyncService {
                         .toIso8601String(),
               })
               .eq('id', rootId)
+              .select('id')
               .timeout(timeout);
+          if ((updated as List).isEmpty) {
+            AppLogger.warn(
+              'AlarmSyncService',
+              'alarm_instances update affected 0 rows for id=$rootId (RLS or missing row)',
+            );
+          }
           return true;
         } on PostgrestException catch (e) {
           return e.code == '22P02';
@@ -403,6 +360,7 @@ class AlarmSyncService {
   }
 
   /// Core single-owner idempotent outbox flush implementation (unit-testable).
+  /// Supports trailing flush when invoked concurrently so dose events are never dropped.
   @visibleForTesting
   static Future<bool> flushPendingDoseEventsWithAdapters({
     required String userId,
@@ -411,15 +369,24 @@ class AlarmSyncService {
     required Future<void> Function(List<String> ids) clearEvents,
     required Future<bool> Function(String clientEventId) claimNotification,
     required Future<void> Function(String clientEventId) releaseNotification,
-    required Future<String?> Function() getCaregiverId,
-    required Future<bool> Function({
+    Future<String?> Function()? getCaregiverId,
+    Future<List<String>> Function()? getCaregiverIds,
+    Future<bool> Function({
       required String caregiverId,
       required String title,
       required String action,
       required String alarmId,
       required int snoozeCount,
       required String clientEventId,
-    }) sendOutcomeNotification,
+    })? sendOutcomeNotification,
+    Future<bool> Function({
+      required List<String> caregiverIds,
+      required String title,
+      required String action,
+      required String alarmId,
+      required int snoozeCount,
+      required String clientEventId,
+    })? sendBatchOutcomeNotification,
     required Future<dynamic> Function(Map<String, dynamic> params) recordEventRpc,
     Future<bool> Function(
       int? taskId,
@@ -429,7 +396,11 @@ class AlarmSyncService {
       String rootId,
     )? fallbackLegacySync,
   }) async {
-    if (_isFlushingOutbox || userId.isEmpty) return false;
+    if (userId.isEmpty) return false;
+    if (_isFlushingOutbox) {
+      _pendingOutboxFlush = true;
+      return false;
+    }
     _isFlushingOutbox = true;
 
     bool anyTaskUpdated = false;
@@ -445,9 +416,14 @@ class AlarmSyncService {
         if (eid.isNotEmpty) claimedEventIds.add(eid);
       }
 
-      String? caregiverId;
+      List<String> caregiverIds = const [];
       try {
-        caregiverId = await getCaregiverId();
+        if (getCaregiverIds != null) {
+          caregiverIds = await getCaregiverIds();
+        } else if (getCaregiverId != null) {
+          final single = await getCaregiverId();
+          if (single != null && single.isNotEmpty) caregiverIds = [single];
+        }
       } catch (_) {}
 
       for (final event in pending) {
@@ -514,17 +490,34 @@ class AlarmSyncService {
         }
 
         if (synced) {
-          if (!isDuplicate && caregiverId != null && caregiverId.isNotEmpty) {
+          if (!isDuplicate && caregiverIds.isNotEmpty) {
             final canSend = await claimNotification(clientEventId);
             if (canSend) {
-              final sent = await sendOutcomeNotification(
-                caregiverId: caregiverId,
-                title: title,
-                action: action,
-                alarmId: rootId,
-                snoozeCount: snoozeCount,
-                clientEventId: clientEventId,
-              );
+              bool sent = false;
+              if (sendBatchOutcomeNotification != null) {
+                sent = await sendBatchOutcomeNotification(
+                  caregiverIds: caregiverIds,
+                  title: title,
+                  action: action,
+                  alarmId: rootId,
+                  snoozeCount: snoozeCount,
+                  clientEventId: clientEventId,
+                );
+              } else if (sendOutcomeNotification != null) {
+                final results = await Future.wait(
+                  caregiverIds.map(
+                    (cid) => sendOutcomeNotification(
+                      caregiverId: cid,
+                      title: title,
+                      action: action,
+                      alarmId: rootId,
+                      snoozeCount: snoozeCount,
+                      clientEventId: clientEventId,
+                    ),
+                  ),
+                );
+                sent = results.every((ok) => ok);
+              }
               if (!sent) {
                 await releaseNotification(clientEventId);
               }
@@ -548,11 +541,29 @@ class AlarmSyncService {
         await releaseClaims(unconfirmed);
       }
       _isFlushingOutbox = false;
+      if (_pendingOutboxFlush) {
+        _pendingOutboxFlush = false;
+        final trailing = await flushPendingDoseEventsWithAdapters(
+          userId: userId,
+          claimEvents: claimEvents,
+          releaseClaims: releaseClaims,
+          clearEvents: clearEvents,
+          claimNotification: claimNotification,
+          releaseNotification: releaseNotification,
+          getCaregiverId: getCaregiverId,
+          getCaregiverIds: getCaregiverIds,
+          sendOutcomeNotification: sendOutcomeNotification,
+          sendBatchOutcomeNotification: sendBatchOutcomeNotification,
+          recordEventRpc: recordEventRpc,
+          fallbackLegacySync: fallbackLegacySync,
+        );
+        anyTaskUpdated = anyTaskUpdated || trailing;
+      }
     }
   }
 
-  static Future<bool> _notifyCaregiverOutcome({
-    required String caregiverId,
+  static Future<bool> _notifyCaregiversOutcome({
+    required List<String> caregiverIds,
     required String title,
     required String action,
     required String alarmId,
@@ -586,8 +597,8 @@ class AlarmSyncService {
       default:
         return false;
     }
-    final res = await FcmService.sendNotification(
-      receiverId: caregiverId,
+    final res = await FcmService.sendBatchNotification(
+      receiverIds: caregiverIds,
       title: notifTitle,
       body: notifBody,
       type: type,
@@ -597,7 +608,7 @@ class AlarmSyncService {
         if (clientEventId.isNotEmpty) 'client_event_id': clientEventId,
       },
     );
-    return res.success;
+    return res.allDelivered;
   }
 
   /// Checks native Android alarm permissions/volume and reports to Supabase

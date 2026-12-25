@@ -4,7 +4,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:supabase_flutter/supabase_flutter.dart';
-import '../../app/utils/constants.dart';
+import '../../core/config/app_config.dart';
 
 /// Server-signed Cloudinary destroy parameters returned by `cloudinary-sign`.
 class CloudinaryDeleteSignature {
@@ -48,7 +48,7 @@ class CloudinaryDeleteSignature {
 }
 
 class CloudinaryService {
-  static const _cloudName = constants.cloudName;
+  static const _cloudName = AppConfig.cloudName;
   static const Duration _timeout = Duration(seconds: 20);
   static const int maxFileSizeBytes = 10 * 1024 * 1024; // 10 MB
   static const Set<String> allowedExtensions = {

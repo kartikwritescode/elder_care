@@ -6,10 +6,12 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../../core/models/user_model.dart';
+import '../../../core/repositories/care_link_repository.dart';
 import '../../../core/repositories/user_repository.dart';
 import '../../../core/services/alarm_sync_service.dart';
 import '../../../core/services/app_image_cache_manager.dart';
 import '../../../core/services/cache_service.dart';
+import '../../../core/services/emergency_alert_service.dart';
 import '../../../core/services/location_realtime_manager.dart';
 import '../../../core/services/native_alarm_service.dart';
 import '../../../core/services/native_geofence_service.dart';
@@ -500,16 +502,24 @@ class AuthController extends GetxController {
 
   // 🚪 LOGOUT (single idempotent cleanup)
 
-  /// Centralized, idempotent cleanup invoked by both manual logout and
-  /// [AuthChangeEvent.signedOut] to prevent leaked timers, channels, or stale data.
+  /// Centralized, idempotent cleanup invoked by manual logout, account deletion,
+  /// and [AuthChangeEvent.signedOut] to prevent leaked timers, channels, or stale data.
+  ///
+  /// When [isAccountDeleted] is `true`, skips authenticated server writes
+  /// (`flushPendingDoseEvents` and `UPDATE users SET fcm_token = null`) because
+  /// the user row no longer exists.
   Future<void> performLogoutCleanup({
     String? userId,
     bool skipPlatformCalls = false,
+    bool isAccountDeleted = false,
   }) async {
     if (_isCleaningUpLogout) return;
     _isCleaningUpLogout = true;
 
     try {
+      // Stop any ringing SOS siren immediately so it never persists onto LoginScreen.
+      await EmergencyAlertService.stop();
+
       String? authUid;
       try {
         authUid = supabase.auth.currentUser?.id;
@@ -527,15 +537,17 @@ class AuthController extends GetxController {
       }
 
       if (!skipPlatformCalls) {
-        // 0. Best-effort flush of any queued dose events before wiping alarm prefs.
-        if (currentUid != null && currentUid.isNotEmpty) {
-          try {
-            await AlarmSyncService.flushPendingDoseEvents(
-              supabase: supabase,
-              userId: currentUid,
-              timeout: const Duration(seconds: 4),
-            );
-          } catch (_) {}
+        if (!isAccountDeleted) {
+          // 0. Best-effort flush of any queued dose events before wiping alarm prefs.
+          if (currentUid != null && currentUid.isNotEmpty) {
+            try {
+              await AlarmSyncService.flushPendingDoseEvents(
+                supabase: supabase,
+                userId: currentUid,
+                timeout: const Duration(seconds: 4),
+              );
+            } catch (_) {}
+          }
         }
 
         // 1. Stop native Android geofencing & scheduled alarms, and clear stored credentials.
@@ -544,7 +556,11 @@ class AuthController extends GetxController {
 
         // 2. Close shared Realtime tracking channels & clear server/local FCM token.
         LocationRealtimeManager.instance.clearAll();
-        await NotificationService.clearTokenOnLogout(currentUid);
+        if (isAccountDeleted) {
+          await NotificationService.cancelTokenRefreshListener();
+        } else {
+          await NotificationService.clearTokenOnLogout(currentUid);
+        }
       } else {
         LocationRealtimeManager.instance.clearAll();
       }
@@ -555,21 +571,38 @@ class AuthController extends GetxController {
       }
 
       // 4. Cleanly close & delete user-scoped controllers (including tagged instances).
+      receiverIdsToClear.addAll(LocationController.activeTags);
       for (final rid in receiverIdsToClear) {
         if (Get.isRegistered<LocationController>(tag: rid)) {
           Get.delete<LocationController>(tag: rid, force: true);
         }
       }
+      LocationController.activeTags.clear();
 
       final chatIds = List<String>.from(ChatController.activeChatIds);
       for (final cid in chatIds) {
         if (Get.isRegistered<ChatController>(tag: cid)) {
-          Get.find<ChatController>(tag: cid).unsubscribeRealtime();
+          final cc = Get.find<ChatController>(tag: cid);
+          cc.unsubscribeRealtime();
+          await cc.clearFailedMessagesCache();
           Get.delete<ChatController>(tag: cid, force: true);
+        } else {
+          await CacheService.instance.remove(
+            CacheService.userKey(cid, 'failed_messages'),
+          );
+          if (currentUid != null && currentUid.isNotEmpty) {
+            await CacheService.instance.remove(
+              CacheService.userKey(currentUid, 'failed_messages_$cid'),
+            );
+          }
         }
       }
       ChatController.activeChatIds.clear();
       ChatController.currentlyVisibleChatId = null;
+
+      if (skipPlatformCalls) {
+        await NotificationService.cancelTokenRefreshListener();
+      }
 
       if (Get.isRegistered<DirectChatResolverController>()) {
         Get.delete<DirectChatResolverController>(force: true);
@@ -667,15 +700,50 @@ class AuthController extends GetxController {
     }
   }
 
+  /// Returns true when the user's last sign-in is older than [maxAge] and a
+  /// recent re-authentication should be required before destructive actions.
+  static bool requiresRecentReauth(
+    DateTime? lastSignInAt,
+    DateTime now, {
+    Duration maxAge = const Duration(minutes: 15),
+  }) {
+    if (lastSignInAt == null) return true;
+    return now.difference(lastSignInAt) > maxAge;
+  }
+
   /// Permanently deletes the signed-in user's account via the `delete-account`
   /// Supabase Edge Function (EL-024 App Store / Play Store compliance).
-  Future<bool> deleteAccount() async {
-    if (_isLoggingOut) return false;
+  ///
+  /// Callers should confirm intent (e.g. typed `"DELETE"` dialog in
+  /// `ProfileController.onDeleteAccountTap`). Never calls post-delete
+  /// authenticated writes (`flushPendingDoseEvents` / `fcm_token = null`).
+  Future<bool> deleteAccount({bool confirmed = true}) async {
+    if (!confirmed || _isLoggingOut) return false;
+    final authUser = supabase.auth.currentUser;
+    if (authUser == null) return false;
+
+    final lastSignIn = authUser.lastSignInAt != null
+        ? DateTime.tryParse(authUser.lastSignInAt!)?.toUtc()
+        : null;
+    if (requiresRecentReauth(lastSignIn, DateTime.now().toUtc())) {
+      AppSnackbar.show(
+        'Please Sign In Again',
+        'For your security, sign out and sign back in before deleting your account.',
+        backgroundColor: Colors.orange.shade800,
+        colorText: Colors.white,
+        snackPosition: SnackPosition.BOTTOM,
+        duration: const Duration(seconds: 6),
+      );
+      return false;
+    }
+
     _isLoggingOut = true;
     isLoading.value = true;
     try {
-      final currentUid = supabase.auth.currentUser?.id ?? user.value?.id;
-      final response = await supabase.functions.invoke('delete-account');
+      final currentUid = authUser.id;
+      final response = await supabase.functions
+          .invoke('delete-account')
+          .timeout(const Duration(seconds: 15));
 
       if (response.status < 200 || response.status >= 300) {
         AppSnackbar.show(
@@ -688,9 +756,14 @@ class AuthController extends GetxController {
         return false;
       }
 
-      await performLogoutCleanup(userId: currentUid);
+      // Stop siren & wipe local state/native alarms WITHOUT issuing dead
+      // authenticated writes against the already-deleted user row.
+      await performLogoutCleanup(
+        userId: currentUid,
+        isAccountDeleted: true,
+      );
       try {
-        await supabase.auth.signOut();
+        await supabase.auth.signOut().timeout(const Duration(seconds: 8));
       } catch (_) {}
 
       Get.offAll(() => LoginScreen());
@@ -877,7 +950,18 @@ class AuthController extends GetxController {
         throw "Could not retrieve user data.";
       }
 
+      // Capture previous UID BEFORE overwriting user.value so account-switch
+      // cleanup actually executes (fixes dead `prevUid != userId` bug!).
+      final prevUid = user.value?.id;
       user.value = loadedUser;
+
+      if (prevUid != null && prevUid.isNotEmpty && prevUid != userId) {
+        await EmergencyAlertService.stop();
+        await NativeGeofenceService.clearOnLogout();
+        await NativeAlarmService.clearAllAlarms();
+        LocationRealtimeManager.instance.clearAll();
+        await CacheService.instance.clearUserCache(prevUid);
+      }
 
       if (Get.isRegistered<CaregiverDashboardController>()) {
         Get.delete<CaregiverDashboardController>(force: true);
@@ -896,11 +980,6 @@ class AuthController extends GetxController {
       if (Get.isRegistered<ProfileController>()) {
         Get.delete<ProfileController>(force: true);
       }
-      final prevUid = user.value?.id;
-      if (prevUid != null && prevUid.isNotEmpty && prevUid != userId) {
-        await NativeGeofenceService.clearOnLogout();
-        LocationRealtimeManager.instance.clearAll();
-      }
 
       if (Get.isRegistered<NavController>()) {
         Get.find<NavController>().selectedIndex.value = 0;
@@ -918,11 +997,8 @@ class AuthController extends GetxController {
       if (role == "caregiver") {
         bool isLinked = false;
         try {
-          final links = await supabase
-              .from('care_links')
-              .select('receiver_id')
-              .eq('caregiver_id', userId);
-          isLinked = links.isNotEmpty;
+          isLinked = await CareLinkRepository(supabase: supabase)
+              .hasAnyLink(userId: userId, role: 'caregiver');
           await CacheService.instance.set(linkKey, isLinked);
         } catch (_) {
           final cachedState = CacheService.instance.get<bool>(linkKey);
@@ -946,11 +1022,8 @@ class AuthController extends GetxController {
 
         bool isLinked = false;
         try {
-          final links = await supabase
-              .from('care_links')
-              .select('caregiver_id')
-              .eq('receiver_id', userId);
-          isLinked = links.isNotEmpty;
+          isLinked = await CareLinkRepository(supabase: supabase)
+              .hasAnyLink(userId: userId, role: 'receiver');
           await CacheService.instance.set(linkKey, isLinked);
         } catch (_) {
           final cachedState = CacheService.instance.get<bool>(linkKey);

@@ -5,6 +5,7 @@ import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
 import '../../../app/widgets/app_cached_image.dart';
 import '../../../app/widgets/eldercare_loaders.dart';
+import '../../../app/widgets/spinning_refresh_icon.dart';
 import '../../../core/services/native_alarm_service.dart';
 import '../../dashboard/controllers/nav_controller.dart';
 import '../../events/views/eventssection.dart';
@@ -184,20 +185,46 @@ class _CaregiverDashboardState extends State<CaregiverDashboard> {
                                           ),
                                         ),
                                         SizedBox(height: srch * 0.0001),
-                                        Text(
-                                          controller.lastLocationRefresh.value,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: GoogleFonts.nunito(
-                                            fontSize: 14,
-                                            fontWeight: controller.isLocationStale.value
-                                                ? FontWeight.w700
-                                                : FontWeight.normal,
-                                            color: controller.isLocationOutdated.value
-                                                ? const Color(0xFFB91C1C)
-                                                : controller.isLocationStale.value
-                                                    ? const Color(0xFFB45309)
-                                                    : Colors.grey[600],
+                                        GestureDetector(
+                                          behavior: HitTestBehavior.opaque,
+                                          onTap: controller.isRefreshing.value
+                                              ? null
+                                              : () => controller.refreshData(
+                                                    showFeedback: true,
+                                                  ),
+                                          child: Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              Flexible(
+                                                child: Text(
+                                                  controller.lastLocationRefresh.value,
+                                                  maxLines: 1,
+                                                  overflow: TextOverflow.ellipsis,
+                                                  style: GoogleFonts.nunito(
+                                                    fontSize: 14,
+                                                    fontWeight: controller.isLocationStale.value
+                                                        ? FontWeight.w700
+                                                        : FontWeight.normal,
+                                                    color: controller.isLocationOutdated.value
+                                                        ? const Color(0xFFB91C1C)
+                                                        : controller.isLocationStale.value
+                                                            ? const Color(0xFFB45309)
+                                                            : Colors.grey[600],
+                                                  ),
+                                                ),
+                                              ),
+                                              const SizedBox(width: 4),
+                                              SpinningRefreshIcon(
+                                                isSpinning: controller.isRefreshing.value,
+                                                icon: Icons.refresh_rounded,
+                                                size: 14,
+                                                color: controller.isLocationOutdated.value
+                                                    ? const Color(0xFFB91C1C)
+                                                    : controller.isLocationStale.value
+                                                        ? const Color(0xFFB45309)
+                                                        : const Color(0xFF7AB7A7),
+                                              ),
+                                            ],
                                           ),
                                         ),
                                       ],

@@ -205,11 +205,23 @@ class MyFirebaseMessagingService : FlutterFirebaseMessagingService() {
                 GeofenceManager.remove(this)
             }
             "sos" -> {
+                if (GeofencePrefs.getAuthUserId(this).isNullOrBlank()) {
+                    Log.w("FCM_DEBUG", "Ignoring sos: no active signed-in user context")
+                    return
+                }
+                val sosAlertId = data["sos_alert_id"]?.trim()?.takeIf { it.isNotEmpty() }
+                if (sosAlertId != null && AlarmScheduler.getPendingHandledSosIds(this).contains(sosAlertId)) {
+                    Log.i("FCM_DEBUG", "Ignoring duplicate/delayed sos push for already-handled alert")
+                    return
+                }
+                val targetReceiverId = data["receiver_id"]
+                if (!targetReceiverId.isNullOrBlank() && !matchesActiveUser(targetReceiverId, "sos")) {
+                    return
+                }
                 val sosTitle = data["title"]?.trim()?.takeIf { it.isNotEmpty() }
                     ?: "EMERGENCY ALERT"
                 val receiverName = data["receiver_name"]?.trim()?.takeIf { it.isNotEmpty() }
                 val sosBody = data["body"]?.trim()?.takeIf { it.isNotEmpty() }
-                val sosAlertId = data["sos_alert_id"]?.trim()?.takeIf { it.isNotEmpty() }
                 triggerUrgentSosAlarm(
                     title = sosTitle,
                     body = sosBody,
@@ -246,33 +258,15 @@ class MyFirebaseMessagingService : FlutterFirebaseMessagingService() {
     }
 
     private fun matchesActiveUser(targetReceiverId: String?, cmd: String): Boolean {
-        if (targetReceiverId.isNullOrBlank()) return true
         val activeUserId = GeofencePrefs.getAuthUserId(this)
-        if (activeUserId.isNullOrBlank()) {
-            Log.w("FCM_DEBUG", "Ignoring $cmd: no active signed-in user context")
-            return false
-        }
-        if (targetReceiverId != activeUserId) {
-            Log.w("FCM_DEBUG", "Ignoring $cmd for non-active user")
+        if (!matchesActiveUserPure(targetReceiverId, activeUserId)) {
+            Log.w("FCM_DEBUG", "Ignoring $cmd: missing or mismatched active user context")
             return false
         }
         return true
     }
 
-    private fun isForeground(): Boolean {
-        if (MainActivity.isAppInForeground) return true
-        return try {
-            val am = getSystemService(ACTIVITY_SERVICE) as? ActivityManager ?: return false
-            val processes = am.runningAppProcesses ?: return false
-            val pkg = packageName
-            processes.any {
-                it.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND &&
-                    it.processName == pkg
-            }
-        } catch (_: Exception) {
-            false
-        }
-    }
+    private fun isForeground(): Boolean = isAppForeground(this)
 
     private fun showFullScreenAlarm(
         alarmId: String,
@@ -422,62 +416,106 @@ class MyFirebaseMessagingService : FlutterFirebaseMessagingService() {
         val appContext = applicationContext
         GeofencePrefs.savePendingFcmToken(appContext, token)
 
-        val auth = GeofencePrefs.getAuthContext(appContext) ?: return
         tokenSyncExecutor.execute {
-            syncRefreshedTokenToSupabase(appContext, auth, token)
+            syncRefreshedTokenToSupabase(appContext, token)
         }
     }
 
     private fun syncRefreshedTokenToSupabase(
-        context: android.content.Context,
-        auth: SupabaseAuthContext,
+        context: Context,
         token: String
     ) {
-        var conn: HttpURLConnection? = null
-        try {
-            val url = URL("${auth.supabaseUrl}/rest/v1/users?id=eq.${auth.userId}")
-            val body = JSONObject().put("fcm_token", token).toString()
-            conn = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "PATCH"
-                connectTimeout = 5_000
-                readTimeout = 5_000
-                setRequestProperty("Content-Type", "application/json")
-                setRequestProperty("apikey", auth.supabaseAnonKey)
-                setRequestProperty("Authorization", "Bearer ${auth.accessToken}")
-                setRequestProperty("Prefer", "return=minimal")
-                doOutput = true
-                OutputStreamWriter(outputStream, Charsets.UTF_8).use { it.write(body) }
+        val (_, codeOpt) = NativeAuthTokenManager.executeWith401Retry(
+            context = context,
+            statusOf = { it }
+        ) { auth ->
+            var conn: HttpURLConnection? = null
+            try {
+                val encodedUid = NativeAuthTokenManager.encodeQueryValue(auth.userId)
+                val url = URL("${auth.supabaseUrl}/rest/v1/users?id=eq.$encodedUid")
+                val body = JSONObject().put("fcm_token", token).toString()
+                conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "PATCH"
+                    connectTimeout = 5_000
+                    readTimeout = 5_000
+                    setRequestProperty("Content-Type", "application/json")
+                    setRequestProperty("apikey", auth.supabaseAnonKey)
+                    setRequestProperty("Authorization", "Bearer ${auth.accessToken}")
+                    setRequestProperty("Prefer", "return=minimal")
+                    doOutput = true
+                    OutputStreamWriter(outputStream, Charsets.UTF_8).use { it.write(body) }
+                }
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    NativeAuthTokenManager.drainErrorStream(conn)
+                    Log.w("FCM_DEBUG", "FCM token sync returned HTTP $code; kept pending")
+                }
+                code
+            } catch (e: Exception) {
+                Log.w("FCM_DEBUG", "Exception syncing refreshed FCM token (${e.javaClass.simpleName}); kept pending")
+                -1
+            } finally {
+                conn?.disconnect()
             }
-            val code = conn.responseCode
-            if (code in 200..299) {
-                GeofencePrefs.clearPendingFcmToken(context, token)
-            }
-        } catch (e: Exception) {
-            Log.w("FCM_DEBUG", "Exception syncing refreshed FCM token; kept pending", e)
-        } finally {
-            conn?.disconnect()
+        }
+        if (codeOpt != null && codeOpt in 200..299) {
+            GeofencePrefs.clearPendingFcmToken(context, token)
         }
     }
 
     companion object {
         const val ALARM_CHANNEL = "alarm_channel"
         private const val SYNC_DEDUP_WINDOW_MS = 10_000L
+        private const val MAX_DEDUP_ENTRIES = 50
         private val tokenSyncExecutor = Executors.newSingleThreadExecutor()
-        @Volatile
-        private var lastScheduledTaskId: String = ""
-        @Volatile
-        private var lastScheduledVersionMs: Long = 0L
-        @Volatile
-        private var lastScheduledAtMs: Long = 0L
-        @Volatile
-        private var lastSyncKey: String = ""
-        @Volatile
-        private var lastSyncAtMs: Long = 0L
+        private val dedupLock = Any()
+
+        private val scheduledVersions = object : LinkedHashMap<String, Pair<Long, Long>>(MAX_DEDUP_ENTRIES, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, Long>>?): Boolean =
+                size > MAX_DEDUP_ENTRIES
+        }
+        private val recentSyncKeys = object : LinkedHashMap<String, Long>(MAX_DEDUP_ENTRIES, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean =
+                size > MAX_DEDUP_ENTRIES
+        }
+
+        @JvmStatic
+        internal fun matchesActiveUserPure(targetReceiverId: String?, activeUserId: String?): Boolean {
+            if (activeUserId.isNullOrBlank()) return false
+            if (targetReceiverId.isNullOrBlank()) return false
+            return targetReceiverId == activeUserId
+        }
+
+        @JvmStatic
+        fun isAppForeground(context: Context): Boolean {
+            if (MainActivity.isAppInForeground) return true
+            return try {
+                val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
+                val processes = am.runningAppProcesses ?: return false
+                val pkg = context.packageName
+                processes.any {
+                    it.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND &&
+                        it.processName == pkg
+                }
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        @JvmStatic
+        fun clearDedupState() {
+            synchronized(dedupLock) {
+                scheduledVersions.clear()
+                recentSyncKeys.clear()
+            }
+        }
 
         internal fun recordScheduledVersion(alarmId: String, updatedAtMs: Long?) {
-            lastScheduledTaskId = AlarmScheduler.rootAlarmId(alarmId)
-            lastScheduledVersionMs = updatedAtMs ?: 0L
-            lastScheduledAtMs = System.currentTimeMillis()
+            val rootId = AlarmScheduler.rootAlarmId(alarmId)
+            val now = System.currentTimeMillis()
+            synchronized(dedupLock) {
+                scheduledVersions[rootId] = (updatedAtMs ?: 0L) to now
+            }
         }
 
         internal fun shouldSkipRedundantSync(
@@ -486,18 +524,24 @@ class MyFirebaseMessagingService : FlutterFirebaseMessagingService() {
             minVersion: Long,
             nowMs: Long = System.currentTimeMillis()
         ): Boolean {
-            if (taskId.isNotBlank() && taskId == lastScheduledTaskId) {
-                val withinWindow = (nowMs - lastScheduledAtMs) in 0..SYNC_DEDUP_WINDOW_MS
-                val versionMatches = minVersion > 0L && lastScheduledVersionMs >= minVersion
-                if (withinWindow || versionMatches) return true
+            synchronized(dedupLock) {
+                if (taskId.isNotBlank()) {
+                    val entry = scheduledVersions[taskId]
+                    if (entry != null) {
+                        val (verMs, atMs) = entry
+                        val withinWindow = (nowMs - atMs) in 0..SYNC_DEDUP_WINDOW_MS
+                        val versionMatches = minVersion > 0L && verMs >= minVersion
+                        if (withinWindow || versionMatches) return true
+                    }
+                }
+                val key = "$taskId:${if (minVersion > 0L) minVersion else updatedAtMs}"
+                val prevAt = recentSyncKeys[key]
+                if (prevAt != null && (nowMs - prevAt) in 0..SYNC_DEDUP_WINDOW_MS) {
+                    return true
+                }
+                recentSyncKeys[key] = nowMs
+                return false
             }
-            val key = "$taskId:${if (minVersion > 0L) minVersion else updatedAtMs}"
-            if (key == lastSyncKey && (nowMs - lastSyncAtMs) in 0..SYNC_DEDUP_WINDOW_MS) {
-                return true
-            }
-            lastSyncKey = key
-            lastSyncAtMs = nowMs
-            return false
         }
 
         /**

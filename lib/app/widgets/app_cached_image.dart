@@ -33,10 +33,49 @@ class AppCachedImage extends StatelessWidget {
     this.cacheKey,
   });
 
+  /// Inserts Cloudinary transform segments (`f_auto,q_auto,w_300,h_300,c_fill`)
+  /// ONLY for `res.cloudinary.com/.../image/upload/` URLs, leaving all other
+  /// URLs (and already-transformed Cloudinary URLs) untouched.
+  static String optimizeCloudinaryUrl(
+    String rawUrl, {
+    int width = 300,
+    int height = 300,
+  }) {
+    final trimmed = rawUrl.trim();
+    if (trimmed.isEmpty) return trimmed;
+    const marker = '/image/upload/';
+    try {
+      final uri = Uri.parse(trimmed);
+      if (uri.host != 'res.cloudinary.com') return trimmed;
+      final idx = trimmed.indexOf(marker);
+      if (idx == -1) return trimmed;
+      final prefix = trimmed.substring(0, idx + marker.length);
+      final suffix = trimmed.substring(idx + marker.length);
+      if (suffix.isEmpty) return trimmed;
+      // Avoid double-inserting when transform segment is already present.
+      final firstSeg = suffix.split('/').first;
+      if (firstSeg.contains('f_auto') || firstSeg.contains('q_auto')) {
+        return trimmed;
+      }
+      final safeW = width.clamp(32, 2048);
+      final safeH = height.clamp(32, 2048);
+      return '${prefix}f_auto,q_auto,w_$safeW,h_$safeH,c_fill/$suffix';
+    } catch (_) {
+      return trimmed;
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    final effectiveUrl = imageUrl?.trim() ?? '';
-    final isNetwork = effectiveUrl.startsWith('http://') || effectiveUrl.startsWith('https://');
+    final rawUrl = imageUrl?.trim() ?? '';
+    final isNetwork = rawUrl.startsWith('http://') || rawUrl.startsWith('https://');
+    final effectiveUrl = isNetwork
+        ? optimizeCloudinaryUrl(
+            rawUrl,
+            width: memCacheWidth ?? 300,
+            height: memCacheHeight ?? 300,
+          )
+        : rawUrl;
 
     Widget imageContent;
 

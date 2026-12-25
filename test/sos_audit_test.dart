@@ -56,11 +56,14 @@ class FakeSupabaseHttpClient extends http.BaseClient {
   Object? sosInsertException;
   Duration sosInsertDelay = Duration.zero;
   List<Map<String, dynamic>> unhandledSosRows = [];
+  bool simulateEmptySosPatch = false;
 
   int sendFcmStatus = 200;
   String sendFcmBody = '{"success":true}';
+  String? Function(dynamic jsonBody)? sendFcmBodyBuilder;
   Object? sendFcmException;
   Duration sendFcmDelay = Duration.zero;
+  bool simulateNotNullLatLng = false;
 
   void reset() {
     requests.clear();
@@ -71,8 +74,11 @@ class FakeSupabaseHttpClient extends http.BaseClient {
     sosInsertException = null;
     sosInsertDelay = Duration.zero;
     unhandledSosRows = [];
+    simulateEmptySosPatch = false;
+    simulateNotNullLatLng = false;
     sendFcmStatus = 200;
     sendFcmBody = '{"success":true}';
+    sendFcmBodyBuilder = null;
     sendFcmException = null;
     sendFcmDelay = Duration.zero;
   }
@@ -150,6 +156,21 @@ class FakeSupabaseHttpClient extends http.BaseClient {
           request: request,
         );
       }
+      if (simulateNotNullLatLng && bodyStr.isNotEmpty) {
+        try {
+          final parsed = jsonDecode(bodyStr) as Map<String, dynamic>;
+          if (parsed['lat'] == null || parsed['lng'] == null) {
+            return _json(
+              400,
+              jsonEncode({
+                'code': '23502',
+                'message': 'null value in column "lat" violates not-null constraint',
+              }),
+              request: request,
+            );
+          }
+        } catch (_) {}
+      }
       final accept = request.headers['accept'] ?? '';
       if (accept.contains('application/vnd.pgrst.object+json')) {
         return _json(201, jsonEncode({'id': sosInsertedId}), request: request);
@@ -158,10 +179,45 @@ class FakeSupabaseHttpClient extends http.BaseClient {
     }
 
     if (path.endsWith('/rest/v1/sos_alerts') && method == 'PATCH') {
+      if (request.url.queryParameters.containsKey('select')) {
+        if (simulateEmptySosPatch) {
+          return _json(200, jsonEncode([]), request: request);
+        }
+        final idQuery = request.url.queryParameters['id'] ?? '';
+        if (idQuery.startsWith('in.(') && idQuery.endsWith(')')) {
+          final rawIds = idQuery
+              .substring(4, idQuery.length - 1)
+              .split(',')
+              .map((id) => id.replaceAll('"', '').trim())
+              .where((id) => id.isNotEmpty);
+          return _json(
+            200,
+            jsonEncode(rawIds.map((id) => {'id': id}).toList()),
+            request: request,
+          );
+        }
+        final singleId = idQuery.startsWith('eq.') ? idQuery.substring(3) : 'sos-alert-001';
+        return _json(200, jsonEncode([{'id': singleId}]), request: request);
+      }
       return _json(204, '', request: request);
     }
 
     if (path.endsWith('/rest/v1/sos_alerts') && method == 'GET') {
+      if (simulateNotNullLatLng && bodyStr.isNotEmpty) {
+        try {
+          final parsed = jsonDecode(bodyStr) as Map<String, dynamic>;
+          if (parsed['lat'] == null || parsed['lng'] == null) {
+            return _json(
+              400,
+              jsonEncode({
+                'code': '23502',
+                'message': 'null value in column "lat" violates not-null constraint',
+              }),
+              request: request,
+            );
+          }
+        } catch (_) {}
+      }
       final accept = request.headers['accept'] ?? '';
       if (accept.contains('application/vnd.pgrst.object+json')) {
         if (unhandledSosRows.isEmpty) {
@@ -173,6 +229,21 @@ class FakeSupabaseHttpClient extends http.BaseClient {
     }
 
     if (path.endsWith('/rest/v1/care_links') && request.method == 'GET') {
+      if (simulateNotNullLatLng && bodyStr.isNotEmpty) {
+        try {
+          final parsed = jsonDecode(bodyStr) as Map<String, dynamic>;
+          if (parsed['lat'] == null || parsed['lng'] == null) {
+            return _json(
+              400,
+              jsonEncode({
+                'code': '23502',
+                'message': 'null value in column "lat" violates not-null constraint',
+              }),
+              request: request,
+            );
+          }
+        } catch (_) {}
+      }
       final accept = request.headers['accept'] ?? '';
       final expectsObject = accept.contains('application/vnd.pgrst.object+json');
       if (expectsObject) {
@@ -199,6 +270,33 @@ class FakeSupabaseHttpClient extends http.BaseClient {
       }
       if (sendFcmException != null) {
         throw sendFcmException!;
+      }
+      if (sendFcmBodyBuilder != null && bodyStr.isNotEmpty) {
+        try {
+          final built = sendFcmBodyBuilder!(jsonDecode(bodyStr));
+          if (built != null) {
+            return _json(sendFcmStatus, built, request: request);
+          }
+        } catch (_) {}
+      }
+      if (sendFcmStatus >= 200 && sendFcmStatus < 300 && bodyStr.isNotEmpty) {
+        try {
+          final parsed = jsonDecode(bodyStr);
+          if (parsed is Map && parsed['receiverIds'] is List) {
+            final ids = (parsed['receiverIds'] as List).map((e) => e.toString()).toList();
+            return _json(
+              sendFcmStatus,
+              jsonEncode({
+                'success': true,
+                'sentCount': ids.length,
+                'failedCount': 0,
+                'skippedNoTokenCount': 0,
+                'results': ids.map((id) => {'receiverId': id, 'ok': true}).toList(),
+              }),
+              request: request,
+            );
+          }
+        } catch (_) {}
       }
       return _json(sendFcmStatus, sendFcmBody, request: request);
     }
@@ -382,6 +480,9 @@ void main() {
     Get.testMode = true;
     fakeHttp.reset();
     fakeGeo.reset();
+    await CacheService.instance.remove(
+      CacheService.userKey(_receiverId, 'pending_sos_queue'),
+    );
     await _signInReceiver();
   });
 
@@ -438,7 +539,7 @@ void main() {
       expect(ctrl.isSendingSOS.value, false);
     });
 
-    test('SOS-03: three linked caregivers -> all 3 pushed (fixed: no maybeSingle)', () async {
+    test('SOS-03: three linked caregivers -> 1 batched push targeting all 3 caregivers', () async {
       fakeHttp.careLinks = [
         {'caregiver_id': _caregiver1},
         {'caregiver_id': _caregiver2},
@@ -459,15 +560,15 @@ void main() {
         fakeHttp.careLinkQueries.single.headers['accept'] ?? '',
         isNot(contains('application/vnd.pgrst.object+json')),
       );
-      expect(fakeHttp.fcmCalls.length, 3);
-      final targets = fakeHttp.fcmCalls
-          .map((r) => (r.jsonBody as Map<String, dynamic>)['receiverId'])
+      expect(fakeHttp.fcmCalls.length, 1);
+      final targets = ((fakeHttp.fcmCalls.single.jsonBody as Map<String, dynamic>)['receiverIds'] as List)
+          .map((e) => e.toString())
           .toSet();
       expect(targets, {_caregiver1, _caregiver2, _caregiver3});
       expect(ctrl.isSendingSOS.value, false);
     });
 
-    test('SOS-04: insert fails (HTTP 500) -> 0 pushes, no retry, resets isSendingSOS', () async {
+    test('SOS-04: insert fails (HTTP 500) -> 0 pushes, queued offline, resets isSendingSOS', () async {
       fakeHttp.sosInsertStatus = 500;
       fakeGeo.currentPosition = _makePosition(
         lat: 12.9716,
@@ -481,9 +582,14 @@ void main() {
       expect(fakeHttp.sosInserts.length, 1);
       expect(fakeHttp.fcmCalls.length, 0);
       expect(ctrl.isSendingSOS.value, false);
+      final queued = CacheService.instance.get<List<dynamic>>(
+        CacheService.userKey(_receiverId, 'pending_sos_queue'),
+        fromJson: (raw) => raw is List ? raw : const [],
+      );
+      expect(queued?.data.length, 1);
     });
 
-    test('SOS-05: insert succeeds, send-fcm returns HTTP 500 -> result bool ignored', () async {
+    test('SOS-05: insert succeeds, send-fcm returns HTTP 500 -> retried once, truthful failure path', () async {
       fakeHttp.careLinks = [
         {'caregiver_id': _caregiver1},
       ];
@@ -499,7 +605,7 @@ void main() {
       await _invokeSendSOS(ctrl);
 
       expect(fakeHttp.sosInserts.length, 1);
-      expect(fakeHttp.fcmCalls.length, 1);
+      expect(fakeHttp.fcmCalls.length, 2); // initial + 1 transient 5xx retry
       expect(ctrl.isSendingSOS.value, false);
     });
 
@@ -523,7 +629,7 @@ void main() {
       expect(ctrl.isSendingSOS.value, false);
     });
 
-    test('SOS-06: GPS times out with no last position -> SOS still sends with (0.0, 0.0)', () async {
+    test('SOS-06: GPS times out with no last position -> sends null lat/lng (and falls back to 0.0 on 23502)', () async {
       fakeHttp.careLinks = [
         {'caregiver_id': _caregiver1},
       ];
@@ -539,12 +645,21 @@ void main() {
       expect(fakeGeo.getLastKnownPositionCalls, 1);
       expect(fakeHttp.sosInserts.length, 1);
       final inserted = fakeHttp.sosInserts.single.jsonBody as Map<String, dynamic>;
-      expect(inserted['lat'], 0.0);
-      expect(inserted['lng'], 0.0);
+      expect(inserted['lat'], isNull);
+      expect(inserted['lng'], isNull);
       expect(inserted['message'], 'Emergency SOS triggered (Location unavailable)');
       expect(fakeHttp.fcmCalls.length, 1);
       final fcmBody = fakeHttp.fcmCalls.single.jsonBody as Map<String, dynamic>;
       expect(fcmBody['data']['body'], contains('location unavailable'));
+
+      // Verify automatic 23502 fallback for NOT NULL schemas
+      fakeHttp.requests.clear();
+      fakeHttp.simulateNotNullLatLng = true;
+      await _invokeSendSOS(ctrl);
+      expect(fakeHttp.sosInserts.length, 2);
+      final retryBody = fakeHttp.sosInserts.last.jsonBody as Map<String, dynamic>;
+      expect(retryBody['lat'], 0.0);
+      expect(retryBody['lng'], 0.0);
     });
 
     test('SOS-07: hours-old last known position -> fresh fix preferred; fallback embeds age in DB message only', () async {
@@ -611,8 +726,8 @@ void main() {
 
       expect(fakeHttp.sosInserts.length, 1);
       final inserted = fakeHttp.sosInserts.single.jsonBody as Map<String, dynamic>;
-      expect(inserted['lat'], 0.0);
-      expect(inserted['lng'], 0.0);
+      expect(inserted['lat'], isNull);
+      expect(inserted['lng'], isNull);
       expect(inserted['message'], 'Emergency SOS triggered (Location unavailable)');
       expect(fakeHttp.fcmCalls.length, 1);
     });
@@ -681,7 +796,7 @@ void main() {
       expect(fakeHttp.sosInserts.length, 3);
     });
 
-    test('SOS-11: no network on insert, then network returns -> SOS permanently lost', () async {
+    test('SOS-11: no network on insert, then network returns -> offline queue drains and notifies caregiver', () async {
       fakeHttp.careLinks = [
         {'caregiver_id': _caregiver1},
       ];
@@ -700,10 +815,15 @@ void main() {
 
       fakeHttp.sosInsertException = null;
       fakeHttp.requests.clear();
-      await ctrl.onAppResumed();
+      await ctrl.onAppResumed(force: true);
 
-      expect(fakeHttp.sosInserts.length, 0);
-      expect(fakeHttp.fcmCalls.length, 0);
+      expect(fakeHttp.sosInserts.length, 1);
+      expect(fakeHttp.fcmCalls.length, 1);
+      final queued = CacheService.instance.get<List<dynamic>>(
+        CacheService.userKey(_receiverId, 'pending_sos_queue'),
+        fromJson: (raw) => raw is List ? raw : const [],
+      );
+      expect(queued, isNull);
     });
 
     test('SOS-11b: insert succeeds, push fails offline, then network returns -> push permanently lost', () async {
@@ -857,10 +977,63 @@ void main() {
       await caregiverCtrl.fetchUnhandledSOS();
 
       expect(fakeHttp.sosPatches.length, 1);
-      expect(fakeHttp.sosPatches.single.uri.query, contains('id=eq.sos-offline-99'));
+      // Phase 6 batches pending handled SOS IDs into a single `.inFilter('id', pendingIds)` PATCH.
+      expect(
+        Uri.decodeComponent(fakeHttp.sosPatches.single.uri.query),
+        contains('id=in.("sos-offline-99")'),
+      );
       expect(fakeHttp.sosPatches.single.jsonBody, {'handled': true});
       expect(mockPendingHandledSosIds, isEmpty);
       expect(EmergencyAlertService.isPlaying, false);
+    });
+
+    test('acknowledgeSOS returns false and preserves pending ID when RLS/DB updates 0 rows', () async {
+      fakeHttp.simulateEmptySosPatch = true;
+      mockPendingHandledSosIds = ['sos-rls-blocked'];
+
+      final caregiverCtrl = CaregiverDashboardController();
+      final ok = await caregiverCtrl.acknowledgeSOS('sos-rls-blocked');
+
+      expect(ok, false);
+      expect(mockPendingHandledSosIds, ['sos-rls-blocked']);
+    });
+
+    test('acknowledgeAllSOS marks multiple backlog SOS alerts handled and clears pending IDs', () async {
+      mockPendingHandledSosIds = ['sos-1', 'sos-2'];
+      final caregiverCtrl = CaregiverDashboardController();
+
+      final ok = await caregiverCtrl.acknowledgeAllSOS(['sos-1', 'sos-2', 'sos-3']);
+
+      expect(ok, true);
+      expect(fakeHttp.sosPatches.length, 1);
+      expect(fakeHttp.sosPatches.single.uri.query, contains('id=in.'));
+      expect(fakeHttp.sosPatches.single.jsonBody, {'handled': true});
+      expect(mockPendingHandledSosIds, isEmpty);
+    });
+
+    test('formatSosTimestamp and isSosAlertOld distinguish live vs stale SOS alerts', () {
+      final now = DateTime(2026, 12, 25, 14, 55);
+      expect(
+        CaregiverDashboardController.isSosAlertOld(
+          now.subtract(const Duration(minutes: 5)).toUtc().toIso8601String(),
+          now,
+        ),
+        false,
+      );
+      expect(
+        CaregiverDashboardController.isSosAlertOld(
+          now.subtract(const Duration(hours: 2)).toUtc().toIso8601String(),
+          now,
+        ),
+        true,
+      );
+      expect(
+        CaregiverDashboardController.formatSosTimestamp(
+          now.subtract(const Duration(hours: 2)).toUtc().toIso8601String(),
+          now,
+        ),
+        contains('2h ago'),
+      );
     });
 
     testWidgets('BUG-03: Caregiver notification-off banner renders when disabled and opens notification settings', (tester) async {

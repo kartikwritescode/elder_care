@@ -1,4 +1,5 @@
 import { assertEquals } from "jsr:@std/assert";
+import { FcmDeliveryError } from "../_shared/fcm.ts";
 import { createTriggerAlarmsHandler } from "./index.ts";
 
 const VALID_SECRET = "super-strong-cron-secret-value-123456";
@@ -127,4 +128,133 @@ Deno.test("trigger-alarms: dispatches data-only alarm_trigger and notification a
   assertEquals(due?.hasNotif, false);
   assertEquals(due?.dosage, "500mg");
   assertEquals(missed?.hasNotif, true);
+});
+
+Deno.test("trigger-alarms: prunes UNREGISTERED token WITHOUT retrying, retries transient failure with errorCode", async () => {
+  const released: Array<{ id: string; kind: string; errorCode?: string }> = [];
+  const pruned: Array<{ userId: string; token: string }> = [];
+  let heartbeatStatus = "";
+  let heartbeatFailed = -1;
+
+  const handler = makeHandler({
+    claimDueAlarms: async () => [
+      {
+        id: "101",
+        title: "Dead Token Med",
+        receiver_id: "u-dead",
+        caregiver_id: "c1",
+        receiver_fcm_token: "dead-tok",
+      },
+      {
+        id: "102",
+        title: "Transient Med",
+        receiver_id: "u-flaky",
+        caregiver_id: "c1",
+        receiver_fcm_token: "flaky-tok",
+      },
+      {
+        id: "103",
+        title: "No Token Med",
+        receiver_id: "u-empty",
+        caregiver_id: "c1",
+        receiver_fcm_token: null,
+      },
+    ],
+    sendFcm: async (params) => {
+      if (params.fcmToken === "dead-tok") {
+        throw new FcmDeliveryError({
+          message: "UNREGISTERED",
+          httpStatus: 404,
+          errorCode: "UNREGISTERED",
+          isUnregistered: true,
+          isTransient: false,
+        });
+      }
+      if (params.fcmToken === "flaky-tok") {
+        throw new FcmDeliveryError({
+          message: "FCM unavailable",
+          httpStatus: 503,
+          errorCode: "UNAVAILABLE",
+          isUnregistered: false,
+          isTransient: true,
+        });
+      }
+    },
+    pruneDeadToken: async (userId, token) => {
+      pruned.push({ userId, token });
+    },
+    releaseFailedAlarm: async (id, kind, errorCode) => {
+      released.push({ id, kind, errorCode });
+    },
+    recordHeartbeat: async (status, _sent, failed) => {
+      heartbeatStatus = status;
+      heartbeatFailed = failed;
+    },
+  });
+
+  const res = await handler(
+    new Request("http://localhost/trigger-alarms", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${VALID_SECRET}` },
+    }),
+  );
+
+  assertEquals(res.status, 200);
+  const body = await res.json();
+  assertEquals(body.skippedNoTokenCount, 1);
+  assertEquals(body.prunedTokensCount, 1);
+  assertEquals(body.notificationsFailed, 2);
+  assertEquals(pruned, [{ userId: "u-dead", token: "dead-tok" }]);
+  assertEquals(released, [{ id: "102", kind: "due", errorCode: "UNAVAILABLE" }]);
+  assertEquals(heartbeatStatus, "partial");
+  assertEquals(heartbeatFailed, 3);
+});
+
+Deno.test("trigger-alarms: bounds concurrent FCM sends to <= 15", async () => {
+  let active = 0;
+  let maxActive = 0;
+  const alarms = Array.from({ length: 40 }, (_, i) => ({
+    id: String(i + 1),
+    title: `Alarm ${i}`,
+    receiver_id: `r${i}`,
+    caregiver_id: "c1",
+    receiver_fcm_token: `tok-${i}`,
+  }));
+
+  const handler = makeHandler({
+    claimDueAlarms: async () => alarms,
+    sendFcm: async () => {
+      active++;
+      if (active > maxActive) maxActive = active;
+      await new Promise((r) => setTimeout(r, 5));
+      active--;
+    },
+  });
+
+  const res = await handler(
+    new Request("http://localhost/trigger-alarms", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${VALID_SECRET}` },
+    }),
+  );
+
+  assertEquals(res.status, 200);
+  const body = await res.json();
+  assertEquals(body.notificationsSent, 40);
+  assertEquals(maxActive <= 15, true);
+});
+
+Deno.test("trigger-alarms: survives recordHeartbeat rejection cleanly", async () => {
+  const handler = makeHandler({
+    recordHeartbeat: async () => {
+      throw new Error("db unavailable");
+    },
+  });
+  const res = await handler(
+    new Request("http://localhost/trigger-alarms", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${VALID_SECRET}` },
+    }),
+  );
+  assertEquals(res.status, 200);
 });
