@@ -49,7 +49,8 @@ class AppLifecycleHandler extends WidgetsBindingObserver {
   void _handleResume() {
     unawaited(NotificationService.onAppResumed());
     ChatController.handleAppResumed();
-    LocationRealtimeManager.instance.reconnectAll();
+    // Reconnect only disconnected/errored tracking broadcast channels (never tear down healthy ones).
+    LocationRealtimeManager.instance.reconnectDisconnected();
     if (Get.isRegistered<CaregiverDashboardController>()) {
       final cg = Get.find<CaregiverDashboardController>();
       unawaited(cg.onAppResumed());
@@ -74,8 +75,13 @@ class AppLifecycleHandler extends WidgetsBindingObserver {
 
   void _handleBackground() {
     ChatController.handleAppPaused();
+    // Pause non-critical caregiver Realtime channels on background; FCM still
+    // wakes the device for SOS, alarms, and chat messages.
+    LocationRealtimeManager.instance.pauseAll();
     if (Get.isRegistered<CaregiverDashboardController>()) {
-      final rid = Get.find<CaregiverDashboardController>().receiverId.value;
+      final cg = Get.find<CaregiverDashboardController>();
+      cg.pauseRealtimeChannels();
+      final rid = cg.receiverId.value;
       if (rid.isNotEmpty && Get.isRegistered<LocationController>(tag: rid)) {
         Get.find<LocationController>(tag: rid).pausePolling();
       }

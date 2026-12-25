@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../../app/widgets/eldercare_loaders.dart';
+import '../../../core/repositories/care_link_repository.dart';
+import '../../../core/repositories/chat_repository.dart';
 import '../../../core/repositories/user_repository.dart';
 import '../../../core/services/cache_service.dart';
 import '../../auth/controllers/auth_controller.dart';
@@ -160,49 +162,24 @@ class DirectChatResolverController extends GetxController {
     }
 
     try {
-      // 2. Fetch linked partner (respecting caregiver's selected receiver)
-      final links = me.role == 'receiver'
-          ? await supabase
-              .from('care_links')
-              .select('caregiver_id')
-              .eq('receiver_id', myId)
-              .limit(1)
-              .timeout(const Duration(seconds: 15))
-          : (preferredReceiverId != null
-              ? await supabase
-                  .from('care_links')
-                  .select('receiver_id')
-                  .eq('caregiver_id', myId)
-                  .eq('receiver_id', preferredReceiverId)
-                  .limit(1)
-                  .timeout(const Duration(seconds: 15))
-              : await supabase
-                  .from('care_links')
-                  .select('receiver_id')
-                  .eq('caregiver_id', myId)
-                  .limit(1)
-                  .timeout(const Duration(seconds: 15)));
+      // 2. Fetch linked partner via CareLinkRepository (respecting caregiver's selected receiver)
+      final careLinkRepo = Get.isRegistered<CareLinkRepository>()
+          ? Get.find<CareLinkRepository>()
+          : CareLinkRepository(supabase: supabase);
+      final resolvedPartnerId = await careLinkRepo.getFirstPartnerId(
+        userId: myId,
+        role: me.role ?? 'caregiver',
+        preferredReceiverId: preferredReceiverId,
+      );
 
       if (gen != _resolveGeneration || isClosed) return;
 
-      if (links.isEmpty) {
+      if (resolvedPartnerId == null || resolvedPartnerId.isEmpty) {
         // Clear stale cached partner/chat so unlinked accounts can never stay open.
         await CacheService.instance.remove(cacheKey);
         await CacheService.instance.remove(
           CacheService.userKey(myId, 'direct_chat_info'),
         );
-        _clearResolved();
-        error.value = "No care partner linked yet.";
-        return;
-      }
-
-      final resolvedPartnerId = (me.role == 'receiver'
-              ? links.first['caregiver_id']
-              : links.first['receiver_id'])
-          ?.toString();
-
-      if (resolvedPartnerId == null || resolvedPartnerId.isEmpty) {
-        await CacheService.instance.remove(cacheKey);
         _clearResolved();
         error.value = "No care partner linked yet.";
         return;
@@ -225,29 +202,15 @@ class DirectChatResolverController extends GetxController {
         partnerName.value ??= 'Care Partner';
       }
 
-      // 4. Atomically resolve (or create) direct chat via `get_direct_chat` RPC
-      final rpcResult = await supabase.rpc(
-        'get_direct_chat',
-        params: {
-          'user_a': myId,
-          'user_b': resolvedPartnerId,
-        },
-      ).timeout(const Duration(seconds: 15));
+      // 4. Atomically resolve (or create) direct chat via ChatRepository
+      final chatRepo = Get.isRegistered<ChatRepository>()
+          ? Get.find<ChatRepository>()
+          : ChatRepository(supabase: supabase);
+      final resolvedChatId = await chatRepo.resolveDirectChat(
+        userA: myId,
+        userB: resolvedPartnerId,
+      );
       if (gen != _resolveGeneration || isClosed) return;
-
-      String? resolvedChatId;
-      if (rpcResult is String && rpcResult.isNotEmpty) {
-        resolvedChatId = rpcResult;
-      } else if (rpcResult is Map && rpcResult['chat_id'] != null) {
-        resolvedChatId = rpcResult['chat_id'].toString();
-      } else if (rpcResult is List && rpcResult.isNotEmpty) {
-        final first = rpcResult.first;
-        if (first is Map && first['chat_id'] != null) {
-          resolvedChatId = first['chat_id'].toString();
-        } else if (first is String && first.isNotEmpty) {
-          resolvedChatId = first;
-        }
-      }
 
       if (resolvedChatId == null || resolvedChatId.isEmpty) {
         if (chatId.value == null) {

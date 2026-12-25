@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'package:get/get.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
+import '../../../core/services/consent_service.dart';
 import '../../../core/services/location_service.dart';
 import 'carereceiver_dashboard_controller.dart';
 
@@ -46,9 +48,25 @@ class ReceiverLocationController extends GetxController {
     }
   }
 
+  bool _hasConsentToShare() {
+    try {
+      final uid = Supabase.instance.client.auth.currentUser?.id;
+      if (uid == null || uid.isEmpty) return false;
+      return ConsentService.hasActiveTrackingConsent(uid) &&
+          !ConsentService.isSharingPaused(uid);
+    } catch (_) {
+      return false;
+    }
+  }
+
   void _startTracking() {
     if (_isDashboardHandlingLocation()) {
       // ReceiverDashboardController already manages location updates with geofencing
+      _locationTimer?.cancel();
+      _locationTimer = null;
+      return;
+    }
+    if (!_hasConsentToShare()) {
       _locationTimer?.cancel();
       _locationTimer = null;
       return;
@@ -60,7 +78,7 @@ class ReceiverLocationController extends GetxController {
     _locationTimer = Timer.periodic(
       const Duration(minutes: 2),
       (timer) {
-        if (_isDashboardHandlingLocation()) {
+        if (_isDashboardHandlingLocation() || !_hasConsentToShare()) {
           timer.cancel();
           _locationTimer = null;
           return;

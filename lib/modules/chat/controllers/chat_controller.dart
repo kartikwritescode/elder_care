@@ -1,9 +1,11 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../../app/utils/app_snackbar.dart';
 import '../../../core/models/message_model.dart';
+import '../../../core/services/app_logger.dart';
 import '../../../core/services/cache_service.dart';
 import '../../../core/services/fcm_service.dart';
 import '../../auth/controllers/auth_controller.dart';
@@ -12,6 +14,7 @@ import '../../dashboard/controllers/nav_controller.dart';
 class ChatController extends GetxController {
   /// Tracks active tagged ChatController IDs so logout cleanup can close all of them.
   static final Set<String> activeChatIds = <String>{};
+  static final Map<String, ChatController> _activeInstances = {};
 
   /// Tracks the currently visible chat ID inside MainScaffold tab 1 for banner suppression.
   static String? currentlyVisibleChatId;
@@ -21,6 +24,8 @@ class ChatController extends GetxController {
   static const int pageSize = 50;
   static const int maxMessageLength = 4000;
   static const Duration _timeout = Duration(seconds: 15);
+  static const int _maxReconnectAttempts = 6;
+  static final math.Random _jitterRng = math.Random();
 
   /// Atomically returns true if foreground push banners for [chatId] should be
   /// suppressed (either marked visible, or active on tab 1 during a tab-switch
@@ -46,16 +51,22 @@ class ChatController extends GetxController {
     currentlyVisibleChatId = null;
   }
 
-  /// Called when the app returns to foreground to restore active chat visibility.
+  /// Called when the app returns to foreground to restore active chat visibility,
+  /// re-subscribe disconnected channels, and catch up on missed messages.
   static void handleAppResumed() {
     isAppPaused = false;
     final prev = _pausedVisibleChatId;
     _pausedVisibleChatId = null;
-    if (prev == null || !activeChatIds.contains(prev)) return;
-    final isTabVisible = !Get.isRegistered<NavController>() ||
-        Get.find<NavController>().selectedIndex.value == 1;
-    if (isTabVisible) {
-      currentlyVisibleChatId = prev;
+    if (prev != null && activeChatIds.contains(prev)) {
+      final isTabVisible = !Get.isRegistered<NavController>() ||
+          Get.find<NavController>().selectedIndex.value == 1;
+      if (isTabVisible) {
+        currentlyVisibleChatId = prev;
+      }
+      final ctrl = _activeInstances[prev];
+      if (ctrl != null && !ctrl.isClosed && isTabVisible) {
+        ctrl._onAppResumed();
+      }
     }
   }
 
@@ -77,10 +88,41 @@ class ChatController extends GetxController {
   String? _chatId;
   String? _partnerId;
   int _tempIdCounter = -1;
+  final Map<int, String> _clientMessageIds = {};
+  final Set<int> _retryingFailedIds = {};
+
+  /// Builds a privacy-safe push notification preview (never leaks plaintext
+  /// chat content into FCM payloads or OS lockscreens).
+  @visibleForTesting
+  static String buildPrivacySafePushBody(String senderName) {
+    final clean = senderName.trim();
+    if (clean.isEmpty || clean == 'Someone') {
+      return 'New message in ElderCare';
+    }
+    return 'New message from $clean';
+  }
+
+  /// Generates a UUIDv4-formatted idempotency key for chat send/retry deduplication.
+  @visibleForTesting
+  static String generateClientMessageId([math.Random? rng]) {
+    final r = rng ?? math.Random.secure();
+    final bytes = List<int>.generate(16, (_) => r.nextInt(256));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    String hex(int b) => b.toRadixString(16).padLeft(2, '0');
+    final h = bytes.map(hex).join();
+    return '${h.substring(0, 8)}-${h.substring(8, 12)}-${h.substring(12, 16)}-${h.substring(16, 20)}-${h.substring(20, 32)}';
+  }
 
   String? get activeChatId => _chatId;
+  String? get partnerId => _partnerId;
 
   RealtimeChannel? _channel;
+  bool _channelSubscribed = false;
+  int _channelGeneration = 0;
+  Timer? _reconnectTimer;
+  int _reconnectAttempt = 0;
+  DateTime? lastMessageTimestamp;
   Worker? _navWorker;
 
   void initChat({
@@ -93,12 +135,14 @@ class ChatController extends GetxController {
     if (switchingChat) {
       unsubscribeRealtime();
       activeChatIds.remove(_chatId);
+      _activeInstances.remove(_chatId);
       if (currentlyVisibleChatId == _chatId) {
         currentlyVisibleChatId = null;
       }
       messages.clear();
       failedMessages.clear();
       hasMoreMessages.value = true;
+      lastMessageTimestamp = null;
     }
 
     _chatId = chatId;
@@ -106,6 +150,7 @@ class ChatController extends GetxController {
     this.partnerName.value = partnerName;
     this.partnerImage.value = partnerImage;
     activeChatIds.add(chatId);
+    _activeInstances[chatId] = this;
 
     final isTabVisible = !Get.isRegistered<NavController>() ||
         Get.find<NavController>().selectedIndex.value == 1;
@@ -120,8 +165,27 @@ class ChatController extends GetxController {
     _setupNavListener();
   }
 
-  String _failedCacheKey(String chatId) =>
-      CacheService.userKey(chatId, 'failed_messages');
+  String _failedCacheKey(String chatId) {
+    final uid = supabase.auth.currentUser?.id;
+    if (uid != null && uid.isNotEmpty) {
+      return CacheService.userKey(uid, 'failed_messages_$chatId');
+    }
+    return CacheService.userKey(chatId, 'failed_messages');
+  }
+
+  Future<void> clearFailedMessagesCache() async {
+    final chatId = _chatId;
+    if (chatId == null) return;
+    final uid = supabase.auth.currentUser?.id;
+    if (uid != null && uid.isNotEmpty) {
+      await CacheService.instance.remove(
+        CacheService.userKey(uid, 'failed_messages_$chatId'),
+      );
+    }
+    await CacheService.instance.remove(
+      CacheService.userKey(chatId, 'failed_messages'),
+    );
+  }
 
   void _restoreFailedMessages(String chatId) {
     try {
@@ -169,6 +233,11 @@ class ChatController extends GetxController {
   /// keeping out-of-order replays correctly positioned.
   @visibleForTesting
   bool mergeIncomingMessage(MessageModel msg, {bool prepend = true}) {
+    if (msg.id > 0 &&
+        (lastMessageTimestamp == null ||
+            msg.createdAt.isAfter(lastMessageTimestamp!))) {
+      lastMessageTimestamp = msg.createdAt;
+    }
     if (messages.any((m) => m.id == msg.id)) return false;
     final idx = messages.indexWhere((cur) {
       final cmp = msg.createdAt.compareTo(cur.createdAt);
@@ -205,6 +274,10 @@ class ChatController extends GetxController {
   }
 
   void unsubscribeRealtime() {
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    _channelGeneration++;
+    _channelSubscribed = false;
     final ch = _channel;
     _channel = null;
     if (ch != null) {
@@ -219,14 +292,27 @@ class ChatController extends GetxController {
     }
   }
 
+  void _onAppResumed() {
+    if (_chatId == null || isClosed) return;
+    if (_channel == null || !_channelSubscribed) {
+      _subscribe();
+    }
+    unawaited(fetchMissedMessages());
+    unawaited(_markMessagesAsSeen());
+  }
+
   void resumeRealtime() {
     if (_chatId == null) return;
-    if (_channel != null) return;
+    if (_channel != null && _channelSubscribed) return;
     debugPrint(
         "🔌 [ChatController] Re-subscribing to Realtime channel: chat:$_chatId");
-    _loadMessages();
+    if (lastMessageTimestamp != null) {
+      unawaited(fetchMissedMessages());
+    } else {
+      unawaited(_loadMessages());
+    }
     _subscribe();
-    _markMessagesAsSeen();
+    unawaited(_markMessagesAsSeen());
   }
 
   @override
@@ -235,6 +321,7 @@ class ChatController extends GetxController {
     unsubscribeRealtime();
     if (_chatId != null) {
       activeChatIds.remove(_chatId);
+      _activeInstances.remove(_chatId);
       if (currentlyVisibleChatId == _chatId) {
         currentlyVisibleChatId = null;
       }
@@ -268,6 +355,9 @@ class ChatController extends GetxController {
           .toList();
 
       messages.value = loaded;
+      if (loaded.isNotEmpty) {
+        lastMessageTimestamp = loaded.first.createdAt;
+      }
       hasMoreMessages.value = loaded.length >= pageSize;
     } catch (e) {
       debugPrint("Load messages error: $e");
@@ -275,6 +365,36 @@ class ChatController extends GetxController {
       if (!isClosed) {
         loading.value = false;
       }
+    }
+  }
+
+  /// Fetches any messages newer than [lastMessageTimestamp] after reconnect/resume.
+  Future<void> fetchMissedMessages() async {
+    final chatId = _chatId;
+    if (chatId == null || isClosed) return;
+    final since = lastMessageTimestamp;
+    if (since == null) {
+      await _loadMessages();
+      return;
+    }
+
+    try {
+      final response = await supabase
+          .from('messages')
+          .select()
+          .eq('chat_id', chatId)
+          .gt('created_at', since.toUtc().toIso8601String())
+          .order('created_at', ascending: true)
+          .limit(pageSize)
+          .timeout(_timeout);
+
+      if (isClosed || _chatId != chatId) return;
+      for (final raw in (response as List)) {
+        final msg = MessageModel.fromJson(Map<String, dynamic>.from(raw as Map));
+        mergeIncomingMessage(msg, prepend: true);
+      }
+    } catch (e) {
+      AppLogger.warn('ChatController', 'fetchMissedMessages failed: $e');
     }
   }
 
@@ -333,22 +453,45 @@ class ChatController extends GetxController {
     if (chatId == null || partnerId == null || isClosed) return;
 
     try {
-      await supabase
+      final updated = await supabase
           .from('messages')
           .update({'is_seen': true})
           .eq('chat_id', chatId)
           .eq('sender_id', partnerId)
           .eq('is_seen', false)
+          .select('id')
           .timeout(_timeout);
+      if ((updated as List).isEmpty) {
+        AppLogger.debug('ChatController', 'markMessagesAsSeen updated 0 rows for chat=$chatId');
+      }
     } catch (e) {
-      debugPrint("Mark messages seen error: $e");
+      AppLogger.warn('ChatController', 'Mark messages seen error: $e');
     }
+  }
+
+  void _scheduleReconnect(int generation) {
+    if (isClosed || generation != _channelGeneration || isAppPaused) return;
+    if (_reconnectAttempt >= _maxReconnectAttempts) {
+      AppLogger.warn('ChatController', 'Max reconnect attempts reached for chat:$_chatId');
+      return;
+    }
+    final baseSec = math.min(60, 2 * math.pow(2, _reconnectAttempt).toInt());
+    final jitterMs = (_jitterRng.nextDouble() * 1000).round();
+    _reconnectAttempt++;
+    _reconnectTimer?.cancel();
+    _reconnectTimer = Timer(Duration(seconds: baseSec, milliseconds: jitterMs), () {
+      if (isClosed || generation != _channelGeneration || isAppPaused || _chatId == null) {
+        return;
+      }
+      _subscribe();
+    });
   }
 
   void _subscribe() {
     final chatId = _chatId;
     if (chatId == null) return;
     unsubscribeRealtime();
+    final gen = ++_channelGeneration;
 
     _channel = supabase.channel('chat:$chatId')
       ..onPostgresChanges(
@@ -361,7 +504,7 @@ class ChatController extends GetxController {
           value: chatId,
         ),
         callback: (payload) async {
-          if (isClosed || _chatId != chatId) return;
+          if (isClosed || gen != _channelGeneration || _chatId != chatId) return;
           try {
             final msg = MessageModel.fromJson(
               Map<String, dynamic>.from(payload.newRecord),
@@ -386,7 +529,7 @@ class ChatController extends GetxController {
           value: chatId,
         ),
         callback: (payload) {
-          if (isClosed || _chatId != chatId) return;
+          if (isClosed || gen != _channelGeneration || _chatId != chatId) return;
           try {
             final updated = MessageModel.fromJson(
               Map<String, dynamic>.from(payload.newRecord),
@@ -401,7 +544,20 @@ class ChatController extends GetxController {
           }
         },
       )
-      ..subscribe();
+      ..subscribe((status, [error]) {
+        if (isClosed || gen != _channelGeneration || _chatId != chatId) return;
+        if (status == RealtimeSubscribeStatus.subscribed) {
+          _channelSubscribed = true;
+          _reconnectAttempt = 0;
+          debugPrint("✅ Subscribed to chat:$chatId");
+        } else if (status == RealtimeSubscribeStatus.channelError ||
+            status == RealtimeSubscribeStatus.timedOut ||
+            status == RealtimeSubscribeStatus.closed) {
+          _channelSubscribed = false;
+          AppLogger.warn('ChatController', 'chat:$chatId status=$status err=$error');
+          _scheduleReconnect(gen);
+        }
+      });
   }
 
   /// Sends a message and returns `true` only if the DB insert succeeded.
@@ -486,16 +642,18 @@ class ChatController extends GetxController {
         }
       }
 
+      // Send privacy-safe push preview (never expose plaintext message content
+      // inside FCM payloads or device lockscreens; body stays inside Postgres RLS).
+      final safeBody = buildPrivacySafePushBody(myName);
       unawaited(
         FcmService.sendNotification(
           receiverId: partnerId,
           title: myName,
-          body: trimmedText,
+          body: safeBody,
           type: "chat",
           extraData: {
             'chat_id': chatId,
             'sender_name': myName,
-            'message': trimmedText,
           },
         ).then<void>(
           (_) {},
@@ -542,20 +700,42 @@ class ChatController extends GetxController {
     }
   }
 
-  /// Retries sending a previously failed message.
+  /// Retries sending a previously failed message with an in-flight guard and
+  /// a stable `client_message_id` UUID per failed bubble.
+  ///
+  /// Optional manual DB migration for server-side replay dedup:
+  /// ```sql
+  /// ALTER TABLE public.messages
+  ///   ADD COLUMN IF NOT EXISTS client_message_id UUID UNIQUE;
+  /// ```
   Future<bool> retryMessage(MessageModel failed) async {
-    final ok = await sendMessage(failed.content, trackFailure: false);
-    if (ok) {
-      failedMessages.removeWhere((m) => m.id == failed.id);
-      if (_chatId != null) {
-        _persistFailedMessages(_chatId!);
+    if (_retryingFailedIds.contains(failed.id)) return false;
+    _retryingFailedIds.add(failed.id);
+    // Preserve a stable UUID across retry attempts for this failed message.
+    _clientMessageIds.putIfAbsent(failed.id, generateClientMessageId);
+    try {
+      final ok = await sendMessage(failed.content, trackFailure: false);
+      if (ok) {
+        _clientMessageIds.remove(failed.id);
+        failedMessages.removeWhere((m) => m.id == failed.id);
+        if (_chatId != null) {
+          _persistFailedMessages(_chatId!);
+        }
       }
+      return ok;
+    } finally {
+      _retryingFailedIds.remove(failed.id);
     }
-    return ok;
   }
+
+  /// Exposes the assigned `client_message_id` for a failed message (testing).
+  @visibleForTesting
+  String? clientMessageIdFor(int tempId) => _clientMessageIds[tempId];
 
   /// Removes a failed message from the retry queue.
   void dismissFailedMessage(MessageModel failed) {
+    _clientMessageIds.remove(failed.id);
+    _retryingFailedIds.remove(failed.id);
     failedMessages.removeWhere((m) => m.id == failed.id);
     if (_chatId != null) {
       _persistFailedMessages(_chatId!);

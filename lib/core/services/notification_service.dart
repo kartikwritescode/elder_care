@@ -11,6 +11,7 @@ import '../../modules/dashboard/controllers/nav_controller.dart';
 import '../repositories/event_repository.dart';
 import '../repositories/task_repository.dart';
 import 'alarm_sync_service.dart';
+import 'app_logger.dart';
 import 'cache_service.dart';
 import 'native_alarm_service.dart';
 
@@ -273,6 +274,10 @@ class NotificationService {
     _sessionSyncedUserId = null;
     _sessionSyncedToken = null;
     _pendingTapPayload = null;
+    _isSyncingToken = false;
+    _lastScheduleSyncKey = null;
+    _lastScheduleSyncAt = null;
+    doseSummaryRefreshTick.value = 0;
   }
 
   /// Clears the server-side FCM token for [userId] and rotates/deletes the
@@ -283,10 +288,16 @@ class NotificationService {
         (userId != null && userId.isNotEmpty) ? userId : _supabase.auth.currentUser?.id;
     if (effectiveUid != null && effectiveUid.isNotEmpty) {
       try {
-        await _supabase.from('users').update({
+        final updated = await _supabase.from('users').update({
           'fcm_token': null,
           'updated_at': DateTime.now().toUtc().toIso8601String(),
-        }).eq('id', effectiveUid);
+        }).eq('id', effectiveUid).select('id');
+        if ((updated as List).isEmpty) {
+          AppLogger.warn(
+            'NotificationService',
+            'clearTokenOnLogout updated 0 rows for uid=$effectiveUid (check RLS policy)',
+          );
+        }
       } catch (e) {
         if (kDebugMode) {
           debugPrint('⚠️ Failed clearing server fcm_token on logout: $e');
@@ -585,10 +596,17 @@ class NotificationService {
     }
 
     try {
-      await _supabase.from('users').update({
+      final updated = await _supabase.from('users').update({
         'fcm_token': token,
         'updated_at': DateTime.now().toUtc().toIso8601String(),
-      }).eq('id', userId);
+      }).eq('id', userId).select('id');
+      if ((updated as List).isEmpty) {
+        AppLogger.warn(
+          'NotificationService',
+          '_saveTokenToDatabase updated 0 rows for uid=$userId (check RLS policy)',
+        );
+        return;
+      }
       _sessionSyncedUserId = userId;
       _sessionSyncedToken = token;
       try {

@@ -14,6 +14,7 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../../core/repositories/user_repository.dart';
+import '../../../core/services/app_logger.dart';
 import '../../../app/utils/app_snackbar.dart';
 import '../../../core/services/cloudinary_service.dart';
 import 'edit_profile_controller.dart';
@@ -113,7 +114,16 @@ class ProfileController extends GetxController {
       dbUpdateSucceeded = true;
 
       if (pendingOldDelete != null) {
-        unawaited(CloudinaryService.deleteWithSignature(pendingOldDelete));
+        unawaited(
+          CloudinaryService.deleteWithSignature(pendingOldDelete).then((ok) {
+            if (!ok) {
+              AppLogger.warn(
+                'ProfileController',
+                'Failed deleting old Cloudinary avatar: ${pendingOldDelete?.publicId}',
+              );
+            }
+          }),
+        );
       }
 
       final localUser = authController.user.value;
@@ -178,6 +188,12 @@ class ProfileController extends GetxController {
   void onLogoutTap() => authController.logOut();
 
   Future<void> onDeleteAccountTap() async {
+    final confirmController = TextEditingController();
+    final canDelete = false.obs;
+    confirmController.addListener(() {
+      canDelete.value = confirmController.text.trim().toUpperCase() == 'DELETE';
+    });
+
     final confirmed = await Get.dialog<bool>(
       Dialog(
         shape: RoundedRectangleBorder(
@@ -198,11 +214,22 @@ class ProfileController extends GetxController {
               ),
               const SizedBox(height: 10),
               Text(
-                "This permanently deletes your ElderCare account, profile, and care links. This action cannot be undone.",
+                "This permanently deletes your ElderCare account, profile, and care links. This action cannot be undone.\n\nType DELETE below to confirm.",
                 textAlign: TextAlign.center,
                 style: GoogleFonts.nunito(
                   fontSize: 14,
                   color: Colors.black54,
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: confirmController,
+                textCapitalization: TextCapitalization.characters,
+                decoration: InputDecoration(
+                  hintText: 'Type DELETE',
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(12),
+                  ),
                 ),
               ),
               const SizedBox(height: 20),
@@ -222,20 +249,24 @@ class ProfileController extends GetxController {
                   ),
                   const SizedBox(width: 10),
                   Expanded(
-                    child: ElevatedButton(
-                      onPressed: () => Get.back(result: true),
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: Colors.redAccent,
-                        padding: const EdgeInsets.symmetric(vertical: 12),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(14),
+                    child: Obx(
+                      () => ElevatedButton(
+                        onPressed: canDelete.value
+                            ? () => Get.back(result: true)
+                            : null,
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: Colors.redAccent,
+                          padding: const EdgeInsets.symmetric(vertical: 12),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(14),
+                          ),
                         ),
-                      ),
-                      child: Text(
-                        "Delete",
-                        style: GoogleFonts.nunito(
-                          color: Colors.white,
-                          fontWeight: FontWeight.bold,
+                        child: Text(
+                          "Delete",
+                          style: GoogleFonts.nunito(
+                            color: Colors.white,
+                            fontWeight: FontWeight.bold,
+                          ),
                         ),
                       ),
                     ),
@@ -248,9 +279,10 @@ class ProfileController extends GetxController {
       ),
       barrierDismissible: true,
     );
+    confirmController.dispose();
 
     if (confirmed == true) {
-      await authController.deleteAccount();
+      await authController.deleteAccount(confirmed: true);
     }
   }
 }

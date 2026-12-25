@@ -21,7 +21,15 @@ class CrashReporter {
 
       FlutterError.onError = (FlutterErrorDetails details) {
         if (kReleaseMode) {
-          crashlytics.recordFlutterFatalError(details);
+          final scrubbed = formatScrubbedFlutterError(details);
+          unawaited(
+            crashlytics.recordError(
+              scrubbed.error,
+              details.stack,
+              reason: scrubbed.reason,
+              fatal: true,
+            ),
+          );
         } else {
           FlutterError.presentError(details);
         }
@@ -36,6 +44,17 @@ class CrashReporter {
     } catch (e) {
       AppLogger.warn('CrashReporter', 'Init skipped: ${e.runtimeType}');
     }
+  }
+
+  /// Scrubs PII from [FlutterErrorDetails] before forwarding to Crashlytics.
+  @visibleForTesting
+  static ({String error, String? reason}) formatScrubbedFlutterError(
+    FlutterErrorDetails details,
+  ) {
+    final safeError = AppLogger.scrub(details.exceptionAsString());
+    final ctx = details.context?.toDescription();
+    final safeReason = (ctx != null && ctx.isNotEmpty) ? AppLogger.scrub(ctx) : null;
+    return (error: safeError, reason: safeReason);
   }
 
   /// Handles uncaught platform errors while preserving full diagnostics in debug
@@ -53,7 +72,11 @@ class CrashReporter {
         releaseReporter(error, stack);
       } else if (_initialized && !kIsWeb) {
         unawaited(
-          FirebaseCrashlytics.instance.recordError(error, stack, fatal: true),
+          FirebaseCrashlytics.instance.recordError(
+            AppLogger.scrub(error.toString()),
+            stack,
+            fatal: true,
+          ),
         );
       }
     } else {
@@ -88,7 +111,7 @@ class CrashReporter {
     if (!_initialized || kIsWeb) return;
     try {
       await FirebaseCrashlytics.instance.recordError(
-        error,
+        AppLogger.scrub(error.toString()),
         stack,
         reason: reason != null ? AppLogger.scrub(reason) : null,
         fatal: false,

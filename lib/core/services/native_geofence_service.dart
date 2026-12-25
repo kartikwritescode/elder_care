@@ -100,6 +100,7 @@ class NativeGeofenceService {
     String? refreshToken,
     int? tokenExpiresAtMs,
     String? caregiverId,
+    String? role,
   }) async {
     if (!isSupported) return;
     try {
@@ -111,6 +112,7 @@ class NativeGeofenceService {
         'refreshToken': refreshToken,
         'tokenExpiresAtMs': tokenExpiresAtMs ?? 0,
         'caregiverId': caregiverId,
+        if (role != null && role.isNotEmpty) 'role': role,
       });
     } catch (e) {
       debugPrint('[NativeGeofenceService] configureAuthContext error: $e');

@@ -24,9 +24,22 @@ class _TopicEntry {
   final String receiverId;
   final Set<ReceiverLocationListener> listeners = {};
   RealtimeChannel? channel;
+  RealtimeSubscribeStatus? lastStatus;
+  DateTime? lastUpdateAt;
   bool isSubscribing = false;
 
   _TopicEntry(this.receiverId);
+
+  bool get isHealthy =>
+      channel != null && lastStatus == RealtimeSubscribeStatus.subscribed;
+
+  bool get needsReconnect =>
+      listeners.isNotEmpty &&
+      !isSubscribing &&
+      (channel == null ||
+          lastStatus == RealtimeSubscribeStatus.channelError ||
+          lastStatus == RealtimeSubscribeStatus.timedOut ||
+          lastStatus == RealtimeSubscribeStatus.closed);
 }
 
 /// Shared, reference-counted manager for Supabase Realtime `tracking:<receiverId>`
@@ -89,6 +102,30 @@ class LocationRealtimeManager {
     }
   }
 
+  /// Returns true if Broadcast delivered a location update for [receiverId]
+  /// within [maxAge] and the topic channel is currently healthy.
+  bool hasRecentBroadcast(
+    String receiverId, {
+    Duration maxAge = const Duration(seconds: 150),
+    DateTime? now,
+  }) {
+    final entry = _topics[receiverId];
+    if (entry == null || !entry.isHealthy || entry.lastUpdateAt == null) {
+      return false;
+    }
+    return (now ?? DateTime.now()).difference(entry.lastUpdateAt!) <= maxAge;
+  }
+
+  /// Pauses all active broadcast channels (e.g., on app background) while
+  /// preserving registered listeners so resume can reconnect cleanly.
+  void pauseAll() {
+    for (final entry in _topics.values) {
+      _detachChannel(entry);
+      entry.lastStatus = RealtimeSubscribeStatus.closed;
+    }
+    debugPrint('⏸️ [LocationRealtimeManager] Paused ${_topics.length} tracking channel(s)');
+  }
+
   /// Re-attaches any active topic channels (e.g., on app resume after network drop).
   void ensureConnected() {
     for (final entry in _topics.values) {
@@ -98,7 +135,17 @@ class LocationRealtimeManager {
     }
   }
 
-  /// Forcefully re-subscribes all active channels (used after reconnect/resume).
+  /// Reconnects ONLY channels that are disconnected, closed, timed out, or errored.
+  /// Leaves healthy `subscribed` channels untouched to avoid churn.
+  void reconnectDisconnected() {
+    for (final entry in _topics.values) {
+      if (!entry.needsReconnect) continue;
+      _detachChannel(entry);
+      _attachChannel(entry);
+    }
+  }
+
+  /// Forcefully re-subscribes all active channels (used only when explicitly needed).
   void reconnectAll() {
     for (final entry in _topics.values) {
       if (entry.listeners.isEmpty) continue;
@@ -154,6 +201,21 @@ class LocationRealtimeManager {
   }
 
   @visibleForTesting
+  void setTopicStatusForTest(String receiverId, RealtimeSubscribeStatus? status) {
+    final entry = _topics[receiverId];
+    if (entry == null) return;
+    entry.lastStatus = status;
+  }
+
+  @visibleForTesting
+  RealtimeSubscribeStatus? topicStatusForTest(String receiverId) =>
+      _topics[receiverId]?.lastStatus;
+
+  @visibleForTesting
+  bool topicNeedsReconnectForTest(String receiverId) =>
+      _topics[receiverId]?.needsReconnect ?? false;
+
+  @visibleForTesting
   void dispatchForTest(String receiverId, Map<String, dynamic> payload) {
     _dispatch(receiverId, payload);
   }
@@ -174,8 +236,10 @@ class LocationRealtimeManager {
             callback: (payload) => _dispatch(entry.receiverId, payload),
           )
           .subscribe((status, [error]) {
+        entry.lastStatus = status;
         if (status == RealtimeSubscribeStatus.channelError ||
-            status == RealtimeSubscribeStatus.timedOut) {
+            status == RealtimeSubscribeStatus.timedOut ||
+            status == RealtimeSubscribeStatus.closed) {
           debugPrint('⚠️ [LocationRealtimeManager] $channelName status=$status err=$error');
         } else if (status == RealtimeSubscribeStatus.subscribed) {
           debugPrint('✅ [LocationRealtimeManager] Subscribed to $channelName');
@@ -184,6 +248,7 @@ class LocationRealtimeManager {
     } catch (e) {
       debugPrint('⚠️ [LocationRealtimeManager] Failed subscribing $channelName: $e');
       entry.channel = null;
+      entry.lastStatus = RealtimeSubscribeStatus.channelError;
     } finally {
       entry.isSubscribing = false;
     }
@@ -192,6 +257,7 @@ class LocationRealtimeManager {
   void _detachChannel(_TopicEntry entry) {
     final channel = entry.channel;
     entry.channel = null;
+    entry.lastStatus = null;
     if (channel != null) {
       try {
         channel.unsubscribe();
@@ -206,6 +272,7 @@ class LocationRealtimeManager {
 
     final update = parsePayload(receiverId, payload);
     if (update == null) return;
+    entry.lastUpdateAt = DateTime.now();
 
     // Copy snapshot so listeners can safely unsubscribe during dispatch.
     final snapshot = List<ReceiverLocationListener>.from(entry.listeners);

@@ -6,6 +6,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../../app/utils/app_snackbar.dart';
 import '../../../app/utils/user_error_messages.dart';
+import '../../../core/services/app_logger.dart';
 
 class CareLinkInvite {
   final String inviteId;
@@ -68,10 +69,18 @@ class CareLinkController extends GetxController {
     for (int attempt = 0; attempt < _maxCareIdAttempts; attempt++) {
       final candidate = (100000 + _secureRandom.nextInt(900000)).toString();
       try {
-        await supabase
+        final updated = await supabase
             .from('users')
             .update({'care_id': candidate})
-            .eq('id', userId);
+            .eq('id', userId)
+            .select('id');
+        if ((updated as List).isEmpty) {
+          AppLogger.warn(
+            'CareLinkController',
+            'generateAndAssignCareId updated 0 rows for uid=$userId (check RLS policy)',
+          );
+          throw Exception('Could not update Care ID (permission or missing user row).');
+        }
         return candidate;
       } on PostgrestException catch (e) {
         if (e.code == '23505') {

@@ -7,6 +7,20 @@ on:
     branches: [main]
 
 jobs:
+  secret-scan:
+    name: Secret Scan (Gitleaks)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
   flutter:
     name: Flutter Analyze & Test
     runs-on: ubuntu-latest
@@ -17,6 +31,10 @@ jobs:
         with:
           channel: stable
           cache: true
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
 
       - name: Provide CI stub for gitignored constants.dart
         if: hashFiles('lib/app/utils/constants.dart') == ''
@@ -85,6 +103,10 @@ jobs:
           channel: stable
           cache: true
 
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+
       - name: Provide CI stubs for gitignored Android configs
         run: |
           if [ ! -f lib/app/utils/constants.dart ]; then
@@ -128,6 +150,36 @@ jobs:
       - name: Install Flutter dependencies
         run: flutter pub get
 
-      - name: Compile Kotlin & run JUnit tests
+      - name: Compile Kotlin, run JUnit tests & app lint
         working-directory: android
-        run: ./gradlew :app:processDebugMainManifest :app:compileDebugKotlin :app:testDebugUnitTest
+        # Scoped to :app:lintDebug so third-party plugin lint issues (e.g. geolocator_android) cannot block CI.
+        run: ./gradlew :app:processDebugMainManifest :app:compileDebugKotlin :app:testDebugUnitTest :app:lintDebug
+
+      - name: Verify merged manifest forbids restricted permissions
+        run: |
+          MANIFEST="build/app/intermediates/merged_manifests/debug/processDebugManifest/AndroidManifest.xml"
+          if [ ! -f "$MANIFEST" ]; then
+            MANIFEST="android/app/build/intermediates/merged_manifests/debug/processDebugManifest/AndroidManifest.xml"
+          fi
+          if [ ! -f "$MANIFEST" ]; then
+            MANIFEST=$(find build/app/intermediates android/app/build/intermediates -name "AndroidManifest.xml" 2>/dev/null | grep -i "debug" | head -n 1)
+          fi
+          echo "Inspecting merged manifest: $MANIFEST"
+          test -n "$MANIFEST" && test -f "$MANIFEST"
+          if grep -E "android\.permission\.(USE_EXACT_ALARM|ACTIVITY_RECOGNITION)" "$MANIFEST"; then
+            echo "ERROR: Forbidden permission found in merged AndroidManifest.xml"
+            exit 1
+          fi
+          echo "OK: No USE_EXACT_ALARM or ACTIVITY_RECOGNITION in merged manifest."
+
+      - name: Verify release signing fails closed in CI without keystore
+        working-directory: android
+        env:
+          CI: 'true'
+        run: |
+          if ./gradlew :app:assembleRelease -PallowDebugSigning=true --dry-run >/tmp/release_guard.log 2>&1; then
+            echo "ERROR: Release build configuration did NOT fail closed without keystore in CI!"
+            cat /tmp/release_guard.log
+            exit 1
+          fi
+          echo "OK: Release build fails closed in CI when signing credentials are absent."

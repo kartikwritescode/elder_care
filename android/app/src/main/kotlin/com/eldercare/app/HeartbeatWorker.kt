@@ -6,6 +6,7 @@ import android.content.IntentFilter
 import android.location.Location
 import android.os.BatteryManager
 import android.util.Log
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
@@ -31,15 +32,11 @@ import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 
 /**
- * Option B Hybrid Heartbeat Worker (optimal battery / cost / Play-policy choice).
- *
- * Complements event-driven native `GeofencingClient` with a lightweight,
- * OS-scheduled `WorkManager` heartbeat every 30 minutes (no persistent FGS
- * notification, no `FOREGROUND_SERVICE_LOCATION` Play review cost):
- *  1. Flushes any queued offline geofence events (ack-after-2xx only).
- *  2. Syncs battery level & charging state (`device_status`).
- *  3. Uploads last known / balanced location with its REAL `location.time`
- *     (never re-stamping an old fix as "now") + `last_activity_at` heartbeat.
+ * Low-battery periodic background worker (Option B, 30-min minimum interval):
+ *  1. Flushes pending offline geofence events with per-recipient retry tracking & TTL.
+ *  2. Flushes stranded `pending_handled_sos_ids` and `fcm_pending_token`.
+ *  3. Syncs battery level & charging state (`device_status`).
+ *  4. Uploads last known location using its REAL `location.time` + `last_activity_at`.
  */
 class HeartbeatWorker(
     appContext: Context,
@@ -47,32 +44,63 @@ class HeartbeatWorker(
 ) : Worker(appContext, params) {
 
     override fun doWork(): Result {
-        var auth = GeofencePrefs.getAuthContext(applicationContext)
+        val auth = NativeAuthTokenManager.getValidAuth(applicationContext, forceRefresh = false)
         if (auth == null) {
-            Log.d(TAG, "No active auth context; cancelling heartbeat work.")
-            cancel(applicationContext)
-            return Result.success()
-        }
-
-        // Proactively refresh expired access token before hitting Supabase.
-        if (auth.tokenExpiresAtMs in 1..System.currentTimeMillis() + 60_000L) {
-            val refreshed = refreshAccessToken(applicationContext, auth)
-            if (refreshed != null) {
-                auth = refreshed
+            if (GeofencePrefs.getAuthContext(applicationContext) == null) {
+                Log.d(TAG, "No active auth context; cancelling heartbeat work.")
+                cancel(applicationContext)
+                return Result.success()
             }
+            return Result.retry()
         }
 
-        var hadTransientFailure = false
+        var hadRetryableFailure = false
 
         // 1. Flush ack-based pending offline geofence events.
         try {
-            flushPendingEvents(auth)
+            if (flushPendingEvents(auth)) hadRetryableFailure = true
         } catch (e: Exception) {
-            hadTransientFailure = true
-            Log.w(TAG, "Pending geofence flush failed: ${e.message}")
+            hadRetryableFailure = true
+            Log.w(TAG, "Pending geofence flush failed (${e.javaClass.simpleName})")
         }
 
-        // 2. Sync battery & charging status (`device_status`).
+        // 2. Flush stranded pending_handled_sos_ids queue.
+        try {
+            val pendingSosIds = AlarmScheduler.getPendingHandledSosIds(applicationContext)
+            for (sosId in pendingSosIds) {
+                AlarmSyncHelper.markSosAlertHandledBlocking(applicationContext, sosId)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Pending SOS ack flush failed (${e.javaClass.simpleName})")
+        }
+
+        // 3. Flush stranded fcm_pending_token queue.
+        try {
+            val pendingToken = GeofencePrefs.getPendingFcmToken(applicationContext)
+            if (!pendingToken.isNullOrBlank()) {
+                val encodedUid = NativeAuthTokenManager.encodeQueryValue(auth.userId)
+                val code = executeHttp(
+                    urlStr = "${auth.supabaseUrl}/rest/v1/users?id=eq.$encodedUid",
+                    method = "PATCH",
+                    body = JSONObject().put("fcm_token", pendingToken).toString(),
+                    headers = mapOf(
+                        "apikey" to auth.supabaseAnonKey,
+                        "Authorization" to "Bearer ${auth.accessToken}",
+                        "Prefer" to "return=minimal"
+                    )
+                ).first
+                if (code in 200..299) {
+                    GeofencePrefs.clearPendingFcmToken(applicationContext, pendingToken)
+                } else if (isRetryableHttpCode(code)) {
+                    hadRetryableFailure = true
+                }
+            }
+        } catch (e: Exception) {
+            hadRetryableFailure = true
+            Log.w(TAG, "Pending FCM token sync failed (${e.javaClass.simpleName})")
+        }
+
+        // 4. Sync battery & charging status (`device_status`).
         try {
             val (level, isCharging) = readBatteryState(applicationContext)
             if (level in 0..100) {
@@ -88,15 +116,15 @@ class HeartbeatWorker(
                     url = "${auth.supabaseUrl}/rest/v1/device_status?on_conflict=user_id",
                     body = body.toString()
                 )
-                if (code !in 200..299) hadTransientFailure = true
+                if (isRetryableHttpCode(code)) hadRetryableFailure = true
                 Log.d(TAG, "Heartbeat device_status HTTP $code (bat=$level%, chg=$isCharging)")
             }
         } catch (e: Exception) {
-            hadTransientFailure = true
-            Log.w(TAG, "Heartbeat battery sync failed: ${e.message}")
+            hadRetryableFailure = true
+            Log.w(TAG, "Heartbeat battery sync failed (${e.javaClass.simpleName})")
         }
 
-        // 3. Sync last known location using its REAL fix timestamp + fresh `last_activity_at`.
+        // 5. Sync last known location using its REAL fix timestamp + fresh `last_activity_at`.
         try {
             val loc = readLastKnownLocation(applicationContext)
             val nowIso = formatUtcIso(System.currentTimeMillis())
@@ -115,110 +143,213 @@ class HeartbeatWorker(
                 url = "${auth.supabaseUrl}/rest/v1/user_locations?on_conflict=user_id",
                 body = body.toString()
             )
-            if (code !in 200..299) hadTransientFailure = true
+            if (isRetryableHttpCode(code)) hadRetryableFailure = true
             Log.d(TAG, "Heartbeat user_locations HTTP $code (hasLoc=${loc != null})")
         } catch (e: Exception) {
-            hadTransientFailure = true
-            Log.w(TAG, "Heartbeat location sync failed: ${e.message}")
+            hadRetryableFailure = true
+            Log.w(TAG, "Heartbeat location sync failed (${e.javaClass.simpleName})")
         }
 
-        return if (hadTransientFailure) Result.retry() else Result.success()
+        return if (hadRetryableFailure) Result.retry() else Result.success()
     }
 
-    private fun flushPendingEvents(auth: SupabaseAuthContext) {
+    /**
+     * Returns true when any event failed transiently and should trigger a worker retry.
+     */
+    private fun flushPendingEvents(auth: SupabaseAuthContext): Boolean {
         val raw = GeofencePrefs.peekPendingEvents(applicationContext)
         val arr = try {
             JSONArray(raw)
         } catch (_: Exception) {
-            return
+            return false
         }
-        if (arr.length() == 0) return
+        if (arr.length() == 0) return false
 
         val ackedIds = mutableSetOf<String>()
-        val caregiverIds = fetchCaregiverIds(auth)
+        val fetchedCaregivers = fetchCaregiverIds(auth).ifEmpty {
+            listOfNotNull(auth.caregiverId).filter { it.isNotBlank() }
+        }
+        val nowMs = System.currentTimeMillis()
+        var needsRetry = false
 
         for (i in 0 until arr.length()) {
             val event = arr.optJSONObject(i) ?: continue
             val eventId = event.optString("event_id")
             val receiverId = event.optString("receiver_id")
+            val retryCount = event.optInt("retry_count", 0)
+            val queuedAtMs = event.optLong("queued_at_ms", nowMs)
+            val ageMs = (nowMs - queuedAtMs).coerceAtLeast(0L)
+
             if (receiverId.isNotBlank() && receiverId != auth.userId) {
                 if (eventId.isNotBlank()) ackedIds.add(eventId)
                 continue
             }
 
-            var locOk = true
-            if (event.has("latitude") && event.has("longitude")) {
-                val lat = event.optDouble("latitude", Double.NaN)
-                val lng = event.optDouble("longitude", Double.NaN)
-                val ts = event.optString("timestamp").takeIf { it.isNotBlank() }
-                    ?: formatUtcIso(System.currentTimeMillis())
-                if (isValidCoord(lat, lng)) {
-                    val body = JSONObject().apply {
-                        put("user_id", auth.userId)
-                        put("latitude", lat)
-                        put("longitude", lng)
-                        put("last_activity_at", formatUtcIso(System.currentTimeMillis()))
-                        put("updated_at", ts)
+            // Drop expired (>24h) or exhausted (>5 retries) events to avoid poison pills.
+            if (shouldDropPendingEvent(retryCount, ageMs)) {
+                if (eventId.isNotBlank()) ackedIds.add(eventId)
+                Log.w(TAG, "Dropping stale/exhausted geofence event (retries=$retryCount, ageMs=$ageMs)")
+                continue
+            }
+
+            var locOk = event.optBoolean("location_synced", false)
+            val eventTs = event.optString("timestamp").takeIf { it.isNotBlank() }
+                ?: formatUtcIso(queuedAtMs)
+            if (!locOk) {
+                if (event.has("latitude") && event.has("longitude")) {
+                    val lat = event.optDouble("latitude", Double.NaN)
+                    val lng = event.optDouble("longitude", Double.NaN)
+                    if (isValidCoord(lat, lng)) {
+                        val body = JSONObject().apply {
+                            put("user_id", auth.userId)
+                            put("latitude", lat)
+                            put("longitude", lng)
+                            // Use the event's ACTUAL timestamp instead of now().
+                            put("last_activity_at", eventTs)
+                            put("updated_at", eventTs)
+                        }
+                        val code = postUpsert(
+                            auth = auth,
+                            url = "${auth.supabaseUrl}/rest/v1/user_locations?on_conflict=user_id",
+                            body = body.toString()
+                        )
+                        locOk = code in 200..299 || !isRetryableHttpCode(code)
+                    } else {
+                        locOk = true
                     }
-                    val code = postUpsert(
-                        auth = auth,
-                        url = "${auth.supabaseUrl}/rest/v1/user_locations?on_conflict=user_id",
-                        body = body.toString()
-                    )
-                    locOk = code in 200..299
+                } else {
+                    locOk = true
                 }
             }
 
+            val existingPending = readStringList(event.optJSONArray("pending_recipient_ids"))
+            val targetRecipients = if (existingPending.isNotEmpty()) existingPending else fetchedCaregivers
+            var remainingRecipients: List<String> = emptyList()
             var alertOk = true
+
             if (event.optBoolean("should_alert", false)) {
-                val transition = event.optString("transition")
-                val isOutside = event.optBoolean("is_outside", false)
-                val geofenceId = event.optString("geofence_id")
-                val title = if (transition == "EXIT") "Safe Zone Alert!" else "Safe Zone Update"
-                val bodyText = if (transition == "EXIT") {
-                    "The receiver has left the safe zone."
-                } else {
-                    "The receiver has returned to the safe zone."
-                }
-                if (caregiverIds.isEmpty()) {
+                if (targetRecipients.isEmpty()) {
+                    // Do not loop forever for unlinked receivers — count retry toward cap.
                     alertOk = false
                 } else {
-                    for (cid in caregiverIds) {
-                        val fcmBody = JSONObject().apply {
-                            put("receiverId", cid)
-                            put("data", JSONObject().apply {
-                                put("type", "location_alert")
-                                put("title", title)
-                                put("body", bodyText)
-                                put("transition", transition)
-                                put("is_outside", isOutside.toString())
-                                if (geofenceId.isNotBlank()) put("geofence_id", geofenceId)
-                            })
-                            put("notification", JSONObject().apply {
-                                put("title", title)
-                                put("body", bodyText)
-                            })
-                        }
-                        val code = executeHttp(
-                            urlStr = "${auth.supabaseUrl}/functions/v1/send-fcm",
-                            method = "POST",
-                            body = fcmBody.toString(),
-                            headers = mapOf(
-                                "apikey" to auth.supabaseAnonKey,
-                                "Authorization" to "Bearer ${auth.accessToken}"
-                            )
-                        ).first
-                        if (code !in 200..299) alertOk = false
+                    val transition = event.optString("transition")
+                    val isOutside = event.optBoolean("is_outside", false)
+                    val geofenceId = event.optString("geofence_id")
+                    val title = if (transition == "EXIT") "Safe Zone Alert!" else "Safe Zone Update"
+                    val bodyText = if (transition == "EXIT") {
+                        "The receiver has left the safe zone."
+                    } else {
+                        "The receiver has returned to the safe zone."
                     }
+                    remainingRecipients = sendGeofenceBatchAlert(
+                        auth = auth,
+                        recipientIds = targetRecipients,
+                        title = title,
+                        body = bodyText,
+                        transition = transition,
+                        isOutside = isOutside,
+                        geofenceId = geofenceId
+                    )
+                    alertOk = remainingRecipients.isEmpty()
                 }
             }
 
             if (locOk && alertOk && eventId.isNotBlank()) {
                 ackedIds.add(eventId)
+            } else if (eventId.isNotBlank()) {
+                val nextRetries = retryCount + 1
+                if (shouldDropPendingEvent(nextRetries, ageMs)) {
+                    ackedIds.add(eventId)
+                } else {
+                    GeofencePrefs.updatePendingEvent(
+                        context = applicationContext,
+                        eventId = eventId,
+                        retryCount = nextRetries,
+                        locationSynced = locOk,
+                        pendingRecipientIds = remainingRecipients
+                    )
+                    needsRetry = true
+                }
             }
         }
 
         GeofencePrefs.ackPendingEvents(applicationContext, ackedIds)
+        return needsRetry
+    }
+
+    /**
+     * Sends a batched `send-fcm` request for [recipientIds] and returns ONLY
+     * the recipient IDs that failed transiently and must be retried later.
+     */
+    private fun sendGeofenceBatchAlert(
+        auth: SupabaseAuthContext,
+        recipientIds: List<String>,
+        title: String,
+        body: String,
+        transition: String,
+        isOutside: Boolean,
+        geofenceId: String
+    ): List<String> {
+        val fcmBody = JSONObject().apply {
+            put("receiverIds", JSONArray(recipientIds))
+            put("data", JSONObject().apply {
+                put("type", "location_alert")
+                put("channel_id", "update_channel")
+                put("title", title)
+                put("body", body)
+                put("transition", transition)
+                put("is_outside", isOutside.toString())
+                if (geofenceId.isNotBlank()) put("geofence_id", geofenceId)
+            })
+            put("notification", JSONObject().apply {
+                put("title", title)
+                put("body", body)
+            })
+        }
+        val (code, respText) = executeHttp(
+            urlStr = "${auth.supabaseUrl}/functions/v1/send-fcm",
+            method = "POST",
+            body = fcmBody.toString(),
+            headers = mapOf(
+                "apikey" to auth.supabaseAnonKey,
+                "Authorization" to "Bearer ${auth.accessToken}"
+            )
+        )
+        if (code in 200..299 && !respText.isNullOrBlank()) {
+            return parseRetryableRecipientsFromBatch(respText, recipientIds)
+        }
+        if (code == 400) {
+            // Backward-compatible fallback if old single-recipient send-fcm is still deployed.
+            val failed = mutableListOf<String>()
+            for (cid in recipientIds) {
+                val singleBody = JSONObject(fcmBody.toString()).apply {
+                    remove("receiverIds")
+                    put("receiverId", cid)
+                }
+                val singleCode = executeHttp(
+                    urlStr = "${auth.supabaseUrl}/functions/v1/send-fcm",
+                    method = "POST",
+                    body = singleBody.toString(),
+                    headers = mapOf(
+                        "apikey" to auth.supabaseAnonKey,
+                        "Authorization" to "Bearer ${auth.accessToken}"
+                    )
+                ).first
+                if (isRetryableHttpCode(singleCode)) failed.add(cid)
+            }
+            return failed
+        }
+        return if (isRetryableHttpCode(code)) recipientIds else emptyList()
+    }
+
+    private fun readStringList(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        val out = mutableListOf<String>()
+        for (i in 0 until arr.length()) {
+            val s = arr.optString(i).trim()
+            if (s.isNotEmpty()) out.add(s)
+        }
+        return out
     }
 
     private fun readBatteryState(context: Context): Pair<Int, Boolean> {
@@ -268,8 +399,9 @@ class HeartbeatWorker(
     }
 
     private fun fetchCaregiverIds(auth: SupabaseAuthContext): List<String> {
+        val encodedUid = NativeAuthTokenManager.encodeQueryValue(auth.userId)
         val resp = executeHttp(
-            urlStr = "${auth.supabaseUrl}/rest/v1/care_links?receiver_id=eq.${auth.userId}&select=caregiver_id",
+            urlStr = "${auth.supabaseUrl}/rest/v1/care_links?receiver_id=eq.$encodedUid&select=caregiver_id",
             method = "GET",
             body = null,
             headers = mapOf(
@@ -288,40 +420,6 @@ class HeartbeatWorker(
             ids
         } catch (_: Exception) {
             emptyList()
-        }
-    }
-
-    private fun refreshAccessToken(
-        context: Context,
-        auth: SupabaseAuthContext
-    ): SupabaseAuthContext? {
-        val refreshToken = auth.refreshToken?.takeIf { it.isNotBlank() } ?: return null
-        return try {
-            val body = JSONObject().put("refresh_token", refreshToken).toString()
-            val resp = executeHttp(
-                urlStr = "${auth.supabaseUrl}/auth/v1/token?grant_type=refresh_token",
-                method = "POST",
-                body = body,
-                headers = mapOf("apikey" to auth.supabaseAnonKey)
-            )
-            if (resp.first in 200..299 && resp.second != null) {
-                val json = JSONObject(resp.second!!)
-                val newAccess = json.optString("access_token")
-                val newRefresh = json.optString("refresh_token").takeIf { it.isNotBlank() }
-                val expiresInSec = json.optLong("expires_in", 3600L)
-                if (newAccess.isNotBlank()) {
-                    val newExpiresAt = System.currentTimeMillis() + expiresInSec * 1000L
-                    GeofencePrefs.updateTokens(context, newAccess, newRefresh, newExpiresAt)
-                    return auth.copy(
-                        accessToken = newAccess,
-                        refreshToken = newRefresh ?: auth.refreshToken,
-                        tokenExpiresAtMs = newExpiresAt
-                    )
-                }
-            }
-            null
-        } catch (_: Exception) {
-            null
         }
     }
 
@@ -348,7 +446,7 @@ class HeartbeatWorker(
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val text = stream?.let { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { r -> r.readText() } }
             Pair(code, text)
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             Pair(-1, null)
         } finally {
             conn?.disconnect()
@@ -365,6 +463,41 @@ class HeartbeatWorker(
         private const val TAG = "HeartbeatWorker"
         private const val PERIODIC_WORK_NAME = "eldercare_location_heartbeat"
         private const val IMMEDIATE_WORK_NAME = "eldercare_location_heartbeat_now"
+        internal const val MAX_PENDING_EVENT_RETRIES = 5
+        internal const val MAX_PENDING_EVENT_AGE_MS = 24L * 60L * 60L * 1000L
+
+        @JvmStatic
+        internal fun isRetryableHttpCode(code: Int): Boolean {
+            return code == -1 || code == 408 || code == 429 || code >= 500
+        }
+
+        @JvmStatic
+        internal fun shouldDropPendingEvent(retryCount: Int, ageMs: Long): Boolean {
+            return retryCount >= MAX_PENDING_EVENT_RETRIES || ageMs > MAX_PENDING_EVENT_AGE_MS
+        }
+
+        @JvmStatic
+        internal fun parseRetryableRecipientsFromBatch(
+            responseJson: String,
+            fallbackAll: List<String>
+        ): List<String> {
+            return try {
+                val obj = JSONObject(responseJson)
+                val results = obj.optJSONArray("results") ?: return emptyList()
+                val retry = mutableListOf<String>()
+                for (i in 0 until results.length()) {
+                    val r = results.optJSONObject(i) ?: continue
+                    val status = r.optString("status")
+                    val rid = r.optString("receiverId")
+                    if (status == "failed" && rid.isNotBlank()) {
+                        retry.add(rid)
+                    }
+                }
+                retry
+            } catch (_: Exception) {
+                fallbackAll
+            }
+        }
 
         fun schedulePeriodic(context: Context) {
             val constraints = Constraints.Builder()
@@ -372,6 +505,7 @@ class HeartbeatWorker(
                 .build()
             val request = PeriodicWorkRequestBuilder<HeartbeatWorker>(30, TimeUnit.MINUTES)
                 .setConstraints(constraints)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
                 .build()
             WorkManager.getInstance(context.applicationContext).enqueueUniquePeriodicWork(
                 PERIODIC_WORK_NAME,
@@ -386,6 +520,7 @@ class HeartbeatWorker(
                 .build()
             val request = OneTimeWorkRequestBuilder<HeartbeatWorker>()
                 .setConstraints(constraints)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
                 .build()
             WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
                 IMMEDIATE_WORK_NAME,

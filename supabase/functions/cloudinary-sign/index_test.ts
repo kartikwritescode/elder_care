@@ -2,6 +2,8 @@ import { assertEquals, assertExists } from "jsr:@std/assert";
 import {
   createCloudinarySignHandler,
   signCloudinaryParams,
+  signRateBuckets,
+  sweepExpiredSignBuckets,
 } from "./index.ts";
 
 const USER_ID = "11111111-1111-4111-8111-111111111111";
@@ -211,4 +213,19 @@ Deno.test("cloudinary-sign: returns 200 when deleting own folder asset or curren
     }),
   );
   assertEquals(legacyRes.status, 200);
+});
+
+Deno.test("cloudinary-sign: sweepExpiredSignBuckets evicts expired entries and keeps active ones", () => {
+  signRateBuckets.clear();
+  const now = 1_700_000_000_000;
+  signRateBuckets.set("expired-1", [now - 120_000]);
+  signRateBuckets.set("mixed-1", [now - 120_000, now - 5_000]);
+  signRateBuckets.set("fresh-1", [now - 1_000]);
+
+  const removed = sweepExpiredSignBuckets(now);
+  assertEquals(removed, 1);
+  assertEquals(signRateBuckets.has("expired-1"), false);
+  assertEquals(signRateBuckets.get("mixed-1"), [now - 5_000]);
+  assertEquals(signRateBuckets.get("fresh-1"), [now - 1_000]);
+  signRateBuckets.clear();
 });

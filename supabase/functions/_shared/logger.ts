@@ -20,7 +20,7 @@ export interface LogEvent {
 }
 
 const SENSITIVE_KEY_PATTERN =
-  /(email|phone|token|password|secret|authorization|lat|lng|latitude|longitude|body|message)/i;
+  /(email|phone|token|password|secret|authorization|lat|lng|latitude|longitude|body|message|user_id|receiver_id|caregiver_id|care_id)/i;
 
 function sanitizeMeta(
   meta?: Record<string, string | number | boolean>,
