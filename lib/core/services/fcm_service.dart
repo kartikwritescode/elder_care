@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
@@ -32,9 +33,30 @@ class FcmSendResult {
       : 'FcmSendResult(success: false, statusCode: $statusCode, error: $error)';
 }
 
+/// Outcome of a batched multi-recipient FCM push.
+class FcmBatchResult {
+  final int requestedCount;
+  final int sentCount;
+  final int failedCount;
+  final int skippedNoTokenCount;
+  final List<String> failedRecipientIds;
+
+  const FcmBatchResult({
+    required this.requestedCount,
+    required this.sentCount,
+    required this.failedCount,
+    this.skippedNoTokenCount = 0,
+    this.failedRecipientIds = const [],
+  });
+
+  bool get allDelivered => requestedCount > 0 && sentCount == requestedCount;
+  bool get partialDelivered => sentCount > 0 && sentCount < requestedCount;
+  bool get noneDelivered => sentCount == 0;
+}
+
 class FcmService {
-  static const Duration _timeout = Duration(seconds: 15);
   static final _supabase = Supabase.instance.client;
+  static const Duration _invokeTimeout = Duration(seconds: 10);
 
   /// Sends a native alarm command to the linked receiver device.
   static Future<FcmSendResult> sendRemoteAlarm({
@@ -162,20 +184,180 @@ class FcmService {
     );
   }
 
+  /// Sends a single batched push notification to multiple linked recipients.
+  /// Automatically falls back to per-recipient [sendNotification] if a legacy
+  /// single-recipient `send-fcm` Edge Function returns HTTP 400.
+  static Future<FcmBatchResult> sendBatchNotification({
+    required List<String> receiverIds,
+    required String title,
+    required String body,
+    String type = 'general',
+    Map<String, String>? extraData,
+  }) async {
+    final targets = receiverIds.where((id) => id.trim().isNotEmpty).toSet().toList();
+    if (targets.isEmpty) {
+      return const FcmBatchResult(
+        requestedCount: 0,
+        sentCount: 0,
+        failedCount: 0,
+      );
+    }
+    if (targets.length == 1) {
+      final res = await sendNotification(
+        receiverId: targets.first,
+        title: title,
+        body: body,
+        type: type,
+        extraData: extraData,
+      );
+      return FcmBatchResult(
+        requestedCount: 1,
+        sentCount: res.success ? 1 : 0,
+        failedCount: res.success ? 0 : 1,
+        failedRecipientIds: res.success ? const [] : targets,
+      );
+    }
+
+    final payloadData = <String, String>{
+      'type': type,
+      'title': title,
+      'body': body,
+      ...?extraData,
+    };
+    final notif = <String, String>{
+      'title': title,
+      'body': body,
+    };
+
+    try {
+      final response = await _invokeRaw({
+        'receiverIds': targets,
+        'data': payloadData,
+        'notification': notif,
+      });
+
+      if (response.status >= 200 && response.status < 300 && response.data is Map) {
+        final map = Map<String, dynamic>.from(response.data as Map);
+        final sent = (map['sentCount'] as num?)?.toInt() ?? 0;
+        final failed = (map['failedCount'] as num?)?.toInt() ?? 0;
+        final skipped = (map['skippedNoTokenCount'] as num?)?.toInt() ?? 0;
+        final failedIds = <String>[];
+        final rawResults = map['results'];
+        if (rawResults is List) {
+          for (final item in rawResults) {
+            if (item is Map && item['ok'] != true) {
+              final rid = item['receiverId']?.toString();
+              if (rid != null && rid.isNotEmpty) failedIds.add(rid);
+            }
+          }
+        }
+        return FcmBatchResult(
+          requestedCount: targets.length,
+          sentCount: sent,
+          failedCount: failed,
+          skippedNoTokenCount: skipped,
+          failedRecipientIds: failedIds,
+        );
+      }
+
+      if (response.status == 400) {
+        return _fallbackSendIndividually(targets, title, body, type, extraData);
+      }
+
+      return FcmBatchResult(
+        requestedCount: targets.length,
+        sentCount: 0,
+        failedCount: targets.length,
+        failedRecipientIds: targets,
+      );
+    } on FunctionException catch (e) {
+      if (e.status == 400) {
+        return _fallbackSendIndividually(targets, title, body, type, extraData);
+      }
+      return FcmBatchResult(
+        requestedCount: targets.length,
+        sentCount: 0,
+        failedCount: targets.length,
+        failedRecipientIds: targets,
+      );
+    } catch (_) {
+      return FcmBatchResult(
+        requestedCount: targets.length,
+        sentCount: 0,
+        failedCount: targets.length,
+        failedRecipientIds: targets,
+      );
+    }
+  }
+
+  static Future<FcmBatchResult> _fallbackSendIndividually(
+    List<String> targets,
+    String title,
+    String body,
+    String type,
+    Map<String, String>? extraData,
+  ) async {
+    final outcomes = await Future.wait(
+      targets.map((cid) async {
+        final res = await sendNotification(
+          receiverId: cid,
+          title: title,
+          body: body,
+          type: type,
+          extraData: extraData,
+        );
+        return (cid, res.success);
+      }),
+    );
+    final sent = outcomes.where((o) => o.$2).length;
+    final failedIds = outcomes.where((o) => !o.$2).map((o) => o.$1).toList();
+    return FcmBatchResult(
+      requestedCount: targets.length,
+      sentCount: sent,
+      failedCount: failedIds.length,
+      failedRecipientIds: failedIds,
+    );
+  }
+
+  static Future<FunctionResponse> _invokeRaw(Map<String, dynamic> body) async {
+    for (var attempt = 0; attempt <= 1; attempt++) {
+      try {
+        final res = await _supabase.functions
+            .invoke('send-fcm', body: body)
+            .timeout(_invokeTimeout);
+        if ((res.status == 429 || res.status >= 500) && attempt == 0) {
+          await Future.delayed(const Duration(milliseconds: 250));
+          continue;
+        }
+        return res;
+      } on FunctionException catch (e) {
+        if ((e.status == 429 || e.status >= 500) && attempt == 0) {
+          await Future.delayed(const Duration(milliseconds: 250));
+          continue;
+        }
+        rethrow;
+      } on TimeoutException {
+        if (attempt == 0) {
+          await Future.delayed(const Duration(milliseconds: 250));
+          continue;
+        }
+        rethrow;
+      }
+    }
+    throw TimeoutException('send-fcm retry exhausted');
+  }
+
   static Future<FcmSendResult> _invoke({
     required String receiverId,
     required Map<String, String> data,
     Map<String, String>? notification,
   }) async {
     try {
-      final response = await _supabase.functions.invoke(
-        'send-fcm',
-        body: {
-          'receiverId': receiverId,
-          'data': data,
-          if (notification != null) 'notification': notification,
-        },
-      ).timeout(_timeout);
+      final response = await _invokeRaw({
+        'receiverId': receiverId,
+        'data': data,
+        if (notification != null) 'notification': notification,
+      });
 
       if (response.status >= 200 && response.status < 300) {
         debugPrint("FCM sent to $receiverId (${data['type']})");

@@ -25,6 +25,13 @@ class _CaregiverMapState extends State<CaregiverMap> {
   double? _lastMarkerLat;
   double? _lastMarkerLng;
   Set<Marker> _cachedMarkers = const {};
+  bool _hasEverBeenActive = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _hasEverBeenActive = widget.isActive;
+  }
 
   Set<Marker> _resolveMarkers() {
     if (_lastMarkerLat != widget.lat || _lastMarkerLng != widget.lng) {
@@ -43,8 +50,8 @@ class _CaregiverMapState extends State<CaregiverMap> {
   @override
   void didUpdateWidget(covariant CaregiverMap oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.isActive && !widget.isActive) {
-      widget.onMapDisposed?.call();
+    if (widget.isActive && !_hasEverBeenActive) {
+      _hasEverBeenActive = true;
     }
   }
 
@@ -56,24 +63,37 @@ class _CaregiverMapState extends State<CaregiverMap> {
 
   @override
   Widget build(BuildContext context) {
-    if (!widget.isActive) {
-      // Lightweight placeholder matching the dashboard mint palette while
-      // the Location screen owns the single active GoogleMap surface.
+    if (!_hasEverBeenActive) {
+      // Lightweight placeholder matching the dashboard mint palette until first visit.
       return const ColoredBox(color: Color(0xFFeaf4f2));
     }
 
-    return GoogleMap(
-      key: const ValueKey('caregiver_home_map'),
-      initialCameraPosition: CameraPosition(
-        target: LatLng(
-          widget.lat == 0 ? 20.5937 : widget.lat,
-          widget.lng == 0 ? 78.9629 : widget.lng,
+    // Keep the native GoogleMap alive via Offstage so tab switches never
+    // destroy/recreate the platform map surface.
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        if (!widget.isActive) const ColoredBox(color: Color(0xFFeaf4f2)),
+        Offstage(
+          offstage: !widget.isActive,
+          child: IgnorePointer(
+            ignoring: !widget.isActive,
+            child: GoogleMap(
+              key: const ValueKey('caregiver_home_map'),
+              initialCameraPosition: CameraPosition(
+                target: LatLng(
+                  widget.lat == 0 ? 20.5937 : widget.lat,
+                  widget.lng == 0 ? 78.9629 : widget.lng,
+                ),
+                zoom: 14,
+              ),
+              markers: _resolveMarkers(),
+              zoomControlsEnabled: false,
+              onMapCreated: widget.onMapCreated,
+            ),
+          ),
         ),
-        zoom: 14,
-      ),
-      markers: _resolveMarkers(),
-      zoomControlsEnabled: false,
-      onMapCreated: widget.onMapCreated,
+      ],
     );
   }
 }

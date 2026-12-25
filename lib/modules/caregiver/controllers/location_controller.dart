@@ -8,10 +8,14 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../../app/utils/app_snackbar.dart';
 import '../../../core/services/adaptive_location_policy.dart';
 import '../../../core/services/fcm_service.dart';
+import '../../../core/services/location_freshness_helper.dart';
 import '../../../core/services/location_realtime_manager.dart';
 import '../../../core/services/location_service.dart';
 import '../../dashboard/controllers/nav_controller.dart';
 import '../widgets/map_markers.dart';
+
+export '../../../core/services/location_freshness_helper.dart'
+    show LocationFreshness;
 
 enum SafeZoneStatus {
   none,
@@ -27,31 +31,137 @@ enum ReceiverLocationCheckResult {
   outdated,
 }
 
-enum LocationFreshness {
-  unknown,
-  fresh,
-  stale,
-  outdated,
+enum LocationRefreshOutcome {
+  fetchedFresh,
+  fetchedStale,
+  fetchedOutdated,
+  fetchedUnknownAge,
+  notFound,
+  invalid,
+  error,
 }
+
+typedef LocationRefreshFeedback = ({
+  String title,
+  String message,
+  bool isSuccess,
+  bool isWarning,
+  bool isError,
+});
 
 class LocationController extends GetxController {
   static const int minSafeRadius = 100;
   static const int maxSafeRadius = 5000;
   static const int defaultSafeRadius = 300;
-  static const Duration receiverLocationWarningThreshold = Duration(minutes: 15);
-  static const Duration receiverLocationStaleThreshold = Duration(minutes: 60);
+  static const Duration receiverLocationWarningThreshold =
+      LocationFreshnessHelper.warningThreshold;
+  static const Duration receiverLocationStaleThreshold =
+      LocationFreshnessHelper.staleThreshold;
 
   /// Classifies point age into fresh (<=15m), stale (15m..60m), or outdated (>=60m).
   static LocationFreshness computeLocationFreshness(
     DateTime? updatedAt,
     DateTime now,
+  ) =>
+      LocationFreshnessHelper.computeFreshness(updatedAt, now);
+
+  /// Formats a human-readable relative age without an "Updated " prefix.
+  static String formatRelativeAge(DateTime updatedAt, DateTime now) =>
+      LocationFreshnessHelper.formatRelativeAge(updatedAt, now);
+
+  /// Maps a fetched timestamp to a refresh outcome classification.
+  static LocationRefreshOutcome classifyFetchedTimestamp(
+    DateTime? updatedAt,
+    DateTime now,
   ) {
-    if (updatedAt == null) return LocationFreshness.unknown;
-    final age = now.difference(updatedAt);
-    if (age >= receiverLocationStaleThreshold) return LocationFreshness.outdated;
-    if (age > receiverLocationWarningThreshold) return LocationFreshness.stale;
-    return LocationFreshness.fresh;
+    switch (computeLocationFreshness(updatedAt, now)) {
+      case LocationFreshness.fresh:
+        return LocationRefreshOutcome.fetchedFresh;
+      case LocationFreshness.stale:
+        return LocationRefreshOutcome.fetchedStale;
+      case LocationFreshness.outdated:
+        return LocationRefreshOutcome.fetchedOutdated;
+      case LocationFreshness.unknown:
+        return LocationRefreshOutcome.fetchedUnknownAge;
+    }
   }
+
+  /// Builds user-facing status feedback for manual location refreshes.
+  static LocationRefreshFeedback buildRefreshFeedback(
+    LocationRefreshOutcome outcome, {
+    DateTime? updatedAt,
+    DateTime? now,
+  }) {
+    final refNow = now ?? DateTime.now();
+    final age = updatedAt != null ? formatRelativeAge(updatedAt, refNow) : null;
+
+    switch (outcome) {
+      case LocationRefreshOutcome.fetchedFresh:
+        return (
+          title: 'Location Fetched',
+          message: age != null
+              ? 'Showing latest location ($age).'
+              : 'Showing latest receiver location.',
+          isSuccess: true,
+          isWarning: false,
+          isError: false,
+        );
+      case LocationRefreshOutcome.fetchedStale:
+        return (
+          title: 'Location Stale',
+          message: age != null
+              ? 'Fetched last known location ($age). Waiting for a newer update.'
+              : 'Fetched last known location. Waiting for a newer update.',
+          isSuccess: false,
+          isWarning: true,
+          isError: false,
+        );
+      case LocationRefreshOutcome.fetchedOutdated:
+        return (
+          title: 'Location Outdated',
+          message: age != null
+              ? 'Fetched last known location ($age). Receiver may not have a fresh GPS fix.'
+              : 'Fetched last known location, but it is outdated.',
+          isSuccess: false,
+          isWarning: false,
+          isError: true,
+        );
+      case LocationRefreshOutcome.fetchedUnknownAge:
+        return (
+          title: 'Location Fetched',
+          message: 'Latest receiver coordinates loaded.',
+          isSuccess: true,
+          isWarning: false,
+          isError: false,
+        );
+      case LocationRefreshOutcome.notFound:
+        return (
+          title: 'Location Not Fetched',
+          message: 'The receiver may not be sharing their location right now.',
+          isSuccess: false,
+          isWarning: true,
+          isError: false,
+        );
+      case LocationRefreshOutcome.invalid:
+        return (
+          title: 'Location Not Fetched',
+          message: 'Received invalid coordinates from the receiver device.',
+          isSuccess: false,
+          isWarning: true,
+          isError: false,
+        );
+      case LocationRefreshOutcome.error:
+        return (
+          title: 'Location Not Fetched',
+          message: 'Could not fetch the receiver\'s latest location.',
+          isSuccess: false,
+          isWarning: false,
+          isError: true,
+        );
+    }
+  }
+
+  static final Set<String> activeTags = <String>{};
 
   final String linkedUserId;
   final SupabaseClient? _supabase;
@@ -71,6 +181,7 @@ class LocationController extends GetxController {
   final Rx<LatLng?> receiverLocation = Rx<LatLng?>(null);
   final Rx<DateTime?> lastUpdatedAt = Rx<DateTime?>(null);
   final isLoading = true.obs;
+  final isRefreshingLocation = false.obs;
   final RxString timeAgo = ''.obs;
   final Rx<LocationFreshness> locationFreshness = LocationFreshness.unknown.obs;
 
@@ -98,7 +209,23 @@ class LocationController extends GetxController {
   Timer? _pollTimer;
   Worker? _navWorker;
   DateTime? _lastCameraMoveAt;
+  DateTime? _lastBroadcastReceivedAt;
   LatLng? _lastCameraTarget;
+
+  static const Duration broadcastFreshFallbackWindow = Duration(seconds: 150);
+
+  /// Pure helper deciding whether the 120s `user_locations` DB poll should run.
+  /// Suppresses redundant polls while Realtime Broadcast delivered a recent update.
+  @visibleForTesting
+  static bool shouldPollLocationFallback({
+    required DateTime? lastBroadcastAt,
+    required bool isChannelHealthy,
+    required DateTime now,
+    Duration freshWindow = broadcastFreshFallbackWindow,
+  }) {
+    if (!isChannelHealthy || lastBroadcastAt == null) return true;
+    return now.difference(lastBroadcastAt) > freshWindow;
+  }
 
   /// Validates that [coord] is finite, within geographic bounds, and not (0, 0).
   static bool isValidCoordinate(LatLng? coord) {
@@ -223,6 +350,7 @@ class LocationController extends GetxController {
   @override
   void onInit() {
     super.onInit();
+    if (linkedUserId.isNotEmpty) activeTags.add(linkedUserId);
     _initCustomMarkers();
     fetchAll();
     _subscribeToBroadcast();
@@ -268,12 +396,36 @@ class LocationController extends GetxController {
 
   void resumePolling() {
     if (isClosed) return;
-    debugPrint("▶️ [LocationController] Resuming 120s polling timer and timeAgo ticker");
+    debugPrint("▶️ [LocationController] Resuming 120s fallback polling timer and timeAgo ticker");
     _pollTimer?.cancel();
-    fetchLocation();
+    final now = DateTime.now();
+    if (shouldPollLocationFallback(
+      lastBroadcastAt: _lastBroadcastReceivedAt,
+      isChannelHealthy: LocationRealtimeManager.instance.hasRecentBroadcast(
+        linkedUserId,
+        now: now,
+      ),
+      now: now,
+    )) {
+      fetchLocation();
+    }
     _pollTimer = Timer.periodic(
       const Duration(seconds: 120),
-      (_) => fetchLocation(),
+      (_) {
+        final tickNow = DateTime.now();
+        if (shouldPollLocationFallback(
+          lastBroadcastAt: _lastBroadcastReceivedAt,
+          isChannelHealthy: LocationRealtimeManager.instance.hasRecentBroadcast(
+            linkedUserId,
+            now: tickNow,
+          ),
+          now: tickNow,
+        )) {
+          fetchLocation();
+        } else {
+          debugPrint("⏭️ [LocationController] Skipping 120s DB poll (Broadcast is fresh)");
+        }
+      },
     );
     _startTimeAgoTimer();
     _updateTimeAgo();
@@ -328,6 +480,7 @@ class LocationController extends GetxController {
         if (isClosed) return;
         final candidate = LatLng(update.latitude, update.longitude);
         if (!isValidCoordinate(candidate)) return;
+        _lastBroadcastReceivedAt = DateTime.now();
         receiverLocation.value = candidate;
         lastUpdatedAt.value = update.updatedAt;
         _updateTimeAgo();
@@ -344,6 +497,7 @@ class LocationController extends GetxController {
 
   @override
   void onClose() {
+    activeTags.remove(linkedUserId);
     _navWorker?.dispose();
     _timer?.cancel();
     pausePolling();
@@ -370,19 +524,10 @@ class LocationController extends GetxController {
     }
     final now = DateTime.now();
     locationFreshness.value = computeLocationFreshness(lastUpdatedAt.value, now);
-    final diff = now.difference(lastUpdatedAt.value!);
-    if (diff.inMinutes < 1) {
-      timeAgo.value = 'Updated just now';
-    } else if (diff.inMinutes < 60) {
-      final mins = diff.inMinutes;
-      timeAgo.value = 'Updated $mins ${mins == 1 ? 'min' : 'mins'} ago';
-    } else if (diff.inHours < 24) {
-      final hrs = diff.inHours;
-      timeAgo.value = 'Updated $hrs ${hrs == 1 ? 'hr' : 'hrs'} ago';
-    } else {
-      final days = diff.inDays;
-      timeAgo.value = 'Updated $days ${days == 1 ? 'day' : 'days'} ago';
-    }
+    timeAgo.value = LocationFreshnessHelper.formatUpdatedLabel(
+      lastUpdatedAt.value,
+      now,
+    );
   }
 
   /// Displays a non-intrusive status banner above the bottom controls.
@@ -443,25 +588,29 @@ class LocationController extends GetxController {
     isLoading.value = false;
   }
 
-  Future<void> fetchLocation({bool isRefresh = false}) async {
+  Future<LocationRefreshOutcome> fetchLocation({bool isRefresh = false}) async {
+    if (isRefresh && isRefreshingLocation.value) {
+      return classifyFetchedTimestamp(lastUpdatedAt.value, DateTime.now());
+    }
+    if (isRefresh) {
+      isRefreshingLocation.value = true;
+    }
+
+    LocationRefreshOutcome outcome = LocationRefreshOutcome.notFound;
+    DateTime? fetchedTimestamp;
+
     try {
       debugPrint("📡 Fetching location for linkedUserId: $linkedUserId");
       final data = await _locationService.getLocationOfLinkedUser(linkedUserId);
-      if (isClosed) return;
+      if (isClosed) return outcome;
 
       if (data != null && data['latitude'] != null && data['longitude'] != null) {
         final lat = (data['latitude'] as num).toDouble();
         final lng = (data['longitude'] as num).toDouble();
         final candidate = LatLng(lat, lng);
         if (!isValidCoordinate(candidate)) {
-          if (isRefresh) {
-            showStatusMessage(
-              'Location Unavailable',
-              'Received invalid coordinates from the receiver device.',
-              isWarning: true,
-            );
-          }
-          return;
+          outcome = LocationRefreshOutcome.invalid;
+          return outcome;
         }
         receiverLocation.value = candidate;
         if (data['updated_at'] != null) {
@@ -472,31 +621,41 @@ class LocationController extends GetxController {
             if (localTime != null) {
               debugPrint("🕒 Parsed local time: $localTime");
               lastUpdatedAt.value = localTime;
+              fetchedTimestamp = localTime;
               _updateTimeAgo();
             }
           }
+        } else {
+          fetchedTimestamp = lastUpdatedAt.value;
         }
 
         // Center map only when this tab is visible and movement is meaningful.
         _animateCameraTo(candidate);
 
         _checkGeofence();
+        outcome = classifyFetchedTimestamp(fetchedTimestamp, DateTime.now());
+        return outcome;
       } else {
-        if (isRefresh) {
-          showStatusMessage(
-            'Location Not Found',
-            'The receiver may not be sharing their location right now.',
-            isWarning: true,
-          );
-        }
+        outcome = LocationRefreshOutcome.notFound;
+        return outcome;
       }
     } catch (e) {
       debugPrint('[LocationController] fetchLocation error: $e');
-      if (isRefresh) {
+      outcome = LocationRefreshOutcome.error;
+      return outcome;
+    } finally {
+      if (isRefresh && !isClosed) {
+        isRefreshingLocation.value = false;
+        final feedback = buildRefreshFeedback(
+          outcome,
+          updatedAt: fetchedTimestamp,
+        );
         showStatusMessage(
-          'Unable to Refresh',
-          'Could not fetch the receiver\'s latest location.',
-          isError: true,
+          feedback.title,
+          feedback.message,
+          isSuccess: feedback.isSuccess,
+          isWarning: feedback.isWarning,
+          isError: feedback.isError,
         );
       }
     }
@@ -570,7 +729,7 @@ class LocationController extends GetxController {
     isSavingGeofence.value = true;
 
     try {
-      final ok = await _locationService.saveGeofence(
+      final savedId = await _locationService.saveGeofence(
         linkedUserId,
         center.latitude,
         center.longitude,
@@ -578,7 +737,7 @@ class LocationController extends GetxController {
       );
       if (isClosed) return false;
 
-      if (ok) {
+      if (savedId != null && savedId.isNotEmpty) {
         safeCenter.value = center;
         safeRadius.value = clampedRadius;
         geofenceActive.value = true;
@@ -587,7 +746,7 @@ class LocationController extends GetxController {
         _wasOutsideSafeZone = false;
         safeZoneStatus.value = SafeZoneStatus.inside;
         _checkGeofence();
-        unawaited(_notifyReceiverGeofenceSync(center, clampedRadius));
+        unawaited(_notifyReceiverGeofenceSync(savedId, center, clampedRadius));
         showStatusMessage(
           wasActive ? 'Safe Zone Updated' : 'Safe Zone Active',
           wasActive
@@ -751,10 +910,12 @@ class LocationController extends GetxController {
     }
   }
 
-  Future<void> _notifyReceiverGeofenceSync(LatLng center, int radius) async {
+  Future<void> _notifyReceiverGeofenceSync(
+    String geofenceId,
+    LatLng center,
+    int radius,
+  ) async {
     try {
-      final saved = await _locationService.fetchGeofence(linkedUserId);
-      final geofenceId = saved?['id']?.toString() ?? 'gf_$linkedUserId';
       final caregiverId = supabase.auth.currentUser?.id;
       await FcmService.sendGeofenceSync(
         receiverId: linkedUserId,

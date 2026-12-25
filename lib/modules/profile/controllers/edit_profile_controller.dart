@@ -6,6 +6,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../../app/utils/app_snackbar.dart';
+import '../../../core/services/app_logger.dart';
 import '../../../../core/services/cloudinary_service.dart';
 import '../../auth/controllers/auth_controller.dart';
 
@@ -231,21 +232,35 @@ class EditProfileController extends GetxController {
         }
       }
 
-      // Update user table
-      await Supabase.instance.client
-          .from("users")
-          .update({
+      // Update user table via UserRepository and verify affected row (prevents silent 0-row RLS corruption).
+      final ok = await authController.userRepo
+          .updateUser(uid, {
             "full_name": newName,
             "profile_image": profileUrl,
             "phone": fullPhone,
           })
-          .eq("id", uid)
           .timeout(_timeout);
+      if (!ok) {
+        AppLogger.warn(
+          'EditProfileController',
+          'users.update affected 0 rows for uid=$uid (check RLS policy)',
+        );
+        throw StateError('Profile update affected 0 rows');
+      }
       dbUpdateSucceeded = true;
 
       // Delete old Cloudinary avatar ONLY after Supabase persisted the new URL.
       if (uploadedNewImage && pendingOldDelete != null) {
-        unawaited(CloudinaryService.deleteWithSignature(pendingOldDelete));
+        unawaited(
+          CloudinaryService.deleteWithSignature(pendingOldDelete).then((ok) {
+            if (!ok) {
+              AppLogger.warn(
+                'EditProfileController',
+                'Failed deleting old Cloudinary avatar: ${pendingOldDelete?.publicId}',
+              );
+            }
+          }),
+        );
       }
 
       // Update local user model and persist cache right away.

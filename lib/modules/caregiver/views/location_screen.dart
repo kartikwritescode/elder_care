@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
 import '../../../app/widgets/eldercare_loaders.dart';
+import '../../../app/widgets/spinning_refresh_icon.dart';
 import 'package:google_maps_flutter/google_maps_flutter.dart';
 import '../../dashboard/controllers/nav_controller.dart';
 import '../controllers/caregiver_dashboard_controller.dart';
@@ -201,26 +202,68 @@ class LocationScreen extends StatelessWidget {
                     ),
                   ),
 
-                  Text(
-                    "Receiver’s Location",
-                    style: GoogleFonts.nunito(
-                      fontSize: 18,
-                      fontWeight: FontWeight.w800,
-                      color: Colors.black87,
-                    ),
-                  ),
+                  const SizedBox(width: 8),
 
-                  GestureDetector(
-                    onTap: () => controller.fetchLocation(isRefresh: true),
-                    child: Container(
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF7AB7A7).withValues(alpha: 0.2),
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      padding: const EdgeInsets.all(6),
-                      child:
-                          const Icon(Icons.refresh, color: Color(0xFF7AB7A7)),
-                    ),
+                  // Tappable title + refresh button so tapping the app bar refreshes
+                  // and rotates the loader cleanly.
+                  Expanded(
+                    child: Obx(() {
+                      final refreshing = controller.isRefreshingLocation.value;
+                      return Semantics(
+                        button: true,
+                        enabled: !refreshing,
+                        label: refreshing
+                            ? 'Refreshing receiver location'
+                            : 'Receiver location. Tap to refresh',
+                        excludeSemantics: true,
+                        onTap: refreshing
+                            ? null
+                            : () => controller.fetchLocation(isRefresh: true),
+                        child: Material(
+                          color: Colors.transparent,
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(12),
+                            onTap: refreshing
+                                ? null
+                                : () => controller.fetchLocation(isRefresh: true),
+                            child: Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    "Receiver’s Location",
+                                    textAlign: TextAlign.center,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: GoogleFonts.nunito(
+                                      fontSize: 18,
+                                      fontWeight: FontWeight.w800,
+                                      color: Colors.black87,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Container(
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xFF7AB7A7).withValues(
+                                      alpha: refreshing ? 0.32 : 0.2,
+                                    ),
+                                    borderRadius: BorderRadius.circular(12),
+                                  ),
+                                  padding: const EdgeInsets.all(6),
+                                  child: SpinningRefreshIcon(
+                                    isSpinning: refreshing,
+                                    icon: Icons.refresh,
+                                    size: 24,
+                                    color: const Color(0xFF7AB7A7),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                    }),
                   ),
                 ],
               ),
@@ -273,7 +316,7 @@ class _MemoizedLocationMapState extends State<_MemoizedLocationMap> {
   Object? _lastCirclesKey;
   Set<Circle> _cachedCircles = const {};
 
-  bool _wasActive = false;
+  bool _hasEverBeenActive = false;
 
   Set<Marker> _resolveMarkers({
     required LatLng? receiver,
@@ -419,12 +462,11 @@ class _MemoizedLocationMapState extends State<_MemoizedLocationMap> {
 
     return Obx(() {
       final isActive = nav == null || nav.activeMapTab.value == 2;
-      if (_wasActive && !isActive) {
-        c.onMapDisposed();
+      if (isActive && !_hasEverBeenActive) {
+        _hasEverBeenActive = true;
       }
-      _wasActive = isActive;
 
-      if (!isActive) {
+      if (!_hasEverBeenActive) {
         return const SizedBox.expand();
       }
 
@@ -463,22 +505,30 @@ class _MemoizedLocationMapState extends State<_MemoizedLocationMap> {
 
       final initial = receiver ?? const LatLng(20.5937, 78.9629);
 
-      return GoogleMap(
-        key: const ValueKey('caregiver_location_map'),
-        initialCameraPosition: CameraPosition(
-          target: initial,
-          zoom: 15,
+      // Keep the native GoogleMap alive via Offstage so tab switches never
+      // destroy/recreate the platform map surface.
+      return Offstage(
+        offstage: !isActive,
+        child: IgnorePointer(
+          ignoring: !isActive,
+          child: GoogleMap(
+            key: const ValueKey('caregiver_location_map'),
+            initialCameraPosition: CameraPosition(
+              target: initial,
+              zoom: 15,
+            ),
+            onMapCreated: c.onMapCreated,
+            zoomControlsEnabled: false,
+            myLocationButtonEnabled: false,
+            zoomGesturesEnabled: true,
+            scrollGesturesEnabled: true,
+            rotateGesturesEnabled: true,
+            tiltGesturesEnabled: true,
+            markers: markers,
+            circles: circles,
+            onTap: widget.onTap,
+          ),
         ),
-        onMapCreated: c.onMapCreated,
-        zoomControlsEnabled: false,
-        myLocationButtonEnabled: false,
-        zoomGesturesEnabled: true,
-        scrollGesturesEnabled: true,
-        rotateGesturesEnabled: true,
-        tiltGesturesEnabled: true,
-        markers: markers,
-        circles: circles,
-        onTap: widget.onTap,
       );
     });
   }

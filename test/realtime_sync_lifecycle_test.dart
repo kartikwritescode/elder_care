@@ -3,6 +3,7 @@ import 'package:elder_care/core/models/event_model.dart';
 import 'package:elder_care/core/models/task_model.dart';
 import 'package:elder_care/core/repositories/event_repository.dart';
 import 'package:elder_care/core/repositories/task_repository.dart';
+import 'package:elder_care/core/services/location_realtime_manager.dart';
 import 'package:elder_care/core/services/notification_service.dart';
 import 'package:elder_care/modules/care_receiver/controllers/carereceiver_dashboard_controller.dart';
 import 'package:elder_care/modules/care_receiver/controllers/schedule_controller.dart';
@@ -399,6 +400,123 @@ void main() {
       // When app resumes on tab 1 -> suppress again.
       ChatController.handleAppResumed();
       expect(ChatController.shouldSuppressNotification('chat-123'), isTrue);
+    });
+  });
+
+  group('Phase 6 — Realtime lifecycle, backoff & teardown', () {
+    tearDown(() {
+      LocationRealtimeManager.instance.clearAll();
+    });
+
+    test('LocationRealtimeManager pauseAll keeps listeners and reconnectDisconnected targets only dead topics', () {
+      final manager = LocationRealtimeManager.instance;
+      manager.subscribe('rx-live', (_) {}, connectRealtime: false);
+      expect(manager.activeTopicCount, 1);
+      expect(manager.listenerCountFor('rx-live'), 1);
+
+      // No channel attached yet -> needsReconnect is true.
+      expect(manager.topicNeedsReconnectForTest('rx-live'), isTrue);
+
+      // pauseAll preserves listeners so resume can reconnect them cleanly.
+      manager.pauseAll();
+      expect(manager.listenerCountFor('rx-live'), 1);
+      expect(manager.topicStatusForTest('rx-live'), RealtimeSubscribeStatus.closed);
+      expect(manager.topicNeedsReconnectForTest('rx-live'), isTrue);
+
+      // Without a healthy subscribed channel, hasRecentBroadcast is false.
+      expect(manager.hasRecentBroadcast('rx-live'), isFalse);
+    });
+
+    test('CaregiverDashboardController.computeReconnectBackoff grows exponentially with jitter and caps at 60s', () {
+      expect(
+        CaregiverDashboardController.computeReconnectBackoff(0, jitterFraction: 0.0),
+        const Duration(seconds: 2),
+      );
+      expect(
+        CaregiverDashboardController.computeReconnectBackoff(1, jitterFraction: 0.5),
+        const Duration(seconds: 4, milliseconds: 500),
+      );
+      expect(
+        CaregiverDashboardController.computeReconnectBackoff(2, jitterFraction: 0.0),
+        const Duration(seconds: 8),
+      );
+      expect(
+        CaregiverDashboardController.computeReconnectBackoff(10, jitterFraction: 0.0),
+        const Duration(seconds: 60),
+      );
+      expect(
+        CaregiverDashboardController.computeReconnectBackoff(10, jitterFraction: 1.0),
+        const Duration(seconds: 61),
+      );
+    });
+
+    test('CaregiverDashboardController.shouldRunCaregiverResume enforces 20s cooldown', () {
+      final t0 = DateTime(2026, 12, 25, 12, 0, 0);
+      expect(
+        CaregiverDashboardController.shouldRunCaregiverResume(
+          lastResumeAt: null,
+          now: t0,
+        ),
+        isTrue,
+      );
+      expect(
+        CaregiverDashboardController.shouldRunCaregiverResume(
+          lastResumeAt: t0,
+          now: t0.add(const Duration(seconds: 10)),
+        ),
+        isFalse,
+      );
+      expect(
+        CaregiverDashboardController.shouldRunCaregiverResume(
+          lastResumeAt: t0,
+          now: t0.add(const Duration(seconds: 20)),
+        ),
+        isTrue,
+      );
+      expect(
+        CaregiverDashboardController.shouldRunCaregiverResume(
+          lastResumeAt: t0,
+          now: t0.add(const Duration(seconds: 2)),
+          force: true,
+        ),
+        isTrue,
+      );
+    });
+
+    test('CaregiverDashboardController.pickLatestVitalPerType selects newest row per vital from single query', () {
+      final rows = [
+        {'type': 'heart_rate', 'value': 78, 'timestamp': '2026-12-25T10:05:00Z'},
+        {'type': 'heart_rate', 'value': 72, 'timestamp': '2026-12-25T10:00:00Z'},
+        {'type': 'oxygen', 'value': 98, 'timestamp': '2026-12-25T09:50:00Z'},
+        {'type': 'fall_detected', 'value': 0, 'timestamp': '2026-12-25T09:00:00Z'},
+        {'type': 'oxygen', 'value': 95, 'timestamp': '2026-12-25T08:00:00Z'},
+      ];
+
+      final picked = CaregiverDashboardController.pickLatestVitalPerType(rows);
+      expect(picked['heart_rate']?['value'], 78);
+      expect(picked['oxygen']?['value'], 98);
+      expect(picked['fall_detected']?['value'], 0);
+    });
+
+    test('CaregiverDashboardController.computeSosFlushPrune clears succeeded and poison-pill IDs after max retries', () {
+      final res = CaregiverDashboardController.computeSosFlushPrune(
+        pendingIds: ['ok-1', 'retry-1', 'poison-1'],
+        updatedIds: {'ok-1'},
+        existingRetries: {'retry-1': 1, 'poison-1': 2},
+        maxRetries: 3,
+      );
+      expect(res.toClear, containsAll(['ok-1', 'poison-1']));
+      expect(res.nextRetries, {'retry-1': 2});
+    });
+
+    test('teardownAllRealtimeChannelsForTest clears all channel references cleanly', () {
+      final cg = _FakeCaregiverDashboardController();
+      cg.teardownAllRealtimeChannelsForTest();
+      expect(cg.vitalsChannel, isNull);
+      expect(cg.stepsChannel, isNull);
+      expect(cg.sosChannel, isNull);
+      expect(cg.moodChannel, isNull);
+      expect(cg.deviceStatusChannel, isNull);
     });
   });
 }

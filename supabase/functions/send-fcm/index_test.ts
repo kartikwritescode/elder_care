@@ -1,8 +1,11 @@
 import { assertEquals } from "jsr:@std/assert";
-import { createSendFcmHandler } from "./index.ts";
+import { FcmDeliveryError } from "../_shared/fcm.ts";
+import { createSendFcmHandler, resetRateLimitsForTesting } from "./index.ts";
 
 const CALLER_ID = "11111111-1111-4111-8111-111111111111";
 const TARGET_ID = "22222222-2222-4222-8222-222222222222";
+const TARGET_ID_2 = "33333333-3333-4333-8333-333333333333";
+const TARGET_ID_3 = "44444444-4444-4444-8444-444444444444";
 
 function makeHandler(overrides: Partial<Parameters<typeof createSendFcmHandler>[0]> = {}) {
   return createSendFcmHandler({
@@ -270,7 +273,9 @@ Deno.test("send-fcm: sends sos as data-only with 300s TTL", async () => {
 });
 
 Deno.test("send-fcm: uses alarm_channel_v2 for alarm_missed and returns 410 for UNREGISTERED token", async () => {
+  resetRateLimitsForTesting();
   let capturedChannel: string | undefined;
+  let capturedTargetUserId: string | undefined;
   const okHandler = makeHandler({
     getCareLinkRelation: async () => ({
       isCaregiverToReceiver: false,
@@ -278,6 +283,7 @@ Deno.test("send-fcm: uses alarm_channel_v2 for alarm_missed and returns 410 for 
     }),
     sendFcm: async (params) => {
       capturedChannel = params.channelId;
+      capturedTargetUserId = params.data.target_user_id;
     },
   });
   const okRes = await okHandler(
@@ -289,13 +295,18 @@ Deno.test("send-fcm: uses alarm_channel_v2 for alarm_missed and returns 410 for 
       },
       body: JSON.stringify({
         receiverId: TARGET_ID,
-        data: { type: "alarm_missed", alarm_id: "123" },
+        data: {
+          type: "alarm_missed",
+          alarm_id: "123",
+          target_user_id: "spoofed-target",
+        },
         notification: { title: "Missed", body: "Dose missed" },
       }),
     }),
   );
   assertEquals(okRes.status, 200);
   assertEquals(capturedChannel, "alarm_channel_v2");
+  assertEquals(capturedTargetUserId, TARGET_ID);
 
   const staleHandler = makeHandler({
     getCareLinkRelation: async () => ({
@@ -322,47 +333,48 @@ Deno.test("send-fcm: uses alarm_channel_v2 for alarm_missed and returns 410 for 
   assertEquals(staleRes.status, 410);
 });
 
-Deno.test("send-fcm: blocks caregiver from spoofing location_alert/mood_update and clears stale token on 410", async () => {
-  const spoofHandler = makeHandler({
-    getCareLinkRelation: async () => ({
-      isCaregiverToReceiver: true,
-      isReceiverToCaregiver: false,
+Deno.test("send-fcm: batch receiverIds sends with dedup, binds sender_id, target_user_id & channel_id, prunes UNREGISTERED", async () => {
+  resetRateLimitsForTesting();
+  const sentTargets: Array<{
+    token: string;
+    senderId?: string;
+    targetUserId?: string;
+    channelId?: string;
+  }> = [];
+  const pruned: Array<{ userId: string; token: string }> = [];
+  const handler = makeHandler({
+    getCareLinkRelations: async (_caller, targets) => ({
+      [targets[0]]: { isCaregiverToReceiver: false, isReceiverToCaregiver: true },
+      [targets[1]]: { isCaregiverToReceiver: false, isReceiverToCaregiver: true },
+      [targets[2]]: { isCaregiverToReceiver: false, isReceiverToCaregiver: false },
     }),
+    getRecipientFcmTokens: async () => ({
+      [TARGET_ID]: "tok-1",
+      [TARGET_ID_2]: "tok-dead",
+    }),
+    pruneDeadToken: async (userId, token) => {
+      pruned.push({ userId, token });
+    },
+    sendFcm: async (params) => {
+      if (params.fcmToken === "tok-dead") {
+        throw new FcmDeliveryError({
+          message: "UNREGISTERED",
+          httpStatus: 404,
+          errorCode: "UNREGISTERED",
+          isUnregistered: true,
+          isTransient: false,
+        });
+      }
+      sentTargets.push({
+        token: params.fcmToken,
+        senderId: params.data.sender_id,
+        targetUserId: params.data.target_user_id,
+        channelId: params.data.channel_id,
+      });
+    },
   });
-  for (const t of ["location_alert", "mood_update", "app_opened", "task_completed"]) {
-    const res = await spoofHandler(
-      new Request("http://localhost/send-fcm", {
-        method: "POST",
-        headers: {
-          Authorization: "Bearer valid-jwt",
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          receiverId: TARGET_ID,
-          data: { type: t, title: "Spoof" },
-        }),
-      }),
-    );
-    assertEquals(res.status, 403);
-  }
 
-  let clearedTarget = "";
-  let clearedToken = "";
-  const clearHandler = makeHandler({
-    getCareLinkRelation: async () => ({
-      isCaregiverToReceiver: false,
-      isReceiverToCaregiver: true,
-    }),
-    getRecipientFcmToken: async () => "stale-tok-123",
-    clearStaleFcmToken: async (targetId, token) => {
-      clearedTarget = targetId;
-      clearedToken = token;
-    },
-    sendFcm: async () => {
-      throw new Error("FCM delivery failed (404:UNREGISTERED)");
-    },
-  });
-  const res = await clearHandler(
+  const res = await handler(
     new Request("http://localhost/send-fcm", {
       method: "POST",
       headers: {
@@ -370,12 +382,161 @@ Deno.test("send-fcm: blocks caregiver from spoofing location_alert/mood_update a
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
-        receiverId: TARGET_ID,
-        data: { type: "mood_update", title: "Mood" },
+        receiverIds: [TARGET_ID, TARGET_ID, TARGET_ID_2, TARGET_ID_3],
+        data: {
+          type: "location_alert",
+          sender_id: "spoofed-sender",
+          target_user_id: "spoofed-target",
+          title: "Left Safe Zone",
+        },
       }),
     }),
   );
+
+  assertEquals(res.status, 200);
+  const body = await res.json();
+  assertEquals(body.success, false);
+  assertEquals(body.sentCount, 1);
+  assertEquals(body.failedCount, 1);
+  assertEquals(sentTargets.length, 1);
+  assertEquals(sentTargets[0].senderId, CALLER_ID);
+  assertEquals(sentTargets[0].targetUserId, TARGET_ID);
+  assertEquals(sentTargets[0].channelId, "update_channel");
+  assertEquals(pruned, [{ userId: TARGET_ID_2, token: "tok-dead" }]);
+});
+
+Deno.test("send-fcm: rejects caregiver sending receiver-only mood_update/location_alert/app_opened/task_completed", async () => {
+  resetRateLimitsForTesting();
+  const handler = makeHandler({
+    getCareLinkRelation: async () => ({
+      isCaregiverToReceiver: true,
+      isReceiverToCaregiver: false,
+    }),
+  });
+  for (const type of ["location_alert", "app_opened", "mood_update", "task_completed"]) {
+    const res = await handler(
+      new Request("http://localhost/send-fcm", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer valid-jwt",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ receiverId: TARGET_ID, data: { type } }),
+      }),
+    );
+    assertEquals(res.status, 403);
+  }
+});
+
+Deno.test("send-fcm: allows both caregiver and receiver to send task_added and event_added", async () => {
+  resetRateLimitsForTesting();
+  const receiverHandler = makeHandler({
+    getCareLinkRelation: async () => ({
+      isCaregiverToReceiver: false,
+      isReceiverToCaregiver: true,
+    }),
+  });
+  const res1 = await receiverHandler(
+    new Request("http://localhost/send-fcm", {
+      method: "POST",
+      headers: { Authorization: "Bearer valid-jwt", "Content-Type": "application/json" },
+      body: JSON.stringify({ receiverId: TARGET_ID, data: { type: "task_added" } }),
+    }),
+  );
+  const res2 = await receiverHandler(
+    new Request("http://localhost/send-fcm", {
+      method: "POST",
+      headers: { Authorization: "Bearer valid-jwt", "Content-Type": "application/json" },
+      body: JSON.stringify({ receiverId: TARGET_ID, data: { type: "event_added" } }),
+    }),
+  );
+  assertEquals(res1.status, 200);
+  assertEquals(res2.status, 200);
+});
+
+Deno.test("send-fcm: single mode prunes UNREGISTERED token and returns 410", async () => {
+  resetRateLimitsForTesting();
+  const pruned: Array<{ userId: string; token: string }> = [];
+  const handler = makeHandler({
+    getCareLinkRelation: async () => ({
+      isCaregiverToReceiver: false,
+      isReceiverToCaregiver: true,
+    }),
+    pruneDeadToken: async (userId, token) => {
+      pruned.push({ userId, token });
+    },
+    sendFcm: async () => {
+      throw new FcmDeliveryError({
+        message: "UNREGISTERED",
+        httpStatus: 404,
+        errorCode: "UNREGISTERED",
+        isUnregistered: true,
+        isTransient: false,
+      });
+    },
+  });
+  const res = await handler(
+    new Request("http://localhost/send-fcm", {
+      method: "POST",
+      headers: { Authorization: "Bearer valid-jwt", "Content-Type": "application/json" },
+      body: JSON.stringify({ receiverId: TARGET_ID, data: { type: "sos" } }),
+    }),
+  );
   assertEquals(res.status, 410);
-  assertEquals(clearedTarget, TARGET_ID);
-  assertEquals(clearedToken, "stale-tok-123");
+  assertEquals(pruned, [{ userId: TARGET_ID, token: "fcm-device-token" }]);
+});
+
+Deno.test("send-fcm: enforces 15/min SOS limit (15 allowed, 16th returns 429)", async () => {
+  resetRateLimitsForTesting();
+  const handler = makeHandler({
+    getCareLinkRelation: async () => ({
+      isCaregiverToReceiver: false,
+      isReceiverToCaregiver: true,
+    }),
+  });
+  for (let i = 0; i < 15; i++) {
+    const res = await handler(
+      new Request("http://localhost/send-fcm", {
+        method: "POST",
+        headers: { Authorization: "Bearer valid-jwt", "Content-Type": "application/json" },
+        body: JSON.stringify({ receiverId: TARGET_ID, data: { type: "sos" } }),
+      }),
+    );
+    assertEquals(res.status, 200);
+  }
+  const res16 = await handler(
+    new Request("http://localhost/send-fcm", {
+      method: "POST",
+      headers: { Authorization: "Bearer valid-jwt", "Content-Type": "application/json" },
+      body: JSON.stringify({ receiverId: TARGET_ID, data: { type: "sos" } }),
+    }),
+  );
+  assertEquals(res16.status, 429);
+});
+
+Deno.test("send-fcm: single mode returns 500 on FCM timeout error", async () => {
+  resetRateLimitsForTesting();
+  const handler = makeHandler({
+    getCareLinkRelation: async () => ({
+      isCaregiverToReceiver: false,
+      isReceiverToCaregiver: true,
+    }),
+    sendFcm: async () => {
+      throw new FcmDeliveryError({
+        message: "FCM request timed out",
+        httpStatus: 504,
+        errorCode: "TIMEOUT",
+        isUnregistered: false,
+        isTransient: true,
+      });
+    },
+  });
+  const res = await handler(
+    new Request("http://localhost/send-fcm", {
+      method: "POST",
+      headers: { Authorization: "Bearer valid-jwt", "Content-Type": "application/json" },
+      body: JSON.stringify({ receiverId: TARGET_ID, data: { type: "chat" } }),
+    }),
+  );
+  assertEquals(res.status, 500);
 });

@@ -73,12 +73,15 @@ object GeofencePrefs {
     private const val KEY_ACCESS_TOKEN = "sb_access_token"
     private const val KEY_REFRESH_TOKEN = "sb_refresh_token"
     private const val KEY_TOKEN_EXPIRES_AT = "sb_token_expires_at"
+    private const val KEY_AUTH_ROLE = "sb_auth_role"
 
     // Pending refreshed FCM token synced when network/auth is available
     private const val KEY_PENDING_FCM_TOKEN = "fcm_pending_token"
 
     // Stable per-installation UUID v4 (preserved across logout & account switch)
     private const val KEY_INSTALLATION_DEVICE_ID = "app_installation_device_id"
+
+    private val pendingEventsLock = Any()
 
     @Volatile
     private var cachedEncryptedPrefs: SharedPreferences? = null
@@ -196,14 +199,22 @@ object GeofencePrefs {
         accessToken: String,
         refreshToken: String?,
         tokenExpiresAtMs: Long,
-        caregiverId: String?
+        caregiverId: String?,
+        role: String? = null
     ) {
+        if (!NativeAuthTokenManager.isValidHttpsUrl(supabaseUrl)) {
+            Log.w(TAG, "Refusing non-HTTPS supabaseUrl in saveAuthContext")
+            return
+        }
+
         val p = prefs(context)
         val previousUserId = p.getString(KEY_AUTH_USER_ID, null)
+        val switchingAccount = !previousUserId.isNullOrEmpty() && previousUserId != userId
         val editor = p.edit()
 
-        // If switching accounts, wipe prior user's geofence config & pending events first.
-        if (!previousUserId.isNullOrEmpty() && previousUserId != userId) {
+        // If switching accounts, wipe prior user's geofence config, pending events,
+        // alarms, heartbeat worker, and FCM dedup state so zero data leaks cross-account.
+        if (switchingAccount) {
             editor
                 .remove(KEY_ACTIVE)
                 .remove(KEY_GEOFENCE_ID)
@@ -222,7 +233,7 @@ object GeofencePrefs {
         }
 
         editor
-            .putString(KEY_SUPABASE_URL, supabaseUrl.trimEnd('/'))
+            .putString(KEY_SUPABASE_URL, supabaseUrl.trim().trimEnd('/'))
             .putString(KEY_SUPABASE_ANON_KEY, supabaseAnonKey)
             .putString(KEY_AUTH_USER_ID, userId)
             .putString(KEY_ACCESS_TOKEN, accessToken)
@@ -231,9 +242,22 @@ object GeofencePrefs {
 
         if (!caregiverId.isNullOrBlank()) {
             editor.putString(KEY_CAREGIVER_ID, caregiverId)
+        } else {
+            editor.remove(KEY_CAREGIVER_ID)
         }
 
-        editor.apply()
+        if (!role.isNullOrBlank()) {
+            editor.putString(KEY_AUTH_ROLE, role.trim().lowercase())
+        }
+
+        editor.commit()
+
+        if (switchingAccount) {
+            try { AlarmScheduler.clearAll(context) } catch (_: Exception) {}
+            try { HeartbeatWorker.cancel(context) } catch (_: Exception) {}
+            try { GeofenceManager.remove(context) } catch (_: Exception) {}
+            try { MyFirebaseMessagingService.clearDedupState() } catch (_: Exception) {}
+        }
     }
 
     fun updateTokens(
@@ -242,13 +266,22 @@ object GeofencePrefs {
         refreshToken: String?,
         tokenExpiresAtMs: Long
     ) {
+        updateTokensCommit(context, accessToken, refreshToken, tokenExpiresAtMs)
+    }
+
+    fun updateTokensCommit(
+        context: Context,
+        accessToken: String,
+        refreshToken: String?,
+        tokenExpiresAtMs: Long
+    ): Boolean {
         val editor = prefs(context).edit()
             .putString(KEY_ACCESS_TOKEN, accessToken)
             .putLong(KEY_TOKEN_EXPIRES_AT, tokenExpiresAtMs)
         if (!refreshToken.isNullOrBlank()) {
             editor.putString(KEY_REFRESH_TOKEN, refreshToken)
         }
-        editor.apply()
+        return editor.commit()
     }
 
     fun getAuthContext(context: Context): SupabaseAuthContext? {
@@ -282,6 +315,9 @@ object GeofencePrefs {
         prefs(context).edit().putString(KEY_PENDING_FCM_TOKEN, token).apply()
     }
 
+    fun getPendingFcmToken(context: Context): String? =
+        prefs(context).getString(KEY_PENDING_FCM_TOKEN, null)?.takeIf { it.isNotBlank() }
+
     fun clearPendingFcmToken(context: Context, expectedToken: String) {
         val p = prefs(context)
         if (p.getString(KEY_PENDING_FCM_TOKEN, null) == expectedToken) {
@@ -289,17 +325,13 @@ object GeofencePrefs {
         }
     }
 
+    fun getAuthRole(context: Context): String? =
+        prefs(context).getString(KEY_AUTH_ROLE, null)?.takeIf { it.isNotBlank() }
+
     fun saveGeofenceConfig(context: Context, config: GeofenceConfig) {
         val p = prefs(context)
-        val prevLat = java.lang.Double.longBitsToDouble(p.getLong(KEY_LAT, java.lang.Double.doubleToRawLongBits(Double.NaN)))
-        val prevLng = java.lang.Double.longBitsToDouble(p.getLong(KEY_LNG, java.lang.Double.doubleToRawLongBits(Double.NaN)))
-        val prevRadius = p.getFloat(KEY_RADIUS, -1f)
         val prevId = p.getString(KEY_GEOFENCE_ID, null)
-
-        val changed = prevId != config.geofenceId ||
-            prevLat != config.latitude ||
-            prevLng != config.longitude ||
-            prevRadius != config.radiusMeters
+        val isNewZone = !prevId.isNullOrBlank() && prevId != config.geofenceId
 
         val editor = p.edit()
             .putBoolean(KEY_ACTIVE, true)
@@ -314,8 +346,9 @@ object GeofencePrefs {
             editor.putString(KEY_CAREGIVER_ID, config.caregiverId)
         }
 
-        // Reset deduplication state only when the geofence boundary actually changes.
-        if (changed) {
+        // Preserve isOutside when editing radius/coords of the SAME safe zone so an
+        // outside receiver isn't falsely flipped back inside. Reset only on a new zone ID.
+        if (isNewZone) {
             editor
                 .remove(KEY_LAST_TRANSITION)
                 .remove(KEY_LAST_TRANSITION_AT)
@@ -374,7 +407,8 @@ object GeofencePrefs {
         if (!preservedDeviceId.isNullOrBlank()) {
             editor.putString(KEY_INSTALLATION_DEVICE_ID, preservedDeviceId)
         }
-        editor.apply()
+        editor.commit()
+        try { MyFirebaseMessagingService.clearDedupState() } catch (_: Exception) {}
     }
 
     fun getLastTransition(context: Context): String? =
@@ -407,101 +441,141 @@ object GeofencePrefs {
     }
 
     fun enqueuePendingEvent(context: Context, eventJson: JSONObject) {
-        val p = prefs(context)
-        val existing = try {
-            JSONArray(p.getString(KEY_PENDING_EVENTS, "[]"))
-        } catch (_: Exception) {
-            JSONArray()
-        }
-
-        // Ensure every queued event carries a stable ID so ack-after-upload works cleanly.
-        if (!eventJson.has("event_id") || eventJson.optString("event_id").isBlank()) {
-            eventJson.put("event_id", java.util.UUID.randomUUID().toString())
-        }
-        val newEventId = eventJson.optString("event_id")
-        var alreadyQueued = false
-        for (i in 0 until existing.length()) {
-            val item = existing.optJSONObject(i)
-            if (item != null && item.optString("event_id") == newEventId) {
-                alreadyQueued = true
-                break
+        synchronized(pendingEventsLock) {
+            val p = prefs(context)
+            val existing = try {
+                JSONArray(p.getString(KEY_PENDING_EVENTS, "[]"))
+            } catch (_: Exception) {
+                JSONArray()
             }
-        }
-        if (!alreadyQueued) {
-            existing.put(eventJson)
-        }
 
-        // Keep queue bounded to the newest MAX_PENDING_EVENTS entries.
-        val trimmed = JSONArray()
-        val start = (existing.length() - MAX_PENDING_EVENTS).coerceAtLeast(0)
-        for (i in start until existing.length()) {
-            trimmed.put(existing.get(i))
-        }
+            if (!eventJson.has("event_id") || eventJson.optString("event_id").isBlank()) {
+                eventJson.put("event_id", java.util.UUID.randomUUID().toString())
+            }
+            if (!eventJson.has("queued_at_ms")) {
+                eventJson.put("queued_at_ms", System.currentTimeMillis())
+            }
+            val newEventId = eventJson.optString("event_id")
+            var alreadyQueued = false
+            for (i in 0 until existing.length()) {
+                val item = existing.optJSONObject(i)
+                if (item != null && item.optString("event_id") == newEventId) {
+                    alreadyQueued = true
+                    break
+                }
+            }
+            if (!alreadyQueued) {
+                existing.put(eventJson)
+            }
 
-        p.edit().putString(KEY_PENDING_EVENTS, trimmed.toString()).apply()
+            val trimmed = JSONArray()
+            val start = (existing.length() - MAX_PENDING_EVENTS).coerceAtLeast(0)
+            for (i in start until existing.length()) {
+                trimmed.put(existing.get(i))
+            }
+
+            p.edit().putString(KEY_PENDING_EVENTS, trimmed.toString()).commit()
+        }
     }
 
     fun getPendingEventsCount(context: Context): Int {
-        return try {
-            JSONArray(prefs(context).getString(KEY_PENDING_EVENTS, "[]")).length()
-        } catch (_: Exception) {
-            0
-        }
-    }
-
-    /**
-     * Non-destructively reads queued events so callers only delete events via
-     * [ackPendingEvents] AFTER remote upload succeeds.
-     */
-    fun peekPendingEvents(context: Context): String {
-        val p = prefs(context)
-        val existing = try {
-            JSONArray(p.getString(KEY_PENDING_EVENTS, "[]"))
-        } catch (_: Exception) {
-            JSONArray()
-        }
-        var mutated = false
-        for (i in 0 until existing.length()) {
-            val obj = existing.optJSONObject(i) ?: continue
-            if (!obj.has("event_id") || obj.optString("event_id").isBlank()) {
-                obj.put("event_id", java.util.UUID.randomUUID().toString())
-                mutated = true
+        synchronized(pendingEventsLock) {
+            return try {
+                JSONArray(prefs(context).getString(KEY_PENDING_EVENTS, "[]")).length()
+            } catch (_: Exception) {
+                0
             }
         }
-        if (mutated) {
-            p.edit().putString(KEY_PENDING_EVENTS, existing.toString()).apply()
-        }
-        return existing.toString()
     }
 
-    /** Removes only queued events whose `event_id` is in [ackedIds]. */
+    fun peekPendingEvents(context: Context): String {
+        synchronized(pendingEventsLock) {
+            val p = prefs(context)
+            val existing = try {
+                JSONArray(p.getString(KEY_PENDING_EVENTS, "[]"))
+            } catch (_: Exception) {
+                JSONArray()
+            }
+            var mutated = false
+            for (i in 0 until existing.length()) {
+                val obj = existing.optJSONObject(i) ?: continue
+                if (!obj.has("event_id") || obj.optString("event_id").isBlank()) {
+                    obj.put("event_id", java.util.UUID.randomUUID().toString())
+                    mutated = true
+                }
+            }
+            if (mutated) {
+                p.edit().putString(KEY_PENDING_EVENTS, existing.toString()).commit()
+            }
+            return existing.toString()
+        }
+    }
+
+    fun updatePendingEvent(
+        context: Context,
+        eventId: String,
+        retryCount: Int,
+        locationSynced: Boolean? = null,
+        pendingRecipientIds: List<String>? = null
+    ) {
+        if (eventId.isBlank()) return
+        synchronized(pendingEventsLock) {
+            val p = prefs(context)
+            val existing = try {
+                JSONArray(p.getString(KEY_PENDING_EVENTS, "[]"))
+            } catch (_: Exception) {
+                return
+            }
+            var changed = false
+            for (i in 0 until existing.length()) {
+                val obj = existing.optJSONObject(i) ?: continue
+                if (obj.optString("event_id") == eventId) {
+                    obj.put("retry_count", retryCount)
+                    if (locationSynced != null) obj.put("location_synced", locationSynced)
+                    if (pendingRecipientIds != null) {
+                        obj.put("pending_recipient_ids", JSONArray(pendingRecipientIds))
+                    }
+                    changed = true
+                    break
+                }
+            }
+            if (changed) {
+                p.edit().putString(KEY_PENDING_EVENTS, existing.toString()).commit()
+            }
+        }
+    }
+
     fun ackPendingEvents(context: Context, ackedIds: Set<String>) {
         if (ackedIds.isEmpty()) return
-        val p = prefs(context)
-        val existing = try {
-            JSONArray(p.getString(KEY_PENDING_EVENTS, "[]"))
-        } catch (_: Exception) {
-            JSONArray()
-        }
-        val remaining = JSONArray()
-        for (i in 0 until existing.length()) {
-            val obj = existing.optJSONObject(i) ?: continue
-            val id = obj.optString("event_id")
-            if (id.isBlank() || !ackedIds.contains(id)) {
-                remaining.put(obj)
+        synchronized(pendingEventsLock) {
+            val p = prefs(context)
+            val existing = try {
+                JSONArray(p.getString(KEY_PENDING_EVENTS, "[]"))
+            } catch (_: Exception) {
+                JSONArray()
             }
-        }
-        if (remaining.length() == 0) {
-            p.edit().remove(KEY_PENDING_EVENTS).apply()
-        } else {
-            p.edit().putString(KEY_PENDING_EVENTS, remaining.toString()).apply()
+            val remaining = JSONArray()
+            for (i in 0 until existing.length()) {
+                val obj = existing.optJSONObject(i) ?: continue
+                val id = obj.optString("event_id")
+                if (id.isBlank() || !ackedIds.contains(id)) {
+                    remaining.put(obj)
+                }
+            }
+            if (remaining.length() == 0) {
+                p.edit().remove(KEY_PENDING_EVENTS).commit()
+            } else {
+                p.edit().putString(KEY_PENDING_EVENTS, remaining.toString()).commit()
+            }
         }
     }
 
     fun consumePendingEvents(context: Context): String {
-        val raw = peekPendingEvents(context)
-        prefs(context).edit().remove(KEY_PENDING_EVENTS).apply()
-        return raw
+        synchronized(pendingEventsLock) {
+            val raw = peekPendingEvents(context)
+            prefs(context).edit().remove(KEY_PENDING_EVENTS).commit()
+            return raw
+        }
     }
 
     fun getAuthUserId(context: Context): String? =

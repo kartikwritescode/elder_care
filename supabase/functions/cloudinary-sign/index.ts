@@ -16,7 +16,23 @@ const ALLOWED_IMAGE_FORMATS = "jpg,jpeg,png,webp";
 const MAX_RAW_BODY_BYTES = 4_096;
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX_REQUESTS = 20;
-const signRateBuckets = new Map<string, number[]>();
+const RATE_LIMIT_SWEEP_THRESHOLD = 500;
+export const signRateBuckets = new Map<string, number[]>();
+
+export function sweepExpiredSignBuckets(nowMs = Date.now()): number {
+  const cutoff = nowMs - RATE_LIMIT_WINDOW_MS;
+  let removed = 0;
+  for (const [key, list] of signRateBuckets) {
+    const kept = list.filter((t) => t > cutoff);
+    if (kept.length === 0) {
+      signRateBuckets.delete(key);
+      removed++;
+    } else if (kept.length !== list.length) {
+      signRateBuckets.set(key, kept);
+    }
+  }
+  return removed;
+}
 
 function checkSignRateLimit(userId: string, nowMs = Date.now()): boolean {
   const cutoff = nowMs - RATE_LIMIT_WINDOW_MS;
@@ -27,12 +43,8 @@ function checkSignRateLimit(userId: string, nowMs = Date.now()): boolean {
   }
   recent.push(nowMs);
   signRateBuckets.set(userId, recent);
-  if (signRateBuckets.size > 2000) {
-    for (const [k, list] of signRateBuckets) {
-      const kept = list.filter((t) => t > cutoff);
-      if (kept.length === 0) signRateBuckets.delete(k);
-      else signRateBuckets.set(k, kept);
-    }
+  if (signRateBuckets.size > RATE_LIMIT_SWEEP_THRESHOLD) {
+    sweepExpiredSignBuckets(nowMs);
   }
   return true;
 }
@@ -226,6 +238,8 @@ export function createCloudinarySignHandler(deps: CloudinarySignDeps) {
           publicId = rawPublicId;
         }
 
+        // Keep params backward-compatible with CloudinaryService.uploadImage();
+        // enforce max file size (5 MB) via signed Cloudinary upload preset in console.
         const paramsToSign: Record<string, string | number> = {
           allowed_formats: ALLOWED_IMAGE_FORMATS,
           folder,

@@ -5,8 +5,10 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../../app/utils/app_snackbar.dart';
 import '../../../core/models/event_model.dart';
 import '../../../core/repositories/event_repository.dart';
+import '../../../core/services/app_logger.dart';
 import '../../../core/services/native_alarm_service.dart';
 import '../../../core/services/fcm_service.dart';
+import '../../../core/services/reciever_service.dart';
 
 class SupabaseEventService {
   static EventRepository get _repo => Get.isRegistered<EventRepository>()
@@ -29,15 +31,21 @@ class SupabaseEventService {
   }
 
   static Future<bool> deleteEvent(int id, {String? receiverId}) async {
-    if (receiverId != null) {
-      return await _repo.deleteEvent(id, receiverId);
-    } else {
-      try {
-        await Supabase.instance.client.from('events').delete().eq('id', id);
-        return true;
-      } catch (_) {
-        return false;
-      }
+    final resolvedReceiverId = (receiverId != null && receiverId.isNotEmpty)
+        ? receiverId
+        : Supabase.instance.client.auth.currentUser?.id;
+    if (resolvedReceiverId != null && resolvedReceiverId.isNotEmpty) {
+      return await _repo.deleteEvent(id, resolvedReceiverId);
+    }
+    try {
+      AppLogger.warn(
+        'EventsController',
+        'deleteEvent called without receiverId for id=$id; refusing unfiltered delete',
+      );
+      return false;
+    } catch (e) {
+      AppLogger.warn('EventsController', 'deleteEvent error: $e');
+      return false;
     }
   }
 }
@@ -85,6 +93,7 @@ class EventsController extends GetxController {
     _loadGeneration++;
     events.clear();
     clearForm();
+    _lastDeletedEvent = null;
     currentReceiverId = null;
     isLoading.value = false;
   }
@@ -202,12 +211,12 @@ class EventsController extends GetxController {
           }
         }
 
-        // Notify ALL linked caregivers if receiver added an event
+        // Notify ALL linked caregivers in one batched call if receiver added an event
         if (isReceiver) {
-          final caregivers = await _getCaregiverIds();
-          for (final cgId in caregivers) {
-            await FcmService.sendNotification(
-              receiverId: cgId,
+          final caregivers = await ReceiverService.getLinkedCaregiverIds();
+          if (caregivers.isNotEmpty) {
+            await FcmService.sendBatchNotification(
+              receiverIds: caregivers,
               title: "New Event Added",
               body: "Receiver added: ${created.title}",
               type: "event_added",
@@ -365,10 +374,10 @@ class EventsController extends GetxController {
 
       if (isReceiver) {
         await NativeAlarmService.cancel("event_$id");
-        final caregivers = await _getCaregiverIds();
-        for (final cgId in caregivers) {
-          await FcmService.sendNotification(
-            receiverId: cgId,
+        final caregivers = await ReceiverService.getLinkedCaregiverIds();
+        if (caregivers.isNotEmpty) {
+          await FcmService.sendBatchNotification(
+            receiverIds: caregivers,
             title: "Event Deleted",
             body: "Receiver deleted an event",
             type: "event_deleted",
@@ -439,27 +448,6 @@ class EventsController extends GetxController {
     } catch (e) {
       debugPrint('undoDeleteEvent error: $e');
       AppSnackbar.show('Undo Failed', 'Could not restore event.');
-    }
-  }
-
-  /// Returns all linked caregiver IDs (avoids `.maybeSingle()` PGRST116 crash on 2+ caregivers).
-  Future<List<String>> _getCaregiverIds() async {
-    final uid = supabase.auth.currentUser?.id;
-    if (uid == null) return const [];
-    try {
-      final res = await supabase
-          .from('care_links')
-          .select('caregiver_id')
-          .eq('receiver_id', uid)
-          .timeout(const Duration(seconds: 10));
-      return res
-          .map((row) => row['caregiver_id']?.toString() ?? '')
-          .where((id) => id.isNotEmpty)
-          .toSet()
-          .toList();
-    } catch (e) {
-      debugPrint('EventsController._getCaregiverIds error: $e');
-      return const [];
     }
   }
 

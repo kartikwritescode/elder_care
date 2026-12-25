@@ -59,6 +59,10 @@ class MainActivity : FlutterFragmentActivity() {
                         ?: AlarmScheduler.DEFAULT_SNOOZE_MINUTES
 
                     if (alarmId != null && triggerTime != null) {
+                        if (!AlarmScheduler.shouldApplyCommand(this, alarmId, updatedAtMs)) {
+                            result.success(false)
+                            return@setMethodCallHandler
+                        }
                         val scheduled = AlarmScheduler.scheduleRecord(
                             context = this,
                             record = AlarmScheduleRecord(
@@ -79,6 +83,9 @@ class MainActivity : FlutterFragmentActivity() {
                             ),
                             skipIfPast = false
                         )
+                        if (scheduled) {
+                            MyFirebaseMessagingService.recordScheduledVersion(alarmId, updatedAtMs)
+                        }
                         result.success(scheduled)
                     } else {
                         result.error("INVALID_ARGUMENTS", "alarmId or triggerTime was null", null)
@@ -122,8 +129,10 @@ class MainActivity : FlutterFragmentActivity() {
                 }
                 "cancelAlarm" -> {
                     val alarmId = call.argument<String>("alarmId")
+                    val versionMs = call.argument<Number>("versionMs")?.toLong()
+                        ?: call.argument<Number>("updatedAtMs")?.toLong()
                     if (alarmId != null) {
-                        AlarmScheduler.cancel(this, alarmId)
+                        AlarmScheduler.cancel(this, alarmId, versionMs = versionMs)
                         try {
                             val stopIntent = Intent(this, AlarmService::class.java).apply {
                                 action = AlarmService.ACTION_STOP_ALARM
@@ -237,23 +246,11 @@ class MainActivity : FlutterFragmentActivity() {
                     result.success(null)
                 }
                 "getPendingTakenAlarmIds" -> {
-                    val prefs = getSharedPreferences(ALARM_PREFS_NAME, Context.MODE_PRIVATE)
-                    val ids = prefs.getStringSet(KEY_PENDING_TAKEN_IDS, emptySet())
-                        ?.toList()
-                        ?: emptyList()
-                    result.success(ids)
+                    result.success(AlarmScheduler.getPendingTakenAlarmIds(this))
                 }
                 "clearPendingTakenAlarmIds" -> {
                     val idsToClear = call.argument<List<String>>("ids") ?: emptyList()
-                    if (idsToClear.isNotEmpty()) {
-                        val prefs = getSharedPreferences(ALARM_PREFS_NAME, Context.MODE_PRIVATE)
-                        val existing = prefs.getStringSet(KEY_PENDING_TAKEN_IDS, emptySet())
-                            ?.toMutableSet()
-                            ?: mutableSetOf()
-                        if (existing.removeAll(idsToClear.toSet())) {
-                            prefs.edit().putStringSet(KEY_PENDING_TAKEN_IDS, existing).apply()
-                        }
-                    }
+                    AlarmScheduler.clearPendingTakenAlarmIds(this, idsToClear.toSet())
                     result.success(null)
                 }
                 "getAlarmReadiness" -> {
@@ -320,13 +317,15 @@ class MainActivity : FlutterFragmentActivity() {
                     val tokenExpiresAtMs = call.argument<Number>("tokenExpiresAtMs")?.toLong() ?: 0L
                     val caregiverId = call.argument<String>("caregiverId")
                     val deviceId = call.argument<String>("deviceId")
+                    val role = call.argument<String>("role")
 
                     if (supabaseUrl.isNullOrBlank() ||
                         supabaseAnonKey.isNullOrBlank() ||
                         userId.isNullOrBlank() ||
-                        accessToken.isNullOrBlank()
+                        accessToken.isNullOrBlank() ||
+                        !NativeAuthTokenManager.isValidHttpsUrl(supabaseUrl)
                     ) {
-                        result.error("INVALID_ARGUMENTS", "Missing auth context parameters", null)
+                        result.error("INVALID_ARGUMENTS", "Missing or invalid auth context parameters", null)
                         return@setMethodCallHandler
                     }
 
@@ -342,8 +341,14 @@ class MainActivity : FlutterFragmentActivity() {
                         accessToken = accessToken,
                         refreshToken = refreshToken,
                         tokenExpiresAtMs = tokenExpiresAtMs,
-                        caregiverId = caregiverId
+                        caregiverId = caregiverId,
+                        role = role
                     )
+                    if (role?.trim()?.equals("receiver", ignoreCase = true) == true ||
+                        (role == null && GeofencePrefs.getGeofenceConfig(this) != null)
+                    ) {
+                        HeartbeatWorker.schedulePeriodic(this)
+                    }
                     result.success(null)
                 }
                 "registerGeofence" -> {
@@ -414,6 +419,13 @@ class MainActivity : FlutterFragmentActivity() {
                     HeartbeatWorker.triggerOnce(this)
                     result.success(null)
                 }
+                "schedulePeriodicHeartbeat" -> {
+                    HeartbeatWorker.schedulePeriodic(this)
+                    result.success(null)
+                }
+                "getPendingFcmToken" -> {
+                    result.success(GeofencePrefs.getPendingFcmToken(this))
+                }
                 else -> {
                     result.notImplemented()
                 }
@@ -436,7 +448,9 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
-        geofenceChannel = null
+        synchronized(channelLock) {
+            geofenceChannel = null
+        }
         super.cleanUpFlutterEngine(flutterEngine)
     }
 
@@ -445,8 +459,16 @@ class MainActivity : FlutterFragmentActivity() {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             if (!pm.isIgnoringBatteryOptimizations(packageName)) {
                 try {
-                    startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                } catch (_: Exception) {}
+                    startActivity(
+                        Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                            data = Uri.parse("package:$packageName")
+                        }
+                    )
+                } catch (_: Exception) {
+                    try {
+                        startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                    } catch (_: Exception) {}
+                }
             }
         }
     }
@@ -579,15 +601,17 @@ class MainActivity : FlutterFragmentActivity() {
         private const val ALARM_PREFS_NAME = "elder_care_alarms"
         private const val KEY_PENDING_TAKEN_IDS = "pending_taken_ids"
         private val mainHandler = Handler(Looper.getMainLooper())
+        private val channelLock = Any()
         @Volatile
         private var geofenceChannel: MethodChannel? = null
+        @Volatile
         var isAppInForeground = false
         @Volatile
         var isForegroundSosActive = false
 
         fun dispatchGeofenceTransitionToFlutter(payload: Map<String, Any?>) {
-            val channel = geofenceChannel ?: return
             mainHandler.post {
+                val channel = synchronized(channelLock) { geofenceChannel } ?: return@post
                 try {
                     channel.invokeMethod("onGeofenceTransition", payload)
                 } catch (_: Exception) {}

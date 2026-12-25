@@ -25,6 +25,7 @@ void main() async {
 
   await CrashReporter.init();
 
+  AppConfig.assertSafeEnvironment();
   await Supabase.initialize(
     url: AppConfig.supabaseUrl,
     anonKey: AppConfig.supabaseAnonKey,

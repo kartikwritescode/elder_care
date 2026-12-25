@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'package:elder_care/modules/events/controllers/events_controller.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -7,18 +8,24 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:google_maps_flutter/google_maps_flutter.dart';
 import 'package:intl/intl.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import '../../../app/utils/app_snackbar.dart';
 import '../../../core/config/app_config.dart';
 import '../../../core/models/user_model.dart';
+import '../../../core/repositories/sos_repository.dart';
 import '../../../core/repositories/user_repository.dart';
 import '../../../core/services/adaptive_location_policy.dart';
+import '../../../core/services/app_logger.dart';
 import '../../../core/services/cache_service.dart';
 import '../../../core/services/emergency_alert_service.dart';
+import '../../../core/services/location_freshness_helper.dart';
 import '../../../core/services/location_realtime_manager.dart';
 import '../../../core/services/native_alarm_service.dart';
 import '../../../core/services/native_geofence_service.dart';
 import '../../../core/services/notification_service.dart';
 import '../../dashboard/controllers/nav_controller.dart';
 import '../../tasks/controllers/task_controller.dart';
+import 'caregiver_vitals_controller.dart';
+import 'location_controller.dart';
 
 class CaregiverDashboardController extends GetxController {
 
@@ -67,6 +74,8 @@ class CaregiverDashboardController extends GetxController {
   final RxString batteryAgeText = "".obs;
   final RxBool notificationsGranted = true.obs;
   String? _activeSosAlertId;
+  String? _activeSosUserId;
+  final Set<String> _sessionDismissedSosIds = {};
   bool _promptedNotificationPermission = false;
   StreamSubscription<AuthState>? _authStateSub;
   // ----------------------------- MOOD DATA -----------------------------
@@ -83,15 +92,95 @@ class CaregiverDashboardController extends GetxController {
   RealtimeChannel? moodChannel;
   RealtimeChannel? deviceStatusChannel;
   Timer? _vitalsFreshnessTimer;
+
+  // Per-channel lifecycle & exponential backoff state
+  static const Duration resumeCooldown = Duration(seconds: 20);
+  static const int maxReconnectAttempts = 6;
+  static const int _maxSosFlushRetries = 3;
+  static final math.Random _jitterRng = math.Random();
+  DateTime? _lastResumeAt;
+  bool _realtimePausedForBackground = false;
+
   Timer? _moodReconnectTimer;
+  Timer? _vitalsReconnectTimer;
+  Timer? _stepsReconnectTimer;
   Timer? _sosReconnectTimer;
+  Timer? _deviceStatusReconnectTimer;
   int _moodChannelGeneration = 0;
+  int _vitalsChannelGeneration = 0;
+  int _stepsChannelGeneration = 0;
+  int _sosChannelGeneration = 0;
+  int _deviceStatusChannelGeneration = 0;
+
   bool _moodChannelSubscribed = false;
+  bool _vitalsChannelSubscribed = false;
+  bool _stepsChannelSubscribed = false;
   bool _sosChannelSubscribed = false;
-  int _deviceStatusGen = 0;
-  int _vitalsGen = 0;
-  int _stepsGen = 0;
-  int _sosGen = 0;
+  bool _deviceStatusChannelSubscribed = false;
+
+  int _moodReconnectAttempt = 0;
+  int _vitalsReconnectAttempt = 0;
+  int _stepsReconnectAttempt = 0;
+  int _sosReconnectAttempt = 0;
+  int _deviceStatusReconnectAttempt = 0;
+
+  /// Pure exponential backoff helper with jitter capped at 60s (unit-testable).
+  static Duration computeReconnectBackoff(
+    int attempt, {
+    double jitterFraction = 0.0,
+    int baseSeconds = 2,
+    int maxSeconds = 60,
+  }) {
+    final safeAttempt = attempt < 0 ? 0 : attempt;
+    final exp = math.min(maxSeconds, baseSeconds * (1 << math.min(safeAttempt, 6)));
+    final clampedJitter = jitterFraction.clamp(0.0, 1.0);
+    final jitterMs = (clampedJitter * 1000).round();
+    return Duration(seconds: exp, milliseconds: jitterMs);
+  }
+
+  /// Pure cooldown guard for caregiver `onAppResumed()`.
+  static bool shouldRunCaregiverResume({
+    required DateTime? lastResumeAt,
+    required DateTime now,
+    Duration cooldown = resumeCooldown,
+    bool force = false,
+  }) {
+    if (force || lastResumeAt == null) return true;
+    return now.difference(lastResumeAt) >= cooldown;
+  }
+
+  /// Pure helper selecting the newest reading per vital type from a single
+  /// descending query result. Delegates to [CaregiverVitalsController].
+  @visibleForTesting
+  static Map<String, Map<String, dynamic>> pickLatestVitalPerType(
+    List<Map<String, dynamic>> rows,
+  ) =>
+      CaregiverVitalsController.pickLatestVitalPerType(rows);
+
+  /// Pure helper for pruning poison-pill SOS IDs (0 rows returned or max retries reached).
+  @visibleForTesting
+  static ({List<String> toClear, Map<String, int> nextRetries}) computeSosFlushPrune({
+    required List<String> pendingIds,
+    required Set<String> updatedIds,
+    required Map<String, int> existingRetries,
+    int maxRetries = _maxSosFlushRetries,
+  }) {
+    final toClear = <String>[];
+    final nextRetries = <String, int>{};
+    for (final id in pendingIds) {
+      if (updatedIds.contains(id)) {
+        toClear.add(id);
+        continue;
+      }
+      final count = (existingRetries[id] ?? 0) + 1;
+      if (count >= maxRetries) {
+        toClear.add(id);
+      } else {
+        nextRetries[id] = count;
+      }
+    }
+    return (toClear: toClear, nextRetries: nextRetries);
+  }
 
   // Clinical alert thresholds are intentionally unconfigured pending clinician
   // sign-off (do NOT invent HR/SpO2 clinical bounds in client code).
@@ -139,6 +228,7 @@ class CaregiverDashboardController extends GetxController {
       accessToken: session.accessToken,
       refreshToken: session.refreshToken,
       tokenExpiresAtMs: expiresAtMs,
+      role: 'caregiver',
     );
   }
 
@@ -154,32 +244,56 @@ class CaregiverDashboardController extends GetxController {
     }
   }
 
-  DateTime? _lastResumeAt;
-  static const Duration _resumeCooldown = Duration(seconds: 3);
+  /// Pauses non-critical Realtime channels while app is backgrounded.
+  /// FCM still wakes the device for SOS, alarms, and chat messages.
+  void pauseRealtimeChannels() {
+    if (_realtimePausedForBackground) return;
+    _realtimePausedForBackground = true;
+    _teardownAllRealtimeChannels();
+    debugPrint("⏸️ CaregiverDashboardController paused Realtime channels for background");
+  }
 
-  /// Refreshes caregiver state and ensures mood Realtime is active on app resume.
-  Future<void> onAppResumed() async {
+  /// Reconnects ONLY channels that are currently disconnected or errored.
+  void resumeRealtimeChannelsIfNeeded() {
+    if (isClosed || receiverId.value.isEmpty) return;
+    _realtimePausedForBackground = false;
+    if (_unsubscribeLocation == null) subscribeToLocationRealtime();
+    if (sosChannel == null || !_sosChannelSubscribed) subscribeToSOS();
+    if (vitalsChannel == null || !_vitalsChannelSubscribed) subscribeToVitalsRealtime();
+    if (stepsChannel == null || !_stepsChannelSubscribed) subscribeToStepsRealtime();
+    if (moodChannel == null || !_moodChannelSubscribed) subscribeToMoodRealtime();
+    if (deviceStatusChannel == null || !_deviceStatusChannelSubscribed) {
+      subscribeToDeviceStatusRealtime();
+    }
+    _startVitalsFreshnessTimer();
+  }
+
+  /// Refreshes caregiver state (cooldown-guarded) and reconnects only dead Realtime channels.
+  Future<void> onAppResumed({bool force = false}) async {
     if (isClosed) return;
+    _realtimePausedForBackground = false;
+    unawaited(refreshNotificationPermissionStatus());
+    unawaited(_syncNativeAuthContext());
+
+    if (receiverId.value.isNotEmpty) {
+      resumeRealtimeChannelsIfNeeded();
+    }
+
     final now = DateTime.now();
-    if (_lastResumeAt != null && now.difference(_lastResumeAt!) < _resumeCooldown) {
+    if (!shouldRunCaregiverResume(
+      lastResumeAt: _lastResumeAt,
+      now: now,
+      force: force,
+    )) {
+      debugPrint("⏭️ Skipping rapid CaregiverDashboardController.onAppResumed() DB reads");
       return;
     }
     _lastResumeAt = now;
-    unawaited(refreshNotificationPermissionStatus());
-    unawaited(_syncNativeAuthContext());
+
     unawaited(fetchLatestLocation());
     unawaited(fetchDeviceStatus());
     unawaited(fetchUnhandledSOS());
     unawaited(fetchReceiverMood());
-    if (receiverId.value.isNotEmpty) {
-      _startVitalsFreshnessTimer();
-      if (!_moodChannelSubscribed) {
-        subscribeToMoodRealtime();
-      }
-      if (!_sosChannelSubscribed) {
-        subscribeToSOS();
-      }
-    }
   }
 
   /// Pauses periodic UI-only freshness/reconnect timers while app is backgrounded.
@@ -188,8 +302,14 @@ class CaregiverDashboardController extends GetxController {
     _vitalsFreshnessTimer = null;
     _moodReconnectTimer?.cancel();
     _moodReconnectTimer = null;
+    _vitalsReconnectTimer?.cancel();
+    _vitalsReconnectTimer = null;
+    _stepsReconnectTimer?.cancel();
+    _stepsReconnectTimer = null;
     _sosReconnectTimer?.cancel();
     _sosReconnectTimer = null;
+    _deviceStatusReconnectTimer?.cancel();
+    _deviceStatusReconnectTimer = null;
   }
   @override
   void onReady() {
@@ -247,61 +367,103 @@ class CaregiverDashboardController extends GetxController {
   }
 
 
+  void _removeChannelSafe(RealtimeChannel? ch) {
+    if (ch == null) return;
+    try {
+      ch.unsubscribe();
+      supabase.removeChannel(ch);
+    } catch (_) {}
+  }
+
+  @visibleForTesting
+  void teardownAllRealtimeChannelsForTest() => _teardownAllRealtimeChannels();
+
+  /// Tears down all 5 postgres_changes channels, location broadcast subscription,
+  /// freshness timer, and all pending reconnect timers cleanly.
+  void _teardownAllRealtimeChannels() {
+    _vitalsFreshnessTimer?.cancel();
+    _vitalsFreshnessTimer = null;
+
+    _moodReconnectTimer?.cancel();
+    _moodReconnectTimer = null;
+    _vitalsReconnectTimer?.cancel();
+    _vitalsReconnectTimer = null;
+    _stepsReconnectTimer?.cancel();
+    _stepsReconnectTimer = null;
+    _sosReconnectTimer?.cancel();
+    _sosReconnectTimer = null;
+    _deviceStatusReconnectTimer?.cancel();
+    _deviceStatusReconnectTimer = null;
+
+    _moodChannelGeneration++;
+    _vitalsChannelGeneration++;
+    _stepsChannelGeneration++;
+    _sosChannelGeneration++;
+    _deviceStatusChannelGeneration++;
+
+    _moodChannelSubscribed = false;
+    _vitalsChannelSubscribed = false;
+    _stepsChannelSubscribed = false;
+    _sosChannelSubscribed = false;
+    _deviceStatusChannelSubscribed = false;
+
+    _moodReconnectAttempt = 0;
+    _vitalsReconnectAttempt = 0;
+    _stepsReconnectAttempt = 0;
+    _sosReconnectAttempt = 0;
+    _deviceStatusReconnectAttempt = 0;
+
+    _cleanupLocationChannel();
+
+    _removeChannelSafe(vitalsChannel);
+    vitalsChannel = null;
+    _removeChannelSafe(stepsChannel);
+    stepsChannel = null;
+    _removeChannelSafe(sosChannel);
+    sosChannel = null;
+    _removeChannelSafe(moodChannel);
+    moodChannel = null;
+    _removeChannelSafe(deviceStatusChannel);
+    deviceStatusChannel = null;
+  }
+
+  void _scheduleChannelReconnect({
+    required String label,
+    required int attempt,
+    required VoidCallback onIncrement,
+    required void Function(Timer) assignTimer,
+    required bool Function() isStillValid,
+    required VoidCallback resubscribe,
+  }) {
+    if (isClosed || _realtimePausedForBackground || !isStillValid()) return;
+    if (attempt >= maxReconnectAttempts) {
+      AppLogger.warn(
+        'CaregiverDashboard',
+        'Max reconnect attempts reached for $label; pausing retries',
+      );
+      return;
+    }
+    final delay = computeReconnectBackoff(
+      attempt,
+      jitterFraction: _jitterRng.nextDouble(),
+    );
+    onIncrement();
+    final timer = Timer(delay, () {
+      if (isClosed || _realtimePausedForBackground || !isStillValid()) return;
+      if (receiverId.value.isEmpty) return;
+      debugPrint("🔄 Re-subscribing $label Realtime channel (attempt=${attempt + 1})");
+      resubscribe();
+    });
+    assignTimer(timer);
+  }
+
   @override
   void onClose() {
     _authStateSub?.cancel();
     _authStateSub = null;
-    _vitalsFreshnessTimer?.cancel();
-    _vitalsFreshnessTimer = null;
-    _moodReconnectTimer?.cancel();
-    _moodReconnectTimer = null;
-    _sosReconnectTimer?.cancel();
-    _sosReconnectTimer = null;
-    _moodChannelGeneration++;
-    _deviceStatusGen++;
-    _vitalsGen++;
-    _stepsGen++;
-    _sosGen++;
-    _moodChannelSubscribed = false;
-    _sosChannelSubscribed = false;
-    _cleanupLocationChannel();
+    _teardownAllRealtimeChannels();
     mapCtrl = null;
     _mapReady = false;
-    try {
-      if (vitalsChannel != null) {
-        vitalsChannel!.unsubscribe();
-        supabase.removeChannel(vitalsChannel!);
-        vitalsChannel = null;
-      }
-    } catch (_) {}
-    try {
-      if (stepsChannel != null) {
-        stepsChannel!.unsubscribe();
-        supabase.removeChannel(stepsChannel!);
-        stepsChannel = null;
-      }
-    } catch (_) {}
-    try {
-      if (sosChannel != null) {
-        sosChannel!.unsubscribe();
-        supabase.removeChannel(sosChannel!);
-        sosChannel = null;
-      }
-    } catch (_) {}
-    try {
-      if (moodChannel != null) {
-        moodChannel!.unsubscribe();
-        supabase.removeChannel(moodChannel!);
-        moodChannel = null;
-      }
-    } catch (_) {}
-    try {
-      if (deviceStatusChannel != null) {
-        deviceStatusChannel!.unsubscribe();
-        supabase.removeChannel(deviceStatusChannel!);
-        deviceStatusChannel = null;
-      }
-    } catch (_) {}
     super.onClose();
   }
 
@@ -365,19 +527,21 @@ class CaregiverDashboardController extends GetxController {
   }
 
   void subscribeToDeviceStatusRealtime() {
-    final expectedRid = receiverId.value;
-    if (expectedRid.isEmpty || isClosed) return;
-    final gen = ++_deviceStatusGen;
+    final targetRid = receiverId.value;
+    if (targetRid.isEmpty || isClosed) return;
 
-    if (deviceStatusChannel != null) {
-      try {
-        deviceStatusChannel!.unsubscribe();
-        supabase.removeChannel(deviceStatusChannel!);
-      } catch (_) {}
-      deviceStatusChannel = null;
-    }
+    final gen = ++_deviceStatusChannelGeneration;
+    _deviceStatusReconnectTimer?.cancel();
+    _deviceStatusReconnectTimer = null;
+    _deviceStatusChannelSubscribed = false;
 
-    deviceStatusChannel = supabase.channel("device_status_$expectedRid")
+    _removeChannelSafe(deviceStatusChannel);
+    deviceStatusChannel = null;
+
+    final channel = supabase.channel("device_status_$targetRid");
+    deviceStatusChannel = channel;
+
+    channel
       ..onPostgresChanges(
         event: PostgresChangeEvent.all,
         schema: "public",
@@ -385,12 +549,13 @@ class CaregiverDashboardController extends GetxController {
         filter: PostgresChangeFilter(
           type: PostgresChangeFilterType.eq,
           column: "user_id",
-          value: expectedRid,
+          value: targetRid,
         ),
         callback: (payload) {
-          if (isClosed || gen != _deviceStatusGen || receiverId.value != expectedRid) return;
+          if (isClosed || gen != _deviceStatusChannelGeneration || receiverId.value != targetRid) return;
           final row = payload.newRecord;
           if (row.isEmpty) return;
+          if (row["user_id"]?.toString() != receiverId.value) return;
           battery.value = (row["battery_level"] as num?)?.toInt() ?? battery.value;
           fitbitConnected.value = row["fitbit_connected"] == true;
           isCharging.value = row["charging"] == true;
@@ -403,10 +568,24 @@ class CaregiverDashboardController extends GetxController {
         },
       )
       ..subscribe((status, [error]) {
-        if (isClosed || gen != _deviceStatusGen) return;
-        if (status == RealtimeSubscribeStatus.channelError ||
-            status == RealtimeSubscribeStatus.timedOut) {
-          debugPrint('⚠️ device_status_$expectedRid status=$status err=$error');
+        if (isClosed || gen != _deviceStatusChannelGeneration) return;
+        if (status == RealtimeSubscribeStatus.subscribed) {
+          _deviceStatusChannelSubscribed = true;
+          _deviceStatusReconnectAttempt = 0;
+        } else if (status == RealtimeSubscribeStatus.channelError ||
+            status == RealtimeSubscribeStatus.timedOut ||
+            status == RealtimeSubscribeStatus.closed) {
+          _deviceStatusChannelSubscribed = false;
+          AppLogger.warn('CaregiverDashboard', 'device_status_$targetRid status=$status err=$error');
+          _deviceStatusReconnectTimer?.cancel();
+          _scheduleChannelReconnect(
+            label: 'device_status',
+            attempt: _deviceStatusReconnectAttempt,
+            onIncrement: () => _deviceStatusReconnectAttempt++,
+            assignTimer: (t) => _deviceStatusReconnectTimer = t,
+            isStillValid: () => gen == _deviceStatusChannelGeneration,
+            resubscribe: subscribeToDeviceStatusRealtime,
+          );
         }
       });
   }
@@ -442,7 +621,14 @@ class CaregiverDashboardController extends GetxController {
     steps.value = "--";
     heartRateHistory.clear();
     oxygenHistory.clear();
-    _activeSosAlertId = null;
+    // Preserve _sessionDismissedSosIds across receiver switches so dismissed
+    // alerts never re-ring on switch back. Only clear active siren if it
+    // belonged to the receiver we just switched away from.
+    if (_activeSosUserId != null && _activeSosUserId != receiverId.value) {
+      unawaited(EmergencyAlertService.stop());
+      _activeSosAlertId = null;
+      _activeSosUserId = null;
+    }
   }
 
   /// Switches the active care receiver (supports 0, 1, or 5+ receivers cleanly).
@@ -484,6 +670,7 @@ class CaregiverDashboardController extends GetxController {
           .toList();
 
       if (linkIds.isEmpty) {
+        _teardownAllRealtimeChannels();
         linkedReceivers.clear();
         receiverId.value = "";
         _resetReceiverScopedState();
@@ -526,10 +713,14 @@ class CaregiverDashboardController extends GetxController {
               : linkIds.first);
 
       final changedReceiver = receiverId.value != selectedId;
+      if (changedReceiver) {
+        // Tear down ALL old channels BEFORE awaiting network fetches so old
+        // receiver payloads can never leak into the new receiver's dashboard.
+        _teardownAllRealtimeChannels();
+      }
       receiverId.value = selectedId;
       if (changedReceiver) {
         _resetReceiverScopedState();
-        _cleanupLocationChannel();
       }
 
       if (Get.isRegistered<NavController>()) {
@@ -596,11 +787,11 @@ class CaregiverDashboardController extends GetxController {
   // FETCH LATEST LOCATION
    
   // Replace existing fetchLatestLocation() with this
-  Future<void> fetchLatestLocation() async {
+  Future<LocationRefreshOutcome> fetchLatestLocation() async {
     final expectedRid = receiverId.value;
     if (expectedRid.isEmpty) {
       if (kDebugMode) debugPrint("fetchLatestLocation: receiverId empty");
-      return;
+      return LocationRefreshOutcome.notFound;
     }
 
     try {
@@ -613,14 +804,16 @@ class CaregiverDashboardController extends GetxController {
           .maybeSingle()
           .timeout(const Duration(seconds: 15));
 
-      if (isClosed || receiverId.value != expectedRid) return;
+      if (isClosed || receiverId.value != expectedRid) {
+        return LocationRefreshOutcome.notFound;
+      }
 
       if (kDebugMode) debugPrint('fetchLatestLocation raw: $row');
 
       if (row == null) {
         // no location: still allow UI to load
         isMapReady.value = true;
-        return;
+        return LocationRefreshOutcome.notFound;
       }
 
       // Support multiple possible key names safely
@@ -634,19 +827,23 @@ class CaregiverDashboardController extends GetxController {
         targetLng = (row['lng'] as num).toDouble();
       }
 
-      if (targetLat == null || targetLng == null) {
-        debugPrint('fetchLatestLocation: coordinates missing in row');
+      if (targetLat == null ||
+          targetLng == null ||
+          !AdaptiveLocationPolicy.isValidLatLng(targetLat, targetLng)) {
+        debugPrint('fetchLatestLocation: coordinates missing/invalid in row');
         isMapReady.value = true;
-        return;
+        return LocationRefreshOutcome.invalid;
       }
 
       lat.value = targetLat;
       lng.value = targetLng;
 
+      DateTime? parsedTs;
       final updated = row['updated_at']?.toString();
       if (updated != null) {
         final parsed = AdaptiveLocationPolicy.parseServerTimestampToLocal(updated);
         if (parsed != null) {
+          parsedTs = parsed;
           lastLocationUpdate.value = parsed;
           _checkDeviceAndLocationFreshness();
         } else {
@@ -661,9 +858,15 @@ class CaregiverDashboardController extends GetxController {
       if (mapCtrl != null) {
         _animateMap();
       }
+
+      return LocationController.classifyFetchedTimestamp(
+        parsedTs ?? lastLocationUpdate.value,
+        DateTime.now(),
+      );
     } catch (e) {
       debugPrint('fetchLatestLocation error: $e');
       isMapReady.value = true; // let UI render even on error
+      return LocationRefreshOutcome.error;
     }
   }
 
@@ -712,60 +915,51 @@ class CaregiverDashboardController extends GetxController {
       return;
     }
 
-    final cacheKey = CacheService.userKey(expectedRid, 'vitals');
-
     // 1. Load cached vitals first for instant display / offline support
-    final cached = CacheService.instance.get<Map<String, dynamic>>(
-      cacheKey,
-      fromJson: (json) => Map<String, dynamic>.from(json as Map),
-    );
-
-    if (cached != null) {
-      final data = cached.data;
-      if (data['heart_rate'] != null) heartRate.value = data['heart_rate'].toString();
-      if (data['oxygen'] != null) oxygen.value = data['oxygen'].toString();
-      if (data['fall_detected'] != null) fallDetected.value = data['fall_detected'] == true;
-      if (data['timestamp'] != null) {
-        lastVitalsUpdate.value = DateTime.tryParse(data['timestamp'].toString())?.toLocal();
+    final cachedData = CaregiverVitalsController.loadCached(expectedRid);
+    if (cachedData != null) {
+      if (cachedData['heart_rate'] != null) {
+        heartRate.value = cachedData['heart_rate'].toString();
+      }
+      if (cachedData['oxygen'] != null) {
+        oxygen.value = cachedData['oxygen'].toString();
+      }
+      if (cachedData['fall_detected'] != null) {
+        fallDetected.value = cachedData['fall_detected'] == true;
+      }
+      if (cachedData['timestamp'] != null) {
+        lastVitalsUpdate.value =
+            DateTime.tryParse(cachedData['timestamp'].toString())?.toLocal();
       }
       _checkVitalsFreshness();
     }
 
     try {
-      // Query the latest row per vital type so frequent readings of one vital
-      // never crowd out older readings of another vital.
-      final results = await Future.wait([
-        supabase
-            .from("health_vitals")
-            .select()
-            .eq("user_id", expectedRid)
-            .eq("type", "heart_rate")
-            .order("timestamp", ascending: false)
-            .limit(1)
-            .timeout(const Duration(seconds: 15)),
-        supabase
-            .from("health_vitals")
-            .select()
-            .eq("user_id", expectedRid)
-            .eq("type", "oxygen")
-            .order("timestamp", ascending: false)
-            .limit(1)
-            .timeout(const Duration(seconds: 15)),
-        supabase
-            .from("health_vitals")
-            .select()
-            .eq("user_id", expectedRid)
-            .eq("type", "fall_detected")
-            .order("timestamp", ascending: false)
-            .limit(1)
-            .timeout(const Duration(seconds: 15)),
-      ]);
+      // Single bounded query selecting minimal columns (replaces 3 separate SELECT * calls).
+      final rawRows = await supabase
+          .from("health_vitals")
+          .select("type, value, timestamp")
+          .eq("user_id", expectedRid)
+          .inFilter("type", const ["heart_rate", "oxygen", "fall_detected"])
+          .order("timestamp", ascending: false)
+          .limit(30)
+          .timeout(const Duration(seconds: 15));
 
       if (isClosed || receiverId.value != expectedRid) return;
 
-      final hrRow = results[0].isNotEmpty ? results[0].first : null;
-      final oxyRow = results[1].isNotEmpty ? results[1].first : null;
-      final fallRow = results[2].isNotEmpty ? results[2].first : null;
+      final rows = (rawRows as List)
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList();
+
+      if (rows.isEmpty) {
+        return;
+      }
+
+      final latestByType = pickLatestVitalPerType(rows);
+      final hrRow = latestByType["heart_rate"];
+      final oxyRow = latestByType["oxygen"];
+      final fallRow = latestByType["fall_detected"];
 
       if (hrRow == null && oxyRow == null && fallRow == null) {
         return;
@@ -806,12 +1000,13 @@ class CaregiverDashboardController extends GetxController {
       _startVitalsFreshnessTimer();
 
       // Persist latest readings to cache
-      await CacheService.instance.set(cacheKey, {
-        'heart_rate': heartRate.value,
-        'oxygen': oxygen.value,
-        'fall_detected': fallDetected.value,
-        'timestamp': lastVitalsUpdate.value?.toUtc().toIso8601String(),
-      });
+      await CaregiverVitalsController.saveCached(
+        receiverId: expectedRid,
+        heartRate: heartRate.value,
+        oxygen: oxygen.value,
+        fallDetected: fallDetected.value,
+        timestamp: lastVitalsUpdate.value,
+      );
     } catch (e) {
       debugPrint("fetchLatestVitals network warning: $e");
       isVitalsStale.value = true;
@@ -833,37 +1028,20 @@ class CaregiverDashboardController extends GetxController {
   }
 
   /// Pure compact age formatter shared across caregiver UI (`Now`, `1m`, `10m`, `1h`, `1d`).
-  static String formatCompactAge(DateTime? last, DateTime now) {
-    if (last == null) return "Sync";
-    final diff = now.difference(last);
-    if (diff.inMinutes < 1) return "Now";
-    if (diff.inMinutes < 60) return "${diff.inMinutes}m";
-    if (diff.inHours < 24) return "${diff.inHours}h";
-    return "${diff.inDays}d";
-  }
+  static String formatCompactAge(DateTime? last, DateTime now) =>
+      LocationFreshnessHelper.formatCompactAge(last, now);
 
   /// Formats the location freshness subtitle shown on the caregiver dashboard.
   static String formatLocationStatus(
     DateTime? last,
     DateTime now, {
     bool isStale = false,
-  }) {
-    if (last == null) return "Location unavailable";
-    final diff = now.difference(last);
-    final stale = isStale || diff > const Duration(minutes: 15);
-    final ageStr = _formatDateTimeAgoStatic(last, now);
-    if (stale) return "Location stale • $ageStr";
-    if (diff.inMinutes < 1) return "Last updated just now";
-    return "Last updated $ageStr";
-  }
-
-  static String _formatDateTimeAgoStatic(DateTime local, DateTime now) {
-    final diff = now.difference(local);
-    if (diff.inMinutes < 1) return "just now";
-    if (diff.inHours < 1) return "${diff.inMinutes}m ago";
-    if (diff.inDays < 1) return "${diff.inHours}h ago";
-    return "${diff.inDays}d ago";
-  }
+  }) =>
+      LocationFreshnessHelper.formatLocationStatus(
+        last,
+        now,
+        isStale: isStale,
+      );
 
   void _checkDeviceAndLocationFreshness() {
     final now = DateTime.now();
@@ -917,36 +1095,30 @@ class CaregiverDashboardController extends GetxController {
   }
 
   void _scheduleMoodReconnect(int generation) {
-    if (isClosed || generation != _moodChannelGeneration) return;
     _moodReconnectTimer?.cancel();
-    _moodReconnectTimer = Timer(const Duration(seconds: 3), () {
-      if (isClosed ||
-          generation != _moodChannelGeneration ||
-          receiverId.value.isEmpty) {
-        return;
-      }
-      debugPrint("🔄 Re-subscribing mood_tracking Realtime channel");
-      subscribeToMoodRealtime();
-    });
+    _scheduleChannelReconnect(
+      label: 'mood_tracking',
+      attempt: _moodReconnectAttempt,
+      onIncrement: () => _moodReconnectAttempt++,
+      assignTimer: (t) => _moodReconnectTimer = t,
+      isStillValid: () => generation == _moodChannelGeneration,
+      resubscribe: subscribeToMoodRealtime,
+    );
   }
 
   void subscribeToMoodRealtime() {
-    if (receiverId.value.isEmpty || isClosed) return;
+    final targetRid = receiverId.value;
+    if (targetRid.isEmpty || isClosed) return;
 
     final gen = ++_moodChannelGeneration;
     _moodReconnectTimer?.cancel();
     _moodReconnectTimer = null;
     _moodChannelSubscribed = false;
 
-    if (moodChannel != null) {
-      try {
-        moodChannel!.unsubscribe();
-        supabase.removeChannel(moodChannel!);
-      } catch (_) {}
-      moodChannel = null;
-    }
+    _removeChannelSafe(moodChannel);
+    moodChannel = null;
 
-    final channel = supabase.channel("mood_${receiverId.value}");
+    final channel = supabase.channel("mood_$targetRid");
     moodChannel = channel;
 
     channel
@@ -957,10 +1129,11 @@ class CaregiverDashboardController extends GetxController {
         filter: PostgresChangeFilter(
           type: PostgresChangeFilterType.eq,
           column: "user_id",
-          value: receiverId.value,
+          value: targetRid,
         ),
         callback: (payload) {
           if (isClosed || gen != _moodChannelGeneration) return;
+          if (payload.newRecord['user_id']?.toString() != receiverId.value) return;
           applyMoodRealtimeRecord(payload.newRecord);
         },
       )
@@ -968,37 +1141,23 @@ class CaregiverDashboardController extends GetxController {
         if (isClosed || gen != _moodChannelGeneration) return;
         if (status == RealtimeSubscribeStatus.subscribed) {
           _moodChannelSubscribed = true;
-          debugPrint("✅ Subscribed to mood_${receiverId.value}");
+          _moodReconnectAttempt = 0;
+          debugPrint("✅ Subscribed to mood_$targetRid");
         } else if (status == RealtimeSubscribeStatus.channelError ||
             status == RealtimeSubscribeStatus.timedOut ||
             status == RealtimeSubscribeStatus.closed) {
           _moodChannelSubscribed = false;
-          debugPrint(
-            "⚠️ mood_${receiverId.value} channel status=$status err=$error",
-          );
+          AppLogger.warn('CaregiverDashboard', 'mood_$targetRid status=$status err=$error');
           _scheduleMoodReconnect(gen);
         }
       });
   }
 
   void _checkVitalsFreshness() {
-    if (lastVitalsUpdate.value == null) {
-      isVitalsStale.value = true;
-      vitalsStatusMessage.value = "";
-      return;
-    }
-    final diff = DateTime.now().difference(lastVitalsUpdate.value!);
-    if (diff.inMinutes > 15) {
-      isVitalsStale.value = true;
-      if (diff.inHours >= 1) {
-        vitalsStatusMessage.value = "Stale • ${diff.inHours}h ago";
-      } else {
-        vitalsStatusMessage.value = "Stale • ${diff.inMinutes}m ago";
-      }
-    } else {
-      isVitalsStale.value = false;
-      vitalsStatusMessage.value = "Live";
-    }
+    final evaluated =
+        CaregiverVitalsController.evaluateFreshness(lastVitalsUpdate.value, DateTime.now());
+    isVitalsStale.value = evaluated.isStale;
+    vitalsStatusMessage.value = evaluated.message;
   }
 
 
@@ -1007,21 +1166,21 @@ class CaregiverDashboardController extends GetxController {
   // SUBSCRIBE REALTIME VITALS
    
   void subscribeToVitalsRealtime() {
-    final expectedRid = receiverId.value;
-    if (expectedRid.isEmpty || isClosed) return;
-    final gen = ++_vitalsGen;
+    final targetRid = receiverId.value;
+    if (targetRid.isEmpty || isClosed) return;
 
-    if (vitalsChannel != null) {
-      try {
-        vitalsChannel!.unsubscribe();
-        supabase.removeChannel(vitalsChannel!);
-      } catch (_) {}
-      vitalsChannel = null;
-    }
+    final gen = ++_vitalsChannelGeneration;
+    _vitalsReconnectTimer?.cancel();
+    _vitalsReconnectTimer = null;
+    _vitalsChannelSubscribed = false;
 
-    vitalsChannel = supabase.channel("vitals_$expectedRid");
+    _removeChannelSafe(vitalsChannel);
+    vitalsChannel = null;
 
-    vitalsChannel!
+    final channel = supabase.channel("vitals_$targetRid");
+    vitalsChannel = channel;
+
+    channel
         .onPostgresChanges(
       event: PostgresChangeEvent.insert,
       schema: "public",
@@ -1029,11 +1188,12 @@ class CaregiverDashboardController extends GetxController {
       filter: PostgresChangeFilter(
         type: PostgresChangeFilterType.eq,
         column: "user_id",
-        value: expectedRid,
+        value: targetRid,
       ),
       callback: (payload) {
-        if (isClosed || gen != _vitalsGen || receiverId.value != expectedRid) return;
+        if (isClosed || gen != _vitalsChannelGeneration || receiverId.value != targetRid) return;
         final row = payload.newRecord;
+        if (row["user_id"]?.toString() != receiverId.value) return;
         final rawVal = row["value"];
 
         switch (row["type"]) {
@@ -1075,10 +1235,24 @@ class CaregiverDashboardController extends GetxController {
         vitalsStatusMessage.value = "Live";
       },
     ).subscribe((status, [error]) {
-      if (isClosed || gen != _vitalsGen) return;
-      if (status == RealtimeSubscribeStatus.channelError ||
-          status == RealtimeSubscribeStatus.timedOut) {
-        debugPrint('⚠️ vitals_$expectedRid status=$status err=$error');
+      if (isClosed || gen != _vitalsChannelGeneration) return;
+      if (status == RealtimeSubscribeStatus.subscribed) {
+        _vitalsChannelSubscribed = true;
+        _vitalsReconnectAttempt = 0;
+      } else if (status == RealtimeSubscribeStatus.channelError ||
+          status == RealtimeSubscribeStatus.timedOut ||
+          status == RealtimeSubscribeStatus.closed) {
+        _vitalsChannelSubscribed = false;
+        AppLogger.warn('CaregiverDashboard', 'vitals_$targetRid status=$status err=$error');
+        _vitalsReconnectTimer?.cancel();
+        _scheduleChannelReconnect(
+          label: 'vitals',
+          attempt: _vitalsReconnectAttempt,
+          onIncrement: () => _vitalsReconnectAttempt++,
+          assignTimer: (t) => _vitalsReconnectTimer = t,
+          isStillValid: () => gen == _vitalsChannelGeneration,
+          resubscribe: subscribeToVitalsRealtime,
+        );
       }
     });
   }
@@ -1105,8 +1279,50 @@ class CaregiverDashboardController extends GetxController {
    
   RxBool isRefreshing = false.obs;
 
-  Future<void> refreshData() async {
+  void _showLocationRefreshFeedback(
+    LocationRefreshOutcome outcome, {
+    DateTime? updatedAt,
+  }) {
+    if (isClosed || Get.context == null) return;
+    final feedback = LocationController.buildRefreshFeedback(
+      outcome,
+      updatedAt: updatedAt,
+    );
+
+    final Color bgColor;
+    final Color fgColor;
+    final IconData icon;
+
+    if (feedback.isError) {
+      bgColor = const Color(0xFFFEF2F2);
+      fgColor = const Color(0xFFB91C1C);
+      icon = Icons.error_outline_rounded;
+    } else if (feedback.isWarning) {
+      bgColor = const Color(0xFFFFF7ED);
+      fgColor = const Color(0xFFB45309);
+      icon = Icons.warning_amber_rounded;
+    } else {
+      bgColor = const Color(0xFFEDF7F4);
+      fgColor = const Color(0xFF216E5D);
+      icon = Icons.check_circle_outline_rounded;
+    }
+
+    AppSnackbar.show(
+      feedback.title,
+      feedback.message,
+      snackPosition: SnackPosition.TOP,
+      borderRadius: 16,
+      backgroundColor: bgColor,
+      colorText: fgColor,
+      icon: Icon(icon, color: fgColor, size: 22),
+      duration: const Duration(seconds: 3),
+    );
+  }
+
+  Future<void> refreshData({bool showFeedback = false}) async {
     if (isRefreshing.value) return;
+
+    LocationRefreshOutcome locationOutcome = LocationRefreshOutcome.error;
 
     try {
       isRefreshing.value = true;
@@ -1115,8 +1331,9 @@ class CaregiverDashboardController extends GetxController {
       final stopwatch = Stopwatch()..start();
 
       // Run independent fetches in parallel (FAST + PRODUCTION READY)
+      final locationFuture = fetchLatestLocation();
       await Future.wait([
-        fetchLatestLocation(),
+        locationFuture,
         fetchLatestVitals(),
         fetchDeviceStatus(),
         fetchReceiverMood(),
@@ -1124,13 +1341,23 @@ class CaregiverDashboardController extends GetxController {
         _refreshTasks(),
         _refreshEvents(),
       ]);
+      locationOutcome = await locationFuture;
 
       stopwatch.stop();
       debugPrint("✅ Dashboard refreshed in ${stopwatch.elapsedMilliseconds}ms");
     } catch (e) {
       debugPrint("❌ Refresh error: $e");
+      locationOutcome = LocationRefreshOutcome.error;
     } finally {
-      isRefreshing.value = false;
+      if (!isClosed) {
+        isRefreshing.value = false;
+      }
+      if (showFeedback) {
+        _showLocationRefreshFeedback(
+          locationOutcome,
+          updatedAt: lastLocationUpdate.value,
+        );
+      }
     }
   }
 
@@ -1228,31 +1455,32 @@ class CaregiverDashboardController extends GetxController {
   }
 
   void subscribeToStepsRealtime() {
-    final expectedRid = receiverId.value;
-    if (expectedRid.isEmpty || isClosed) return;
-    final gen = ++_stepsGen;
+    final targetRid = receiverId.value;
+    if (targetRid.isEmpty || isClosed) return;
 
-    if (stepsChannel != null) {
-      try {
-        stepsChannel!.unsubscribe();
-        supabase.removeChannel(stepsChannel!);
-      } catch (_) {}
-      stepsChannel = null;
-    }
+    final gen = ++_stepsChannelGeneration;
+    _stepsReconnectTimer?.cancel();
+    _stepsReconnectTimer = null;
+    _stepsChannelSubscribed = false;
 
-    stepsChannel = supabase.channel("steps_$expectedRid");
+    _removeChannelSafe(stepsChannel);
+    stepsChannel = null;
 
-    stepsChannel!.onPostgresChanges(
+    final channel = supabase.channel("steps_$targetRid");
+    stepsChannel = channel;
+
+    channel.onPostgresChanges(
       event: PostgresChangeEvent.all,
       schema: "public",
       table: "steps_data",
       filter: PostgresChangeFilter(
         type: PostgresChangeFilterType.eq,
         column: "user_id",
-        value: expectedRid,
+        value: targetRid,
       ),
       callback: (payload) {
-        if (isClosed || gen != _stepsGen || receiverId.value != expectedRid) return;
+        if (isClosed || gen != _stepsChannelGeneration || receiverId.value != targetRid) return;
+        if (payload.newRecord["user_id"]?.toString() != receiverId.value) return;
         final today = DateFormat('yyyy-MM-dd').format(DateTime.now());
         final rowDate = payload.newRecord["date"]?.toString();
         if (rowDate != null && rowDate != today) return;
@@ -1262,137 +1490,327 @@ class CaregiverDashboardController extends GetxController {
         }
       },
     ).subscribe((status, [error]) {
-      if (isClosed || gen != _stepsGen) return;
-      if (status == RealtimeSubscribeStatus.channelError ||
-          status == RealtimeSubscribeStatus.timedOut) {
-        debugPrint('⚠️ steps_$expectedRid status=$status err=$error');
+      if (isClosed || gen != _stepsChannelGeneration) return;
+      if (status == RealtimeSubscribeStatus.subscribed) {
+        _stepsChannelSubscribed = true;
+        _stepsReconnectAttempt = 0;
+      } else if (status == RealtimeSubscribeStatus.channelError ||
+          status == RealtimeSubscribeStatus.timedOut ||
+          status == RealtimeSubscribeStatus.closed) {
+        _stepsChannelSubscribed = false;
+        AppLogger.warn('CaregiverDashboard', 'steps_$targetRid status=$status err=$error');
+        _stepsReconnectTimer?.cancel();
+        _scheduleChannelReconnect(
+          label: 'steps',
+          attempt: _stepsReconnectAttempt,
+          onIncrement: () => _stepsReconnectAttempt++,
+          assignTimer: (t) => _stepsReconnectTimer = t,
+          isStillValid: () => gen == _stepsChannelGeneration,
+          resubscribe: subscribeToStepsRealtime,
+        );
       }
     });
   }
 
 // sos implementation
 
+  /// Formats an SOS `created_at` timestamp into a readable age + local time
+  /// string so caregivers can immediately tell a live alert from an old backlog row.
+  static String? formatSosTimestamp(dynamic rawCreatedAt, DateTime now) {
+    final local = AdaptiveLocationPolicy.parseServerTimestampToLocal(
+      rawCreatedAt?.toString(),
+    );
+    if (local == null) return null;
+    final diff = now.difference(local);
+    final timeStr = DateFormat('h:mm a').format(local);
+    final dateStr = DateFormat('MMM d').format(local);
+    if (diff.inMinutes < 1) return 'Just now • $timeStr';
+    if (diff.inMinutes < 60) return '${diff.inMinutes}m ago • $timeStr';
+    if (diff.inHours < 24) return '${diff.inHours}h ago • $timeStr';
+    return '${diff.inDays}d ago • $dateStr, $timeStr';
+  }
+
+  /// Returns true when an unhandled SOS alert is older than 30 minutes.
+  static bool isSosAlertOld(dynamic rawCreatedAt, DateTime now) {
+    final local = AdaptiveLocationPolicy.parseServerTimestampToLocal(
+      rawCreatedAt?.toString(),
+    );
+    if (local == null) return false;
+    return now.difference(local) > const Duration(minutes: 30);
+  }
+
   Future<Set<String>> _flushPendingHandledSosAlerts() async {
     final pendingIds = await NativeAlarmService.getPendingHandledSosIds();
     if (pendingIds.isEmpty) return const {};
-    final confirmedIds = <String>[];
-    final stillPending = <String>{};
-    for (final alertId in pendingIds) {
-      try {
-        await supabase
-            .from('sos_alerts')
-            .update({'handled': true})
-            .eq('id', alertId);
-        confirmedIds.add(alertId);
-      } catch (e) {
-        debugPrint("⚠️ Flushing pending handled SOS $alertId failed: $e");
-        stillPending.add(alertId);
+
+    final uid = supabase.auth.currentUser?.id;
+    final retryKey = CacheService.userKey(uid, 'sos_ack_retries');
+    Map<String, int> retries = {};
+    try {
+      final cached = CacheService.instance.get<Map<String, dynamic>>(
+        retryKey,
+        fromJson: (j) => Map<String, dynamic>.from(j as Map),
+      );
+      if (cached != null) {
+        cached.data.forEach((k, v) {
+          final parsed = (v as num?)?.toInt();
+          if (parsed != null) retries[k] = parsed;
+        });
       }
+    } catch (_) {}
+
+    final updatedIds = <String>{};
+    try {
+      updatedIds.addAll(
+        await SosRepository(supabase: supabase).markHandledBatch(pendingIds),
+      );
+    } on PostgrestException catch (e) {
+      AppLogger.warn('CaregiverDashboard', 'Batch SOS ack flush failed (${e.code}): ${e.message}');
+      // Treat malformed UUID/cast errors (22P02) as poison pills so retry cap drops them cleanly.
+      if (e.code == '22P02' || e.code == 'PGRST116') {
+        final pruned = computeSosFlushPrune(
+          pendingIds: pendingIds,
+          updatedIds: const {},
+          existingRetries: retries,
+        );
+        if (pruned.toClear.isNotEmpty) {
+          await NativeAlarmService.clearPendingHandledSosIds(pruned.toClear);
+        }
+        try {
+          if (pruned.nextRetries.isEmpty) {
+            await CacheService.instance.remove(retryKey);
+          } else {
+            await CacheService.instance.set(retryKey, pruned.nextRetries);
+          }
+        } catch (_) {}
+        return pruned.nextRetries.keys.toSet();
+      }
+      return pendingIds.toSet();
+    } catch (e) {
+      AppLogger.warn('CaregiverDashboard', 'Batch SOS ack flush error: $e');
+      return pendingIds.toSet();
     }
-    if (confirmedIds.isNotEmpty) {
-      await NativeAlarmService.clearPendingHandledSosIds(confirmedIds);
+
+    final pruned = computeSosFlushPrune(
+      pendingIds: pendingIds,
+      updatedIds: updatedIds,
+      existingRetries: retries,
+    );
+
+    if (pruned.toClear.isNotEmpty) {
+      final dropped = pruned.toClear.where((id) => !updatedIds.contains(id)).toList();
+      if (dropped.isNotEmpty) {
+        AppLogger.warn(
+          'CaregiverDashboard',
+          'Dropping ${dropped.length} poison-pill SOS ack ID(s) after 0 rows/max retries',
+        );
+      }
+      await NativeAlarmService.clearPendingHandledSosIds(pruned.toClear);
     }
-    return stillPending;
+
+    try {
+      if (pruned.nextRetries.isEmpty) {
+        await CacheService.instance.remove(retryKey);
+      } else {
+        await CacheService.instance.set(retryKey, pruned.nextRetries);
+      }
+    } catch (_) {}
+
+    return pruned.nextRetries.keys.toSet();
   }
 
   Future<void> fetchUnhandledSOS() async {
-    final expectedRid = receiverId.value;
-    if (expectedRid.isEmpty) return;
+    final targetIds = <String>{
+      if (receiverId.value.isNotEmpty) receiverId.value,
+      for (final r in linkedReceivers)
+        if (r.id.isNotEmpty) r.id,
+    }.toList();
+    if (targetIds.isEmpty) return;
     try {
       final stillPendingHandled = await _flushPendingHandledSosAlerts();
-      if (isClosed || receiverId.value != expectedRid) return;
-      final row = await supabase
-          .from('sos_alerts')
-          .select()
-          .eq('user_id', expectedRid)
-          .eq('handled', false)
-          .order('created_at', ascending: false)
-          .limit(1)
-          .maybeSingle()
-          .timeout(const Duration(seconds: 15));
+      if (isClosed) return;
+      final rows = await (targetIds.length == 1
+          ? supabase
+              .from('sos_alerts')
+              .select()
+              .eq('user_id', targetIds.first)
+              .eq('handled', false)
+              .order('created_at', ascending: false)
+              .limit(20)
+              .timeout(const Duration(seconds: 15))
+          : supabase
+              .from('sos_alerts')
+              .select()
+              .inFilter('user_id', targetIds)
+              .eq('handled', false)
+              .order('created_at', ascending: false)
+              .limit(20)
+              .timeout(const Duration(seconds: 15)));
+      if (isClosed) return;
 
-      if (isClosed || receiverId.value != expectedRid) return;
+      final remaining = rows
+          .where((row) {
+            final id = row['id']?.toString();
+            if (id == null || id.isEmpty) return false;
+            if (stillPendingHandled.contains(id)) return false;
+            if (_sessionDismissedSosIds.contains(id)) return false;
+            return true;
+          })
+          .toList();
 
-      if (row != null) {
-        final alertId = row['id']?.toString();
-        if (alertId != null && stillPendingHandled.contains(alertId)) {
-          debugPrint("🚨 Skipping locally dismissed SOS $alertId pending offline sync");
-          return;
-        }
-        if (alertId != null && alertId != _activeSosAlertId) {
-          _activeSosAlertId = alertId;
-          unawaited(EmergencyAlertService.trigger());
-          _showSOSDialog(row);
-        }
+      if (remaining.isEmpty) return;
+
+      final newest = remaining.first;
+      final alertId = newest['id']?.toString();
+      if (alertId != null && alertId != _activeSosAlertId) {
+        final allUnhandledIds = remaining
+            .map((r) => r['id']?.toString() ?? '')
+            .where((id) => id.isNotEmpty)
+            .toList();
+        final sosOwnerId = newest['user_id']?.toString();
+        debugPrint(
+          "🚨 Found ${remaining.length} unhandled SOS alert(s) across ${targetIds.length} receiver(s)",
+        );
+        _activeSosAlertId = alertId;
+        _activeSosUserId = sosOwnerId;
+        unawaited(EmergencyAlertService.trigger());
+        _showSOSDialog(
+          newest,
+          unhandledIds: allUnhandledIds,
+        );
       }
     } catch (e) {
       debugPrint("⚠️ fetchUnhandledSOS error: $e");
     }
   }
 
-  Future<void> acknowledgeSOS(String? alertId) async {
+  Future<bool> acknowledgeSOS(String? alertId) async {
     await EmergencyAlertService.stop();
     _activeSosAlertId = null;
-    if (alertId == null || alertId.isEmpty) return;
+    if (alertId == null || alertId.isEmpty) return false;
+    _sessionDismissedSosIds.add(alertId);
     try {
-      await supabase
+      final updated = await supabase
           .from('sos_alerts')
           .update({'handled': true})
           .eq('id', alertId)
+          .select('id')
           .timeout(const Duration(seconds: 15));
+      if (updated.isEmpty) {
+        debugPrint(
+          "⚠️ acknowledgeSOS updated 0 rows for id=$alertId — check RLS UPDATE policy on sos_alerts",
+        );
+        _showSosAckWarning(
+          'Could not mark this SOS alert as handled on the server. Check connection or permissions.',
+        );
+        return false;
+      }
+      debugPrint("✅ Acknowledged SOS alert id=$alertId");
       await NativeAlarmService.clearPendingHandledSosIds([alertId]);
+      return true;
     } catch (e) {
       debugPrint("⚠️ acknowledgeSOS DB update error: $e");
+      _showSosAckWarning(
+        'Could not mark this SOS alert as handled right now.',
+      );
+      return false;
     }
   }
 
-  void _scheduleSosReconnect(int generation) {
-    if (isClosed || generation != _sosGen) return;
-    _sosReconnectTimer?.cancel();
-    _sosReconnectTimer = Timer(const Duration(seconds: 3), () {
-      if (isClosed || generation != _sosGen || receiverId.value.isEmpty) {
-        return;
+  Future<bool> acknowledgeAllSOS(List<String> alertIds) async {
+    await EmergencyAlertService.stop();
+    _activeSosAlertId = null;
+    final cleanIds = alertIds
+        .map((id) => id.trim())
+        .where((id) => id.isNotEmpty)
+        .toSet()
+        .toList();
+    if (cleanIds.isEmpty) return false;
+    _sessionDismissedSosIds.addAll(cleanIds);
+
+    try {
+      final updated = await supabase
+          .from('sos_alerts')
+          .update({'handled': true})
+          .inFilter('id', cleanIds)
+          .select('id')
+          .timeout(const Duration(seconds: 15));
+      if (updated.isEmpty) {
+        debugPrint(
+          "⚠️ acknowledgeAllSOS updated 0 rows for ${cleanIds.length} alert(s) — check RLS UPDATE policy",
+        );
+        _showSosAckWarning(
+          'Could not clear the unhandled SOS alerts on the server.',
+        );
+        return false;
       }
-      debugPrint("🔄 Re-subscribing sos Realtime channel");
-      subscribeToSOS();
-    });
+      debugPrint(
+        "✅ Acknowledged ${updated.length}/${cleanIds.length} SOS alert(s)",
+      );
+      await NativeAlarmService.clearPendingHandledSosIds(
+        updated.map((r) => r['id']?.toString() ?? '').where((id) => id.isNotEmpty).toList(),
+      );
+      return true;
+    } catch (e) {
+      debugPrint("⚠️ acknowledgeAllSOS DB update error: $e");
+      _showSosAckWarning(
+        'Could not clear all unhandled SOS alerts right now.',
+      );
+      return false;
+    }
+  }
+
+  void _showSosAckWarning(String message) {
+    if (isClosed || Get.context == null) return;
+    AppSnackbar.show(
+      'SOS Dismissed Locally',
+      message,
+      snackPosition: SnackPosition.TOP,
+      borderRadius: 16,
+      backgroundColor: const Color(0xFFFFF7ED),
+      colorText: const Color(0xFFB45309),
+      icon: const Icon(
+        Icons.warning_amber_rounded,
+        color: Color(0xFFB45309),
+        size: 22,
+      ),
+      duration: const Duration(seconds: 4),
+    );
   }
 
   void subscribeToSOS() {
-    final expectedRid = receiverId.value;
-    if (expectedRid.isEmpty || isClosed) {
+    final targetRid = receiverId.value;
+    if (targetRid.isEmpty || isClosed) {
       debugPrint("🚨 SOS subscribe skipped: receiverId empty");
       return;
     }
-    final gen = ++_sosGen;
+
+    final gen = ++_sosChannelGeneration;
     _sosReconnectTimer?.cancel();
     _sosReconnectTimer = null;
     _sosChannelSubscribed = false;
 
-    debugPrint("🚨 Subscribing to SOS for receiver $expectedRid");
+    debugPrint("🚨 Subscribing to SOS for receiver $targetRid");
 
-    if (sosChannel != null) {
-      try {
-        sosChannel!.unsubscribe();
-        supabase.removeChannel(sosChannel!);
-      } catch (_) {}
-      sosChannel = null;
-    }
+    _removeChannelSafe(sosChannel);
+    sosChannel = null;
 
-    sosChannel = supabase.channel('sos_$expectedRid');
+    final channel = supabase.channel('sos_$targetRid');
+    sosChannel = channel;
 
-    sosChannel!
+    channel
         .onPostgresChanges(
           event: PostgresChangeEvent.insert,
           schema: 'public',
           table: 'sos_alerts',
           filter: PostgresChangeFilter(
             column: 'user_id',
-            value: expectedRid,
+            value: targetRid,
             type: PostgresChangeFilterType.eq,
           ),
           callback: (payload) {
-            if (isClosed || gen != _sosGen || receiverId.value != expectedRid) return;
+            if (isClosed || gen != _sosChannelGeneration || receiverId.value != targetRid) return;
+            if (payload.newRecord['user_id']?.toString() != receiverId.value) return;
             debugPrint("🚨 SOS PAYLOAD RECEIVED: ${payload.newRecord}");
             final alertId = payload.newRecord['id']?.toString();
             if (alertId != null && alertId == _activeSosAlertId) {
@@ -1400,6 +1818,7 @@ class CaregiverDashboardController extends GetxController {
               return;
             }
             _activeSosAlertId = alertId;
+            _activeSosUserId = payload.newRecord['user_id']?.toString() ?? receiverId.value;
             unawaited(EmergencyAlertService.trigger());
             _showSOSDialog(payload.newRecord);
           },
@@ -1410,11 +1829,12 @@ class CaregiverDashboardController extends GetxController {
           table: 'sos_alerts',
           filter: PostgresChangeFilter(
             column: 'user_id',
-            value: expectedRid,
+            value: targetRid,
             type: PostgresChangeFilterType.eq,
           ),
           callback: (payload) {
-            if (isClosed || gen != _sosGen || receiverId.value != expectedRid) return;
+            if (isClosed || gen != _sosChannelGeneration || receiverId.value != targetRid) return;
+            if (payload.newRecord['user_id']?.toString() != receiverId.value) return;
             final handled = payload.newRecord['handled'] == true;
             final updatedId = payload.newRecord['id']?.toString();
             if (handled && updatedId == _activeSosAlertId) {
@@ -1424,22 +1844,34 @@ class CaregiverDashboardController extends GetxController {
           },
         )
         .subscribe((status, [error]) {
-          if (isClosed || gen != _sosGen) return;
+          if (isClosed || gen != _sosChannelGeneration) return;
           if (status == RealtimeSubscribeStatus.subscribed) {
             _sosChannelSubscribed = true;
+            _sosReconnectAttempt = 0;
+            debugPrint("✅ SOS channel subscribed");
           } else if (status == RealtimeSubscribeStatus.channelError ||
               status == RealtimeSubscribeStatus.timedOut ||
               status == RealtimeSubscribeStatus.closed) {
             _sosChannelSubscribed = false;
-            debugPrint('⚠️ sos_$expectedRid status=$status err=$error');
-            _scheduleSosReconnect(gen);
+            AppLogger.warn('CaregiverDashboard', 'sos_$targetRid status=$status err=$error');
+            _sosReconnectTimer?.cancel();
+            _scheduleChannelReconnect(
+              label: 'sos',
+              attempt: _sosReconnectAttempt,
+              onIncrement: () => _sosReconnectAttempt++,
+              assignTimer: (t) => _sosReconnectTimer = t,
+              isStillValid: () => gen == _sosChannelGeneration,
+              resubscribe: subscribeToSOS,
+            );
           }
         });
-
-    debugPrint("✅ SOS channel subscribed");
   }
 
-  void _showSOSDialog(Map<String, dynamic> sos, {bool isFall = false}) {
+  void _showSOSDialog(
+    Map<String, dynamic> sos, {
+    bool isFall = false,
+    List<String> unhandledIds = const [],
+  }) {
     if (Get.context == null) {
       debugPrint("⚠️ Emergency dialog skipped: no context (stopping audio so it isn't stuck)");
       unawaited(EmergencyAlertService.stop());
@@ -1452,7 +1884,20 @@ class CaregiverDashboardController extends GetxController {
     }
 
     final alertId = sos['id']?.toString();
+    final sosOwnerId = sos['user_id']?.toString();
+    String? ownerLabel;
+    if (sosOwnerId != null && sosOwnerId.isNotEmpty) {
+      final match = linkedReceivers.firstWhereOrNull((r) => r.id == sosOwnerId);
+      final rawName = match?.fullName?.trim();
+      if (rawName != null && rawName.isNotEmpty) {
+        ownerLabel = rawName;
+      }
+    }
     final message = sos['message']?.toString().trim();
+    final now = DateTime.now();
+    final timeLabel = isFall ? null : formatSosTimestamp(sos['created_at'], now);
+    final isOldAlert = !isFall && isSosAlertOld(sos['created_at'], now);
+    final extraCount = unhandledIds.length > 1 ? unhandledIds.length - 1 : 0;
 
     Get.dialog(
       Builder(
@@ -1469,15 +1914,60 @@ class CaregiverDashboardController extends GetxController {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                const Icon(Icons.warning_amber_rounded, size: 48, color: Colors.red),
+                Icon(
+                  Icons.warning_amber_rounded,
+                  size: 48,
+                  color: isOldAlert ? const Color(0xFFD97706) : Colors.red,
+                ),
                 const SizedBox(height: 12),
                 Text(
-                  isFall ? "Fall Detected!" : "Emergency Alert",
+                  isFall
+                      ? "Fall Detected!"
+                      : (isOldAlert ? "Past Emergency Alert" : "Emergency Alert"),
                   style: GoogleFonts.nunito(
                     fontSize: 20,
                     fontWeight: FontWeight.w900,
                   ),
                 ),
+                if (ownerLabel != null) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    ownerLabel,
+                    textAlign: TextAlign.center,
+                    style: GoogleFonts.nunito(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w800,
+                      color: isOldAlert ? const Color(0xFFB45309) : Colors.red.shade700,
+                    ),
+                  ),
+                ],
+                if (timeLabel != null) ...[
+                  const SizedBox(height: 6),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: isOldAlert
+                          ? const Color(0xFFFFF7ED)
+                          : const Color(0xFFFEF2F2),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: isOldAlert
+                            ? const Color(0xFFFCD34D)
+                            : const Color(0xFFFECACA),
+                      ),
+                    ),
+                    child: Text(
+                      timeLabel,
+                      style: GoogleFonts.manrope(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                        color: isOldAlert
+                            ? const Color(0xFFB45309)
+                            : const Color(0xFFB91C1C),
+                      ),
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 8),
                 Text(
                   (message != null && message.isNotEmpty)
@@ -1488,6 +1978,18 @@ class CaregiverDashboardController extends GetxController {
                   textAlign: TextAlign.center,
                   style: GoogleFonts.nunito(),
                 ),
+                if (extraCount > 0) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    "+ $extraCount older unhandled ${extraCount == 1 ? 'alert' : 'alerts'}",
+                    textAlign: TextAlign.center,
+                    style: GoogleFonts.nunito(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
+                      color: const Color(0xFF6B7280),
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 16),
                 Row(
                   children: [
@@ -1543,6 +2045,25 @@ class CaregiverDashboardController extends GetxController {
                     ),
                   ],
                 ),
+                if (extraCount > 0 && !isFall) ...[
+                  const SizedBox(height: 8),
+                  SizedBox(
+                    width: double.infinity,
+                    child: TextButton(
+                      onPressed: () {
+                        unawaited(acknowledgeAllSOS(unhandledIds));
+                        Navigator.of(dialogContext).pop();
+                      },
+                      child: Text(
+                        "Dismiss All ${unhandledIds.length} Alerts",
+                        style: GoogleFonts.nunito(
+                          fontWeight: FontWeight.w700,
+                          color: const Color(0xFFB45309),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
               ],
             ),
           ),

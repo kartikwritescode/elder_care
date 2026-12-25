@@ -75,22 +75,31 @@ android {
             val isBundleReleaseRequested = gradle.startParameter.taskNames.any {
                 it.contains("bundleRelease", ignoreCase = true)
             }
+            val isReleaseTaskRequested = gradle.startParameter.taskNames.any {
+                it.contains("release", ignoreCase = true)
+            }
             val requireReleaseSigning =
                 isBundleReleaseRequested ||
                     project.findProperty("requireReleaseSigning")?.toString()?.toBoolean() == true ||
                     System.getenv("CI")?.equals("true", ignoreCase = true) == true
+            val allowDebugSigning =
+                !requireReleaseSigning &&
+                    project.findProperty("allowDebugSigning")?.toString()?.toBoolean() == true
             signingConfig = if (hasReleaseSigning) {
                 signingConfigs.getByName("release")
-            } else if (requireReleaseSigning) {
-                throw GradleException(
-                    "Release signing credentials required (android/key.properties or KEYSTORE_* env vars)."
-                )
-            } else {
+            } else if (allowDebugSigning) {
                 logger.warn(
-                    "Release signing credentials not found (android/key.properties or KEYSTORE_* env vars). " +
-                        "Falling back to debug signing config for local build."
+                    "WARNING: allowDebugSigning=true passed — using debug signing config for LOCAL testing only."
                 )
                 signingConfigs.getByName("debug")
+            } else if (isReleaseTaskRequested) {
+                throw GradleException(
+                    "Release signing credentials required (android/key.properties or KEYSTORE_* env vars). " +
+                        "Pass -PallowDebugSigning=true only for local throwaway builds."
+                )
+            } else {
+                // Allow debug/unit-test/lint tasks to configure without release signing credentials.
+                null
             }
             isMinifyEnabled = true
             isShrinkResources = true

@@ -241,7 +241,8 @@ object AlarmScheduler {
         val arr = parseJsonArraySafe(readAlarmsJson(context))
         for (i in 0 until arr.length()) {
             val item = arr.optJSONObject(i) ?: continue
-            if (item.optString("id") == alarmId) {
+            val itemId = item.optString("id")
+            if (itemId == alarmId || rootAlarmId(itemId) == rootId) {
                 val storedVersion = item.optLong("updatedAtMs", 0L)
                 if (storedVersion > incomingUpdatedAtMs) {
                     Log.d(TAG, "Ignoring stale command for $alarmId ($incomingUpdatedAtMs < stored $storedVersion)")
@@ -390,7 +391,7 @@ object AlarmScheduler {
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !alarmManager.canScheduleExactAlarms()) {
-            Log.w(TAG, "Exact alarm permission not granted; will fall back to inexact allow-while-idle.")
+            Log.w(TAG, "Exact alarm permission not granted; falling back to inexact allow-while-idle (accuracy reduced).")
             if (context is android.app.Activity) {
                 try {
                     val intent = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
@@ -491,13 +492,32 @@ object AlarmScheduler {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        AlarmManagerCompat.setAndAllowWhileIdle(
-            alarmManager,
-            AlarmManager.RTC_WAKEUP,
-            triggerTime,
-            pendingIntent
-        )
-        Log.d(TAG, "Advance notification scheduled for $alarmId at $triggerTime")
+        val canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || alarmManager.canScheduleExactAlarms()
+        if (canExact) {
+            try {
+                AlarmManagerCompat.setExactAndAllowWhileIdle(
+                    alarmManager,
+                    AlarmManager.RTC_WAKEUP,
+                    triggerTime,
+                    pendingIntent
+                )
+            } catch (_: SecurityException) {
+                AlarmManagerCompat.setAndAllowWhileIdle(
+                    alarmManager,
+                    AlarmManager.RTC_WAKEUP,
+                    triggerTime,
+                    pendingIntent
+                )
+            }
+        } else {
+            AlarmManagerCompat.setAndAllowWhileIdle(
+                alarmManager,
+                AlarmManager.RTC_WAKEUP,
+                triggerTime,
+                pendingIntent
+            )
+        }
+        Log.d(TAG, "Advance notification scheduled for $alarmId at $triggerTime (exact=$canExact)")
     }
 
     @JvmStatic
@@ -593,7 +613,11 @@ object AlarmScheduler {
      * server [snapshot] (used on login, resume, reconnect, Force Stop recovery, and `sync_schedules`).
      */
     @JvmStatic
-    fun syncSnapshot(context: Context, snapshot: List<AlarmScheduleRecord>): Map<String, Int> {
+    fun syncSnapshot(
+        context: Context,
+        snapshot: List<AlarmScheduleRecord>,
+        preserveExistingEvents: Boolean = false
+    ): Map<String, Int> {
         val incomingRootIds = snapshot.map { rootAlarmId(it.id) }.toSet()
         val existingArr = parseJsonArraySafe(readAlarmsJson(context))
         var removed = 0
@@ -605,6 +629,10 @@ object AlarmScheduler {
             val existingId = existing.optString("id")
             if (existingId.isBlank()) continue
             val root = rootAlarmId(existingId)
+            // Never wipe local event_* alarms when a partial sync failed to fetch /events.
+            if (preserveExistingEvents && root.startsWith("event_")) {
+                continue
+            }
             if (root !in incomingRootIds) {
                 cancel(context, existingId)
                 removed++
@@ -768,8 +796,9 @@ object AlarmScheduler {
                 localHour = record.localHour,
                 localMinute = record.localMinute
             )
-            if (nextTime <= now) {
-                Log.w(TAG, "No valid next occurrence for repeating alarm $alarmId ($repeatType)")
+            if (nextTime <= 0L || nextTime <= now) {
+                Log.w(TAG, "No valid next occurrence for repeating alarm $alarmId ($repeatType); removing invalid entry")
+                removeAlarm(context, alarmId)
                 return
             }
 
@@ -792,9 +821,10 @@ object AlarmScheduler {
      * timezone change, or exact-alarm permission change. Fault-isolated per alarm entry.
      */
     @JvmStatic
-    fun rescheduleAll(context: Context) {
+    @JvmOverloads
+    fun rescheduleAll(context: Context, isTimezoneChange: Boolean = false) {
         val alarmsArray = parseJsonArraySafe(readAlarmsJson(context))
-        Log.d(TAG, "Rescheduling ${alarmsArray.length()} alarm(s) after system event")
+        Log.d(TAG, "Rescheduling ${alarmsArray.length()} alarm(s) (tzChange=$isTimezoneChange)")
 
         val now = System.currentTimeMillis()
         val currentTz = TimeZone.getDefault()
@@ -826,6 +856,32 @@ object AlarmScheduler {
                 }
 
                 if (triggerTime < now - PAST_GRACE_MS) {
+                    // On timezone travel (TIMEZONE_CHANGED), re-anchor repeating alarms
+                    // to the new timezone WITHOUT emitting false "missed" dose alerts!
+                    if (isTimezoneChange && record.repeatType in setOf("daily", "weekly", "custom")) {
+                        val nextInNewTz = calculateNextOccurrence(
+                            lastTime = triggerTime,
+                            repeatType = record.repeatType,
+                            repeatDays = JSONArray(record.repeatDays),
+                            nowMillis = now,
+                            timeZone = currentTz,
+                            localHour = record.localHour,
+                            localMinute = record.localMinute
+                        )
+                        if (nextInNewTz > now) {
+                            scheduleRecord(
+                                context,
+                                record.copy(
+                                    triggerTime = nextInNewTz,
+                                    scheduledForMs = nextInNewTz,
+                                    timezoneId = currentTz.id
+                                ),
+                                skipIfPast = false
+                            )
+                        }
+                        continue
+                    }
+
                     val isOneShot = record.repeatType == "none" ||
                         isSnoozeId(record.id) ||
                         (record.repeatType == "tomorrow" && (record.remainingOccurrences ?: 0) <= 0)
@@ -877,6 +933,17 @@ object AlarmScheduler {
                                 skipIfPast = false
                             )
                         } else {
+                            // Both Day 1 and Day 2 expired during downtime -> record Day 1 and Day 2.
+                            enqueueDoseEvent(
+                                context = context,
+                                alarmId = record.id,
+                                rootTaskId = rootAlarmId(record.id),
+                                title = record.title,
+                                scheduledForMs = record.triggerTime,
+                                action = "missed",
+                                actedAtMs = now,
+                                snoozeCount = 0
+                            )
                             enqueueDoseEvent(
                                 context = context,
                                 alarmId = record.id,
@@ -1088,18 +1155,32 @@ object AlarmScheduler {
         return event
     }
 
-    private fun drainDpsOutboxInto(context: Context, target: JSONArray) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
-        try {
+    private fun drainDpsOutboxInto(context: Context, target: JSONArray): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
+        return try {
             val dps = dpsPrefs(context)
-            val raw = dps.getString(KEY_DOSE_OUTBOX, null) ?: return
+            val raw = dps.getString(KEY_DOSE_OUTBOX, null) ?: return false
             val dpsArr = parseJsonArraySafe(raw)
-            if (dpsArr.length() == 0) return
+            if (dpsArr.length() == 0) return false
+            val existingIds = mutableSetOf<String>()
+            for (i in 0 until target.length()) {
+                val eid = target.optJSONObject(i)?.optString("client_event_id").orEmpty()
+                if (eid.isNotBlank()) existingIds.add(eid)
+            }
+            var added = false
             for (i in 0 until dpsArr.length()) {
-                dpsArr.optJSONObject(i)?.let { target.put(it) }
+                val obj = dpsArr.optJSONObject(i) ?: continue
+                val eid = obj.optString("client_event_id")
+                if (eid.isBlank() || existingIds.add(eid)) {
+                    target.put(obj)
+                    added = true
+                }
             }
             dps.edit().remove(KEY_DOSE_OUTBOX).commit()
-        } catch (_: Exception) {}
+            added
+        } catch (_: Exception) {
+            false
+        }
     }
 
     @JvmStatic
@@ -1110,8 +1191,66 @@ object AlarmScheduler {
             }
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val arr = parseJsonArraySafe(prefs.getString(KEY_DOSE_OUTBOX, "[]"))
-            drainDpsOutboxInto(context, arr)
+            val drained = drainDpsOutboxInto(context, arr)
+            if (drained) {
+                // Persist into CE prefs so a Flutter crash cannot lose drained DPS events.
+                prefs.edit().putString(KEY_DOSE_OUTBOX, trimOutbox(arr).toString()).commit()
+            }
             return arr
+        }
+    }
+
+    @JvmStatic
+    fun updateDoseOutboxItem(
+        context: Context,
+        clientEventId: String,
+        rpcConfirmed: Boolean,
+        fcmPending: Boolean,
+        retryCount: Int
+    ) {
+        if (clientEventId.isBlank() || !isUserUnlocked(context)) return
+        synchronized(outboxLock) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val arr = parseJsonArraySafe(prefs.getString(KEY_DOSE_OUTBOX, "[]"))
+            var changed = false
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                if (item.optString("client_event_id") == clientEventId) {
+                    item.put("rpc_confirmed", rpcConfirmed)
+                    item.put("fcm_pending", fcmPending)
+                    item.put("retry_count", retryCount)
+                    changed = true
+                    break
+                }
+            }
+            if (changed) {
+                prefs.edit().putString(KEY_DOSE_OUTBOX, arr.toString()).commit()
+            }
+        }
+    }
+
+    @JvmStatic
+    fun getPendingTakenAlarmIds(context: Context): List<String> {
+        if (!isUserUnlocked(context)) return emptyList()
+        synchronized(outboxLock) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            return prefs.getStringSet(KEY_PENDING_TAKEN_IDS, emptySet())
+                ?.toList()
+                ?: emptyList()
+        }
+    }
+
+    @JvmStatic
+    fun clearPendingTakenAlarmIds(context: Context, idsToClear: Set<String>) {
+        if (idsToClear.isEmpty() || !isUserUnlocked(context)) return
+        synchronized(outboxLock) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val existing = prefs.getStringSet(KEY_PENDING_TAKEN_IDS, emptySet())
+                ?.toMutableSet()
+                ?: mutableSetOf()
+            if (existing.removeAll(idsToClear)) {
+                prefs.edit().putStringSet(KEY_PENDING_TAKEN_IDS, existing).commit()
+            }
         }
     }
 
@@ -1282,10 +1421,19 @@ object AlarmScheduler {
                 .putString(KEY_DOSE_OUTBOX, kept.toString())
                 .putString(KEY_OUTBOX_IN_FLIGHT, inFlightObj.toString())
                 .commit()
-            if (clearedRoots.isNotEmpty()) {
+            val stillPendingRoots = mutableSetOf<String>()
+            for (i in 0 until kept.length()) {
+                val item = kept.optJSONObject(i) ?: continue
+                if (item.optString("action") == "taken") {
+                    stillPendingRoots.add(item.optString("root_task_id"))
+                }
+            }
+            // Clear a root from legacy pending_taken_ids ONLY when no sibling occurrence remains pending.
+            val safeToClear = clearedRoots - stillPendingRoots
+            if (safeToClear.isNotEmpty()) {
                 val remainingTaken = prefs.getStringSet(KEY_PENDING_TAKEN_IDS, emptySet())
                     ?.toMutableSet() ?: mutableSetOf()
-                remainingTaken.removeAll(clearedRoots)
+                remainingTaken.removeAll(safeToClear)
                 prefs.edit().putStringSet(KEY_PENDING_TAKEN_IDS, remainingTaken).commit()
             }
         }

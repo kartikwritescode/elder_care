@@ -16,7 +16,11 @@ class AlarmReceiver : BroadcastReceiver() {
         try {
             val action = intent.action
             if (action == ACTION_MARK_TAKEN) {
-                handleMarkTakenAction(context, intent)
+                finishInCallback = handleMarkTakenAction(context, intent, pendingResult)
+                return
+            }
+            if (action == ACTION_DISMISS_MED) {
+                finishInCallback = handleDismissMedAction(context, intent, pendingResult)
                 return
             }
             if (action == ACTION_DISMISS_SOS) {
@@ -98,7 +102,7 @@ class AlarmReceiver : BroadcastReceiver() {
         val alarmId = intent.getStringExtra("alarm_id")?.trim()?.takeIf { it.isNotEmpty() } ?: "SOS"
         val sosAlertId = intent.getStringExtra("sos_alert_id")?.trim()?.takeIf { it.isNotEmpty() }
 
-        Log.i("AlarmReceiver", "SOS DISMISS tapped (alarmId=$alarmId, sosAlertId=$sosAlertId)")
+        Log.i("AlarmReceiver", "SOS DISMISS tapped (alarmId=$alarmId)")
 
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         nm?.cancel(AlarmScheduler.requestCodeFor("alarm_service_notif", alarmId))
@@ -114,38 +118,96 @@ class AlarmReceiver : BroadcastReceiver() {
         } catch (_: Exception) {}
 
         if (sosAlertId != null) {
-            // Queue locally first so offline dismisses never re-trigger on app reopen,
-            // then PATCH handled=true in background while keeping receiver alive via goAsync.
             AlarmScheduler.addPendingHandledSosId(context, sosAlertId)
-            AlarmSyncHelper.markSosAlertHandledAsync(context, sosAlertId) {
-                try {
-                    pendingResult.finish()
-                } catch (_: Exception) {}
+            val finished = java.util.concurrent.atomic.AtomicBoolean(false)
+            val finishOnce = {
+                if (finished.compareAndSet(false, true)) {
+                    try { pendingResult.finish() } catch (_: Exception) {}
+                }
             }
+            AlarmSyncHelper.markSosAlertHandledAsync(context, sosAlertId) { finishOnce() }
             return true
         }
         return false
     }
 
-    private fun handleMarkTakenAction(context: Context, intent: Intent) {
-        val alarmId = intent.getStringExtra("alarm_id") ?: return
+    private fun handleDismissMedAction(
+        context: Context,
+        intent: Intent,
+        pendingResult: PendingResult
+    ): Boolean {
+        val alarmId = intent.getStringExtra("alarm_id") ?: return false
         val rootTaskId = intent.getStringExtra("root_task_id") ?: AlarmScheduler.rootAlarmId(alarmId)
         val title = intent.getStringExtra("alarm_title") ?: "Task Reminder"
         val scheduledForMs = intent.getLongExtra("scheduled_for_ms", System.currentTimeMillis())
         val snoozeCount = intent.getIntExtra("snooze_count", 0)
 
         AlarmScheduler.cancelSnoozesOnly(context, rootTaskId)
-        AlarmScheduler.enqueueDoseEvent(
-            context = context,
-            alarmId = alarmId,
-            rootTaskId = rootTaskId,
-            title = title,
-            scheduledForMs = scheduledForMs,
-            action = "taken",
-            actedAtMs = System.currentTimeMillis(),
-            snoozeCount = snoozeCount
-        )
-        AlarmSyncHelper.flushOutboxAsync(context)
+        val shouldLog = rootTaskId != "unknown" &&
+            !AlarmScheduler.wasOccurrenceActed(context, rootTaskId, scheduledForMs)
+        if (shouldLog) {
+            AlarmScheduler.enqueueDoseEvent(
+                context = context,
+                alarmId = alarmId,
+                rootTaskId = rootTaskId,
+                title = title,
+                scheduledForMs = scheduledForMs,
+                action = "dismissed",
+                actedAtMs = System.currentTimeMillis(),
+                snoozeCount = snoozeCount
+            )
+        }
+
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        nm?.cancel(AlarmScheduler.requestCodeFor("alarm_service_notif", alarmId))
+        nm?.cancel(AlarmScheduler.requestCodeFor("missed_notif", rootTaskId))
+
+        val stopService = Intent(context, AlarmService::class.java).apply {
+            action = AlarmService.ACTION_STOP_ALARM
+            putExtra("alarm_id", alarmId)
+        }
+        try {
+            context.startService(stopService)
+        } catch (_: Exception) {}
+
+        if (shouldLog) {
+            val finished = java.util.concurrent.atomic.AtomicBoolean(false)
+            val finishOnce = {
+                if (finished.compareAndSet(false, true)) {
+                    try { pendingResult.finish() } catch (_: Exception) {}
+                }
+            }
+            AlarmSyncHelper.flushOutboxAsync(context) { finishOnce() }
+            return true
+        }
+        return false
+    }
+
+    private fun handleMarkTakenAction(
+        context: Context,
+        intent: Intent,
+        pendingResult: PendingResult
+    ): Boolean {
+        val alarmId = intent.getStringExtra("alarm_id") ?: return false
+        val rootTaskId = intent.getStringExtra("root_task_id") ?: AlarmScheduler.rootAlarmId(alarmId)
+        val title = intent.getStringExtra("alarm_title") ?: "Task Reminder"
+        val scheduledForMs = intent.getLongExtra("scheduled_for_ms", System.currentTimeMillis())
+        val snoozeCount = intent.getIntExtra("snooze_count", 0)
+
+        AlarmScheduler.cancelSnoozesOnly(context, rootTaskId)
+        val shouldLog = !AlarmScheduler.wasOccurrenceActed(context, rootTaskId, scheduledForMs)
+        if (shouldLog) {
+            AlarmScheduler.enqueueDoseEvent(
+                context = context,
+                alarmId = alarmId,
+                rootTaskId = rootTaskId,
+                title = title,
+                scheduledForMs = scheduledForMs,
+                action = "taken",
+                actedAtMs = System.currentTimeMillis(),
+                snoozeCount = snoozeCount
+            )
+        }
 
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         nm?.cancel(AlarmScheduler.requestCodeFor("missed_notif", rootTaskId))
@@ -157,6 +219,18 @@ class AlarmReceiver : BroadcastReceiver() {
         try {
             context.startService(stopService)
         } catch (_: Exception) {}
+
+        if (shouldLog) {
+            val finished = java.util.concurrent.atomic.AtomicBoolean(false)
+            val finishOnce = {
+                if (finished.compareAndSet(false, true)) {
+                    try { pendingResult.finish() } catch (_: Exception) {}
+                }
+            }
+            AlarmSyncHelper.flushOutboxAsync(context) { finishOnce() }
+            return true
+        }
+        return false
     }
 
     private fun startAlarmService(
@@ -213,6 +287,7 @@ class AlarmReceiver : BroadcastReceiver() {
                 .setFullScreenIntent(pi, true)
                 .setOngoing(true)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            MyFirebaseMessagingService.ensureNotificationChannels(context)
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             nm.notify(AlarmScheduler.requestCodeFor("fallback_alarm_notif", alarmId), builder.build())
         }
@@ -239,6 +314,7 @@ class AlarmReceiver : BroadcastReceiver() {
             .setAutoCancel(true)
             .setContentIntent(pendingIntent)
 
+        MyFirebaseMessagingService.ensureNotificationChannels(context)
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         manager.notify(AlarmScheduler.requestCodeFor("advance_notif", alarmId), builder.build())
     }
@@ -246,6 +322,7 @@ class AlarmReceiver : BroadcastReceiver() {
     companion object {
         const val ALARM_CHANNEL = "alarm_channel_v2"
         const val ACTION_MARK_TAKEN = "com.eldercare.app.ACTION_MARK_TAKEN"
+        const val ACTION_DISMISS_MED = "com.eldercare.app.ACTION_DISMISS_MED"
         const val ACTION_DISMISS_SOS = "com.eldercare.app.ACTION_DISMISS_SOS"
     }
 }

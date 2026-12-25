@@ -17,6 +17,7 @@ import '../../auth/controllers/auth_controller.dart';
 import '../../caregiver/controllers/care_link_controller.dart';
 import '../../caregiver/controllers/caregiver_dashboard_controller.dart';
 import '../../caregiver/controllers/location_controller.dart';
+import '../../chat/controllers/chat_controller.dart';
 import '../../chat/views/direct_chat.dart';
 
 class LinkedUsersController extends GetxController {
@@ -515,7 +516,7 @@ class LinkedUsersController extends GetxController {
         return;
       }
 
-      // Tear down ONLY the unlinked user's realtime stream / location controller.
+      // Tear down ONLY the unlinked user's realtime stream, controllers, and caches.
       if (currentUser.role == "caregiver") {
         if (Get.isRegistered<LocationController>(tag: user.id)) {
           Get.delete<LocationController>(tag: user.id, force: true);
@@ -527,6 +528,18 @@ class LinkedUsersController extends GetxController {
         await CacheService.instance.remove(
           CacheService.userKey(currentUser.id, 'direct_chat_info'),
         );
+        await CacheService.instance.clearUserCache(user.id);
+        for (final cid in List<String>.from(ChatController.activeChatIds)) {
+          if (Get.isRegistered<ChatController>(tag: cid)) {
+            final cc = Get.find<ChatController>(tag: cid);
+            if (cc.partnerId == user.id) {
+              cc.unsubscribeRealtime();
+              await cc.clearFailedMessagesCache();
+              Get.delete<ChatController>(tag: cid, force: true);
+              ChatController.activeChatIds.remove(cid);
+            }
+          }
+        }
       }
 
       // Invalidate stale link caches and refresh linked list.

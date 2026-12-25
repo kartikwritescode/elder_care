@@ -1,5 +1,5 @@
-import 'package:flutter/foundation.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'app_logger.dart';
 import 'cache_service.dart';
 
 /// Persists and audits the elder's informed consent for sharing & tracking
@@ -79,6 +79,65 @@ class ConsentService {
     }
   }
 
+  /// Hydrates local consent and sharing-paused flags from `public.user_consents`
+  /// (for reinstalls or new devices). Falls back gracefully to local cache when offline.
+  static Future<void> hydrateFromRemote(String userId) async {
+    if (userId.isEmpty) return;
+    try {
+      final rows = await Supabase.instance.client
+          .from('user_consents')
+          .select('purpose, notice_version, granted, recorded_at')
+          .eq('user_id', userId)
+          .inFilter('purpose', const [
+            'location_and_care_sharing',
+            'sharing_paused',
+            'sharing_resumed',
+          ])
+          .order('recorded_at', ascending: false)
+          .limit(20)
+          .timeout(const Duration(seconds: 8));
+
+      final list = (rows as List)
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList();
+      if (list.isEmpty) return;
+
+      Map<String, dynamic>? latestConsent;
+      Map<String, dynamic>? latestPauseEvent;
+      for (final row in list) {
+        final purpose = row['purpose']?.toString();
+        if (purpose == 'location_and_care_sharing' && latestConsent == null) {
+          latestConsent = row;
+        } else if ((purpose == 'sharing_paused' || purpose == 'sharing_resumed') &&
+            latestPauseEvent == null) {
+          latestPauseEvent = row;
+        }
+      }
+
+      if (latestConsent != null) {
+        await CacheService.instance.set(_consentKey(userId), {
+          'granted': latestConsent['granted'] == true,
+          'purpose': 'location_and_care_sharing',
+          'notice_version': latestConsent['notice_version']?.toString() ?? '',
+          'recorded_at': latestConsent['recorded_at']?.toString() ?? '',
+        });
+      }
+      if (latestPauseEvent != null) {
+        final paused = latestPauseEvent['purpose'] == 'sharing_paused';
+        await CacheService.instance.set(_pausedKey(userId), {
+          'paused': paused,
+          'updated_at': latestPauseEvent['recorded_at']?.toString() ?? '',
+        });
+      }
+    } catch (e) {
+      AppLogger.warn(
+        'ConsentService',
+        'hydrateFromRemote failed (keeping local cache): ${e.runtimeType}',
+      );
+    }
+  }
+
   static Future<void> _syncRemoteAudit({
     required String userId,
     required String purpose,
@@ -96,11 +155,13 @@ class ConsentService {
       await flushPendingAudits(userId);
       await Supabase.instance.client.from('user_consents').insert(entry);
     } catch (e) {
-      // Queue locally so offline consent/pause audit events sync later.
+      // Queue locally so offline consent/pause audit events sync later, and log
+      // so production audit-trail failures remain visible (migration 20261221030000).
       await _enqueuePendingAudit(userId, entry);
-      if (kDebugMode) {
-        debugPrint('[ConsentService] remote audit queued (${e.runtimeType})');
-      }
+      AppLogger.warn(
+        'ConsentService',
+        'remote audit insert failed for purpose=$purpose (queued locally): ${e.runtimeType}',
+      );
     }
   }
 

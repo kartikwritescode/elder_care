@@ -2,6 +2,16 @@ import 'package:flutter/foundation.dart';
 
 @immutable
 class TaskModel {
+  static const int maxTitleLength = 200;
+  static const int maxDosageLength = 120;
+  static const int maxInstructionsLength = 500;
+
+  static String? _capOptional(String? raw, int maxLen) {
+    final trimmed = raw?.trim();
+    if (trimmed == null || trimmed.isEmpty) return null;
+    return trimmed.length <= maxLen ? trimmed : trimmed.substring(0, maxLen);
+  }
+
   final int? id;
   final String receiverId;
   final String title;
@@ -89,11 +99,12 @@ class TaskModel {
   }
 
   Map<String, dynamic> toMap() {
+    final safeDosage = _capOptional(dosage, maxDosageLength);
+    final safeInstructions = _capOptional(instructions, maxInstructionsLength);
     return {
       ...toLegacyMap(),
-      if (dosage != null && dosage!.trim().isNotEmpty) 'dosage': dosage!.trim(),
-      if (instructions != null && instructions!.trim().isNotEmpty)
-        'instructions': instructions!.trim(),
+      if (safeDosage != null) 'dosage': safeDosage,
+      if (safeInstructions != null) 'instructions': safeInstructions,
       if (localTime != null && localTime!.isNotEmpty) 'local_time': localTime,
       if (timezoneId != null && timezoneId!.isNotEmpty)
         'timezone_id': timezoneId,
@@ -117,12 +128,8 @@ class TaskModel {
   Map<String, dynamic> toUpdateMap() {
     return {
       ...toLegacyUpdateMap(),
-      'dosage': (dosage != null && dosage!.trim().isNotEmpty)
-          ? dosage!.trim()
-          : null,
-      'instructions': (instructions != null && instructions!.trim().isNotEmpty)
-          ? instructions!.trim()
-          : null,
+      'dosage': _capOptional(dosage, maxDosageLength),
+      'instructions': _capOptional(instructions, maxInstructionsLength),
       if (localTime != null && localTime!.isNotEmpty) 'local_time': localTime,
       if (timezoneId != null && timezoneId!.isNotEmpty)
         'timezone_id': timezoneId,

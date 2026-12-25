@@ -3,6 +3,7 @@ package com.eldercare.app
 import android.app.*
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
@@ -56,7 +57,7 @@ class AlarmService : Service() {
         if (intent == null) {
             Log.w(TAG, "Received null intent; stopping safely.")
             if (activeAlarm == null && pendingQueue.isEmpty()) {
-                stopAllAndService()
+                enterMinimalForegroundThenStop()
             }
             return START_NOT_STICKY
         }
@@ -78,7 +79,7 @@ class AlarmService : Service() {
         if (rawAlarmId.isNullOrEmpty()) {
             Log.w(TAG, "Received alarm start without valid alarm_id; ignoring.")
             if (activeAlarm == null) {
-                stopAllAndService()
+                enterMinimalForegroundThenStop()
             }
             return START_NOT_STICKY
         }
@@ -114,11 +115,11 @@ class AlarmService : Service() {
             receiverName = receiverName
         )
 
-        if (isSOS && MainActivity.isAppInForeground && MainActivity.isForegroundSosActive) {
+        if (isSOS && MyFirebaseMessagingService.isAppForeground(this) && MainActivity.isForegroundSosActive) {
             Log.i(TAG, "Foreground SOS alert already active; posting silent notification without competing siren.")
             postSilentSosNotification(this, incoming)
             if (activeAlarm == null && pendingQueue.isEmpty()) {
-                stopSelf()
+                enterMinimalForegroundThenStop()
             }
             return START_NOT_STICKY
         }
@@ -142,10 +143,9 @@ class AlarmService : Service() {
                 Log.i(TAG, "SOS preempting ${current.alarmId}; pushed back to queue head.")
                 startItem(incoming, isPreempt = true)
             } else {
-                // Avoid duplicate queue entries for same alarm/occurrence.
-                val alreadyQueued = pendingQueue.any {
-                    it.alarmId == incoming.alarmId ||
-                        (!isSOS && it.rootTaskId == incoming.rootTaskId)
+                // Avoid duplicate queue entries for the same (rootTaskId, scheduledForMs) occurrence.
+                val alreadyQueued = pendingQueue.any { existing ->
+                    shouldDeduplicateQueued(existing, incoming)
                 }
                 if (!alreadyQueued) {
                     pendingQueue.addLast(incoming)
@@ -160,25 +160,68 @@ class AlarmService : Service() {
         return START_NOT_STICKY
     }
 
+    /**
+     * Satisfies Android 8+ startForegroundService() contract on early-exit paths
+     * so the OS never throws ForegroundServiceDidNotStartInTimeException.
+     */
+    private fun enterMinimalForegroundThenStop() {
+        try {
+            ensureChannels()
+            val placeholder = NotificationCompat.Builder(this, ALARM_SILENT_CHANNEL)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle("ElderCare")
+                .setContentText("Checking alert status")
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setSilent(true)
+                .build()
+            startForegroundCompat(TRANSIENT_NOTIF_ID, placeholder)
+        } catch (e: Exception) {
+            Log.w(TAG, "Transient startForeground skipped (${e.javaClass.simpleName})")
+        } finally {
+            try {
+                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            } catch (_: Exception) {}
+            stopSelf()
+        }
+    }
+
+    private fun startForegroundCompat(notifId: Int, notification: Notification): Boolean {
+        return try {
+            val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            } else {
+                0
+            }
+            ServiceCompat.startForeground(this, notifId, notification, fgsType)
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "startForeground failed (${e.javaClass.simpleName})", e)
+            false
+        }
+    }
+
     private fun startItem(item: ActiveAlarmItem, isPreempt: Boolean) {
         activeAlarm = item
         activeAlarmId = item.alarmId
         activeIsSos = item.isSOS
         val notifId = notificationIdFor(item.alarmId)
 
-        Log.d(TAG, "Starting alarm ${item.alarmId} (root=${item.rootTaskId}, isSOS=${item.isSOS}, sosAlertId=${item.sosAlertId})")
+        Log.d(TAG, "Starting alarm ${item.alarmId} (root=${item.rootTaskId}, isSOS=${item.isSOS})")
 
         // Enter foreground immediately before audio/vibration setup.
         // Guard against Android 14+ ForegroundServiceStartNotAllowedException / SecurityException.
         val notification = buildRingingNotification(this, item, notifId)
-        try {
-            startForeground(notifId, notification)
-        } catch (e: Exception) {
-            Log.e(TAG, "startForeground failed for alarm ${item.alarmId}; posting fallback notification", e)
+        if (!startForegroundCompat(notifId, notification)) {
+            // Post notification fallback so the alarm is never silently dropped.
             try {
                 val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                 nm?.notify(notifId, notification)
             } catch (_: Exception) {}
+            activeAlarm = null
+            activeAlarmId = null
+            activeIsSos = false
+            stopSelf()
+            return
         }
 
         acquireWakeLock()
@@ -482,63 +525,88 @@ class AlarmService : Service() {
                 requestAlarmAudioFocus(am)
             }
 
-            val alarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+            val fallbackUris = listOfNotNull(
+                RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM),
+                RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE),
+                RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            ).distinct()
 
-            if (alarmUri != null) {
-                mediaPlayer = MediaPlayer().apply {
-                    setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_ALARM)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                            .build()
-                    )
-                    setDataSource(this@AlarmService, alarmUri)
-                    isLooping = true
-                    if (isInCall) {
-                        // Gentle alert volume during active phone call so we don't blast ear.
-                        setVolume(0.25f, 0.25f)
-                        Log.i(TAG, "Active phone call detected; reducing alarm volume to 25% + vibrating.")
-                    } else {
-                        setVolume(1.0f, 1.0f)
-                    }
-                    setOnErrorListener { mp, what, extra ->
-                        Log.e(TAG, "MediaPlayer error what=$what extra=$extra")
-                        try { mp.release() } catch (_: Exception) {}
-                        if (mediaPlayer === mp) mediaPlayer = null
-                        true
-                    }
-                    prepare()
-                    start()
+            startMediaPlayerWithFallback(fallbackUris, isInCall)
+
+            startVibration(isSOS)
+        } catch (e: Exception) {
+            Log.e(TAG, "Error starting alarm sound/vibration; ensuring vibration fallback", e)
+            val player = mediaPlayer
+            mediaPlayer = null
+            try { player?.release() } catch (_: Exception) {}
+            try { startVibration(isSOS) } catch (_: Exception) {}
+        }
+    }
+
+    private fun startMediaPlayerWithFallback(uris: List<android.net.Uri>, isInCall: Boolean, startIdx: Int = 0) {
+        if (startIdx >= uris.size) {
+            Log.w(TAG, "No playable alarm/ringtone/notification URI succeeded; relying on vibration.")
+            return
+        }
+        val uri = uris[startIdx]
+        try {
+            mediaPlayer = MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ALARM)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                )
+                setDataSource(this@AlarmService, uri)
+                isLooping = true
+                if (isInCall) {
+                    setVolume(0.25f, 0.25f)
+                    Log.i(TAG, "Active phone call detected; reducing alarm volume to 25% + vibrating.")
+                } else {
+                    setVolume(1.0f, 1.0f)
                 }
-            } else {
-                Log.w(TAG, "No default alarm or ringtone URI available on device.")
-            }
-
-            vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val vm = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
-                vm.defaultVibrator
-            } else {
-                @Suppress("DEPRECATION")
-                getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
-            }
-
-            val pattern = if (isSOS) longArrayOf(0, 1000, 200) else longArrayOf(0, 500, 500)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                val attrs = VibrationAttributes.Builder()
-                    .setUsage(VibrationAttributes.USAGE_ALARM)
-                    .build()
-                vibrator?.vibrate(VibrationEffect.createWaveform(pattern, 0), attrs)
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                vibrator?.vibrate(VibrationEffect.createWaveform(pattern, 0))
-            } else {
-                @Suppress("DEPRECATION")
-                vibrator?.vibrate(pattern, 0)
+                setOnErrorListener { mp, what, extra ->
+                    Log.e(TAG, "MediaPlayer error what=$what extra=$extra; trying fallback URI")
+                    try { mp.release() } catch (_: Exception) {}
+                    if (mediaPlayer === mp) mediaPlayer = null
+                    mainHandler.post {
+                        if (activeAlarm != null) {
+                            startMediaPlayerWithFallback(uris, isInCall, startIdx + 1)
+                        }
+                    }
+                    true
+                }
+                prepare()
+                start()
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Error starting alarm sound/vibration", e)
-            stopMediaAndVibration()
-            releaseWakeLock()
+            Log.w(TAG, "MediaPlayer failed for URI index=$startIdx; trying next fallback")
+            try { mediaPlayer?.release() } catch (_: Exception) {}
+            mediaPlayer = null
+            startMediaPlayerWithFallback(uris, isInCall, startIdx + 1)
+        }
+    }
+
+    private fun startVibration(isSOS: Boolean) {
+        vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val vm = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
+            vm.defaultVibrator
+        } else {
+            @Suppress("DEPRECATION")
+            getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+        }
+
+        val pattern = if (isSOS) longArrayOf(0, 1000, 200) else longArrayOf(0, 500, 500)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val attrs = VibrationAttributes.Builder()
+                .setUsage(VibrationAttributes.USAGE_ALARM)
+                .build()
+            vibrator?.vibrate(VibrationEffect.createWaveform(pattern, 0), attrs)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            vibrator?.vibrate(VibrationEffect.createWaveform(pattern, 0))
+        } else {
+            @Suppress("DEPRECATION")
+            vibrator?.vibrate(pattern, 0)
         }
     }
 
@@ -593,6 +661,7 @@ class AlarmService : Service() {
     companion object {
         private const val TAG = "AlarmService"
         private const val WAKE_LOCK_TAG = "ElderCare:AlarmWakeLock"
+        private const val TRANSIENT_NOTIF_ID = 990011
         const val ALARM_SILENT_CHANNEL = "alarm_silent_channel_v2"
         const val MISSED_CHANNEL = "missed_alarm_channel_v2"
         const val ACTION_DISMISS_ACTIVITY = "com.eldercare.app.DISMISS_ALARM_ACTIVITY"
@@ -601,6 +670,23 @@ class AlarmService : Service() {
         const val ACTION_STOP_ALL = "com.eldercare.app.STOP_ALL_ALARMS"
         const val MAX_RING_DURATION_MS = 2 * 60 * 1000L // 2 minutes max ring
         const val MAX_WAKE_LOCK_MS = MAX_RING_DURATION_MS + 15_000L
+
+        @JvmStatic
+        internal fun shouldDeduplicateQueued(
+            existing: ActiveAlarmItem,
+            incoming: ActiveAlarmItem
+        ): Boolean {
+            if (existing.alarmId == incoming.alarmId) {
+                return existing.isSOS == incoming.isSOS &&
+                    (incoming.isSOS ||
+                        AlarmScheduler.occurrenceKey(existing.rootTaskId, existing.scheduledForMs) ==
+                        AlarmScheduler.occurrenceKey(incoming.rootTaskId, incoming.scheduledForMs))
+            }
+            if (incoming.isSOS || existing.isSOS) return false
+            return existing.rootTaskId == incoming.rootTaskId &&
+                AlarmScheduler.occurrenceKey(existing.rootTaskId, existing.scheduledForMs) ==
+                AlarmScheduler.occurrenceKey(incoming.rootTaskId, incoming.scheduledForMs)
+        }
 
         @Volatile
         private var activeAlarmId: String? = null
@@ -664,14 +750,18 @@ class AlarmService : Service() {
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                 )
             } else {
-                val stopIntent = Intent(context, AlarmService::class.java).apply {
-                    action = ACTION_STOP_ALARM
+                val dismissMedIntent = Intent(context, AlarmReceiver::class.java).apply {
+                    action = AlarmReceiver.ACTION_DISMISS_MED
                     putExtra("alarm_id", item.alarmId)
+                    putExtra("root_task_id", item.rootTaskId)
+                    putExtra("alarm_title", item.title)
+                    putExtra("scheduled_for_ms", item.scheduledForMs)
+                    putExtra("snooze_count", item.snoozeCount)
                 }
-                PendingIntent.getService(
+                PendingIntent.getBroadcast(
                     context,
                     AlarmScheduler.requestCodeFor("alarm_stop", item.alarmId),
-                    stopIntent,
+                    dismissMedIntent,
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                 )
             }

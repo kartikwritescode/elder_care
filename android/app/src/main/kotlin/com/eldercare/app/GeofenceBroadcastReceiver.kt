@@ -107,55 +107,35 @@ class GeofenceBroadcastReceiver : BroadcastReceiver() {
             }
         }
 
-        // Deduplicate repeated transitions & edge bounce storms.
+        // Deduplicate repeated transitions without leaving isOutside stuck true
+        // after a rapid return (which would silently suppress the next real EXIT).
         val lastTransition = GeofencePrefs.getLastTransition(appContext)
         val lastTransitionAt = GeofencePrefs.getLastTransitionAt(appContext)
         val wasOutside = GeofencePrefs.isCurrentlyOutside(appContext)
 
-        val isDuplicateSameTransition =
-            lastTransition == transitionName && (nowMs - lastTransitionAt) < DUPLICATE_WINDOW_MS
-
-        if (isDuplicateSameTransition) {
-            Log.d(TAG, "Ignoring duplicate $transitionName within debounce window.")
+        val decision = evaluateTransition(
+            transitionName = transitionName,
+            lastTransition = lastTransition,
+            lastTransitionAt = lastTransitionAt,
+            wasOutside = wasOutside,
+            nowMs = nowMs
+        )
+        if (decision.shouldIgnore) {
+            Log.d(TAG, "Ignoring $transitionName (${decision.reason})")
             return
         }
 
-        val isRapidBounce =
-            lastTransition != null &&
-                lastTransition != transitionName &&
-                (nowMs - lastTransitionAt) < BOUNCE_COOLDOWN_MS
-
-        if (isRapidBounce && (transitionName == "EXIT" || transitionName == "ENTER")) {
-            Log.d(TAG, "Ignoring rapid $lastTransition -> $transitionName edge bounce within cooldown.")
-            return
+        val shouldAlertCaregiver = decision.shouldAlertCaregiver
+        val isNowOutside = decision.isNowOutside
+        val alertTitle = when (transitionName) {
+            "EXIT" -> "Safe Zone Alert!"
+            "ENTER" -> "Safe Zone Update"
+            else -> ""
         }
-
-        val shouldAlertCaregiver: Boolean
-        val isNowOutside: Boolean
-        val alertTitle: String
-        val alertBody: String
-
-        when (transitionName) {
-            "EXIT" -> {
-                // Strictly ONE exit alert per exit (never re-alert while already marked outside).
-                shouldAlertCaregiver = !wasOutside
-                isNowOutside = true
-                alertTitle = "Safe Zone Alert!"
-                alertBody = "The receiver has left the safe zone."
-            }
-            "ENTER" -> {
-                // Only notify caregiver of return if the receiver had previously exited.
-                shouldAlertCaregiver = wasOutside
-                isNowOutside = false
-                alertTitle = "Safe Zone Update"
-                alertBody = "The receiver has returned to the safe zone."
-            }
-            else -> { // DWELL
-                shouldAlertCaregiver = false
-                isNowOutside = false
-                alertTitle = ""
-                alertBody = ""
-            }
+        val alertBody = when (transitionName) {
+            "EXIT" -> "The receiver has left the safe zone."
+            "ENTER" -> "The receiver has returned to the safe zone."
+            else -> ""
         }
 
         GeofencePrefs.recordTransition(
@@ -220,8 +200,11 @@ class GeofenceBroadcastReceiver : BroadcastReceiver() {
             } catch (e: Exception) {
                 Log.e(TAG, "Unexpected error syncing geofence event", e)
                 GeofencePrefs.enqueuePendingEvent(appContext, eventPayload)
+                HeartbeatWorker.triggerOnce(appContext)
             } finally {
-                pendingResult.finish()
+                try {
+                    pendingResult.finish()
+                } catch (_: Exception) {}
             }
         }
     }
@@ -245,12 +228,10 @@ class GeofenceBroadcastReceiver : BroadcastReceiver() {
             return
         }
 
-        // Proactively refresh expired access token before network requests.
-        if (auth.tokenExpiresAtMs in 1..System.currentTimeMillis() + 60_000L) {
-            val refreshed = refreshAccessToken(context, auth)
-            if (refreshed != null) {
-                auth = refreshed
-            }
+        // Proactively refresh expired/unknown-expiry access token via shared lock.
+        val validAuth = NativeAuthTokenManager.getValidAuth(context, forceRefresh = false)
+        if (validAuth != null && validAuth.userId == config.receiverId) {
+            auth = validAuth
         }
 
         var locationSynced = true
@@ -297,6 +278,7 @@ class GeofenceBroadcastReceiver : BroadcastReceiver() {
         }
 
         var alertSynced = true
+        var pendingRecipients: List<String> = emptyList()
         if (shouldAlertCaregiver) {
             val caregiverIds = fetchCaregiverIds(auth).ifEmpty {
                 listOfNotNull(auth.caregiverId ?: config.caregiverId).filter { it.isNotBlank() }
@@ -305,92 +287,70 @@ class GeofenceBroadcastReceiver : BroadcastReceiver() {
                 Log.w(TAG, "No linked caregiverIds found; queuing alert event.")
                 alertSynced = false
             } else {
-                var allSent = true
-                for (caregiverId in caregiverIds) {
-                    val fcmBody = JSONObject().apply {
-                        put("receiverId", caregiverId)
-                        put(
-                            "data",
-                            JSONObject().apply {
-                                put("type", "location_alert")
-                                put("title", alertTitle)
-                                put("body", alertBody)
-                                put("transition", transitionName)
-                                put("is_outside", isNowOutside.toString())
-                                put("geofence_id", config.geofenceId)
-                            }
-                        )
-                        put(
-                            "notification",
-                            JSONObject().apply {
-                                put("title", alertTitle)
-                                put("body", alertBody)
-                            }
-                        )
-                    }
-                    val code = executeJsonRequest(
-                        urlStr = "${auth.supabaseUrl}/functions/v1/send-fcm",
-                        method = "POST",
-                        body = fcmBody.toString(),
-                        headers = mapOf(
-                            "apikey" to auth.supabaseAnonKey,
-                            "Authorization" to "Bearer ${auth.accessToken}"
-                        )
+                // Single batched send-fcm call stays well within Android's 10s goAsync() limit.
+                val fcmBody = JSONObject().apply {
+                    put("receiverIds", JSONArray(caregiverIds))
+                    put(
+                        "data",
+                        JSONObject().apply {
+                            put("type", "location_alert")
+                            put("channel_id", "update_channel")
+                            put("title", alertTitle)
+                            put("body", alertBody)
+                            put("transition", transitionName)
+                            put("is_outside", isNowOutside.toString())
+                            put("geofence_id", config.geofenceId)
+                        }
                     )
-                    if (code !in 200..299) {
-                        allSent = false
-                    }
-                    Log.d(TAG, "Headless send-fcm to $caregiverId HTTP $code")
+                    put(
+                        "notification",
+                        JSONObject().apply {
+                            put("title", alertTitle)
+                            put("body", alertBody)
+                        }
+                    )
                 }
-                alertSynced = allSent
+                val (code, respText) = executeJsonRequestWithBody(
+                    urlStr = "${auth.supabaseUrl}/functions/v1/send-fcm",
+                    method = "POST",
+                    body = fcmBody.toString(),
+                    headers = mapOf(
+                        "apikey" to auth.supabaseAnonKey,
+                        "Authorization" to "Bearer ${auth.accessToken}"
+                    )
+                )
+                if (code in 200..299 && !respText.isNullOrBlank()) {
+                    pendingRecipients = HeartbeatWorker.parseRetryableRecipientsFromBatch(respText, caregiverIds)
+                    alertSynced = pendingRecipients.isEmpty()
+                } else {
+                    pendingRecipients = caregiverIds
+                    alertSynced = false
+                }
+                Log.d(TAG, "Headless batch send-fcm (${caregiverIds.size} recipients) HTTP $code")
             }
         }
 
         if (!locationSynced || !alertSynced) {
-            Log.w(TAG, "Headless sync incomplete (loc=$locationSynced, alert=$alertSynced); queuing event.")
+            Log.w(TAG, "Headless sync incomplete (loc=$locationSynced, alert=$alertSynced); queuing for HeartbeatWorker.")
+            eventPayload.put("location_synced", locationSynced)
+            if (pendingRecipients.isNotEmpty()) {
+                eventPayload.put("pending_recipient_ids", JSONArray(pendingRecipients))
+            }
             GeofencePrefs.enqueuePendingEvent(context, eventPayload)
+            HeartbeatWorker.triggerOnce(context)
         }
     }
 
     private fun refreshAccessToken(
         context: Context,
-        auth: SupabaseAuthContext
-    ): SupabaseAuthContext? {
-        val refreshToken = auth.refreshToken?.takeIf { it.isNotBlank() } ?: return null
-        return try {
-            val body = JSONObject().put("refresh_token", refreshToken).toString()
-            val response = executeJsonRequestWithBody(
-                urlStr = "${auth.supabaseUrl}/auth/v1/token?grant_type=refresh_token",
-                method = "POST",
-                body = body,
-                headers = mapOf("apikey" to auth.supabaseAnonKey)
-            )
-            if (response.first in 200..299 && response.second != null) {
-                val json = JSONObject(response.second!!)
-                val newAccess = json.optString("access_token")
-                val newRefresh = json.optString("refresh_token").takeIf { it.isNotBlank() }
-                val expiresInSec = json.optLong("expires_in", 3600L)
-                if (newAccess.isNotBlank()) {
-                    val newExpiresAt = System.currentTimeMillis() + expiresInSec * 1000L
-                    GeofencePrefs.updateTokens(context, newAccess, newRefresh, newExpiresAt)
-                    return auth.copy(
-                        accessToken = newAccess,
-                        refreshToken = newRefresh ?: auth.refreshToken,
-                        tokenExpiresAtMs = newExpiresAt
-                    )
-                }
-            }
-            null
-        } catch (e: Exception) {
-            Log.w(TAG, "Token refresh failed during headless sync", e)
-            null
-        }
-    }
+        @Suppress("UNUSED_PARAMETER") auth: SupabaseAuthContext
+    ): SupabaseAuthContext? = NativeAuthTokenManager.getValidAuth(context, forceRefresh = true)
 
     private fun fetchCaregiverIds(auth: SupabaseAuthContext): List<String> {
         return try {
+            val encodedUid = NativeAuthTokenManager.encodeQueryValue(auth.userId)
             val response = executeJsonRequestWithBody(
-                urlStr = "${auth.supabaseUrl}/rest/v1/care_links?receiver_id=eq.${auth.userId}&select=caregiver_id",
+                urlStr = "${auth.supabaseUrl}/rest/v1/care_links?receiver_id=eq.$encodedUid&select=caregiver_id",
                 method = "GET",
                 body = null,
                 headers = mapOf(
@@ -462,14 +422,73 @@ class GeofenceBroadcastReceiver : BroadcastReceiver() {
 
     companion object {
         private const val TAG = "GeofenceReceiver"
-        private const val CONNECT_TIMEOUT_MS = 3_500
-        private const val READ_TIMEOUT_MS = 3_500
+        // Keep well within Android's ~10s goAsync() broadcast limit.
+        private const val CONNECT_TIMEOUT_MS = 2_000
+        private const val READ_TIMEOUT_MS = 2_000
         private const val MAX_DELAYED_EVENT_AGE_MS = 30 * 60 * 1000L
         private const val CLOCK_SKEW_MS = 60 * 1000L
         private const val DUPLICATE_WINDOW_MS = 5 * 60 * 1000L
-        private const val BOUNCE_COOLDOWN_MS = 2 * 60 * 1000L
+        internal const val BOUNCE_COOLDOWN_MS = 2 * 60 * 1000L
         private const val MAX_ACCEPTABLE_ACCURACY_METERS = 100f
 
         private val executor = Executors.newSingleThreadExecutor()
+
+        internal data class TransitionDecision(
+            val shouldIgnore: Boolean,
+            val isNowOutside: Boolean,
+            val shouldAlertCaregiver: Boolean,
+            val reason: String = ""
+        )
+
+        /**
+         * Pure transition evaluator (unit-testable):
+         * - Suppresses duplicate alert storms during rapid edge bounces,
+         * - NEVER leaves `isOutside = true` after a genuine ENTER so a subsequent
+         *   real EXIT is never silently dropped!
+         */
+        @JvmStatic
+        internal fun evaluateTransition(
+            transitionName: String,
+            lastTransition: String?,
+            lastTransitionAt: Long,
+            wasOutside: Boolean,
+            nowMs: Long
+        ): TransitionDecision {
+            val isDuplicate = lastTransition == transitionName &&
+                (nowMs - lastTransitionAt) in 0 until DUPLICATE_WINDOW_MS
+            if (isDuplicate) {
+                return TransitionDecision(
+                    shouldIgnore = true,
+                    isNowOutside = wasOutside,
+                    shouldAlertCaregiver = false,
+                    reason = "duplicate_within_window"
+                )
+            }
+
+            val isRapidBounce = lastTransition != null &&
+                lastTransition != transitionName &&
+                (nowMs - lastTransitionAt) in 0 until BOUNCE_COOLDOWN_MS
+
+            return when (transitionName) {
+                "EXIT" -> TransitionDecision(
+                    shouldIgnore = false,
+                    isNowOutside = true,
+                    shouldAlertCaregiver = !wasOutside && !isRapidBounce,
+                    reason = if (isRapidBounce) "rapid_bounce_muted" else "exit"
+                )
+                "ENTER" -> TransitionDecision(
+                    shouldIgnore = false,
+                    isNowOutside = false,
+                    shouldAlertCaregiver = wasOutside && !isRapidBounce,
+                    reason = if (isRapidBounce) "rapid_bounce_state_synced" else "enter"
+                )
+                else -> TransitionDecision(
+                    shouldIgnore = false,
+                    isNowOutside = false,
+                    shouldAlertCaregiver = false,
+                    reason = "dwell"
+                )
+            }
+        }
     }
 }

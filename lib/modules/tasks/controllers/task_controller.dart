@@ -57,7 +57,9 @@ class TaskController extends GetxController {
   String? currentReceiverId;
   int _loadGeneration = 0;
   bool _isSavingTask = false;
-  static const int maxTitleLength = 200;
+  static const int maxTitleLength = TaskModel.maxTitleLength;
+  static const int maxDosageLength = TaskModel.maxDosageLength;
+  static const int maxInstructionsLength = TaskModel.maxInstructionsLength;
 
   @override
   void onClose() {
@@ -173,10 +175,21 @@ class TaskController extends GetxController {
     }
     if (currentReceiverId == null) return false;
 
-    _isSavingTask = true;
     final dt = _combinedDateTime();
     final dosage = _nonEmptyText(dosageController);
     final instructions = _nonEmptyText(instructionsController);
+    if (dosage != null && dosage.length > maxDosageLength) {
+      AppSnackbar.show('Validation', 'Dosage must be $maxDosageLength characters or fewer');
+      return false;
+    }
+    if (instructions != null && instructions.length > maxInstructionsLength) {
+      AppSnackbar.show(
+        'Validation',
+        'Instructions must be $maxInstructionsLength characters or fewer',
+      );
+      return false;
+    }
+    _isSavingTask = true;
     final model = TaskModel(
       receiverId: currentReceiverId!,
       title: trimmedTitle,
@@ -244,12 +257,12 @@ class TaskController extends GetxController {
           }
         }
 
-        // Notify other party
+        // Notify other party (batched across all linked caregivers)
         if (isReceiver) {
-          final caregiverId = await ReceiverService.getLinkedCaregiverId();
-          if (caregiverId != null) {
-            await FcmService.sendNotification(
-              receiverId: caregiverId,
+          final caregiverIds = await ReceiverService.getLinkedCaregiverIds();
+          if (caregiverIds.isNotEmpty) {
+            await FcmService.sendBatchNotification(
+              receiverIds: caregiverIds,
               title: "Task Added",
               body: "Receiver added: ${created.title}",
               type: "task_added",
@@ -289,11 +302,22 @@ class TaskController extends GetxController {
       return false;
     }
 
-    _isSavingTask = true;
     final existing = tasks.firstWhereOrNull((t) => t.id == editingId);
     final dt = _combinedDateTime();
     final dosage = _nonEmptyText(dosageController);
     final instructions = _nonEmptyText(instructionsController);
+    if (dosage != null && dosage.length > maxDosageLength) {
+      AppSnackbar.show('Validation', 'Dosage must be $maxDosageLength characters or fewer');
+      return false;
+    }
+    if (instructions != null && instructions.length > maxInstructionsLength) {
+      AppSnackbar.show(
+        'Validation',
+        'Instructions must be $maxInstructionsLength characters or fewer',
+      );
+      return false;
+    }
+    _isSavingTask = true;
     final model = TaskModel(
       id: editingId,
       receiverId: currentReceiverId!,
@@ -421,10 +445,10 @@ class TaskController extends GetxController {
 
       if (isReceiver) {
         await NativeAlarmService.cancel(task.id!.toString());
-        final caregiverId = await ReceiverService.getLinkedCaregiverId();
-        if (caregiverId != null) {
-          await FcmService.sendNotification(
-            receiverId: caregiverId,
+        final caregiverIds = await ReceiverService.getLinkedCaregiverIds();
+        if (caregiverIds.isNotEmpty) {
+          await FcmService.sendBatchNotification(
+            receiverIds: caregiverIds,
             title: "Task Deleted",
             body: "Receiver deleted: ${task.title}",
             type: "task_deleted",
@@ -698,10 +722,10 @@ class TaskController extends GetxController {
             // Stop any active ringing alarm / snooze for today without deleting future repeats.
             await NativeAlarmService.stopActiveAlarm(alarmId: task.id!.toString());
           }
-          final caregiverId = await ReceiverService.getLinkedCaregiverId();
-          if (caregiverId != null) {
-            await FcmService.sendNotification(
-              receiverId: caregiverId,
+          final caregiverIds = await ReceiverService.getLinkedCaregiverIds();
+          if (caregiverIds.isNotEmpty) {
+            await FcmService.sendBatchNotification(
+              receiverIds: caregiverIds,
               title: "Dose Taken",
               body: "Receiver completed: ${task.title}",
               type: "task_completed",

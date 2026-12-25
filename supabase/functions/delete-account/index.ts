@@ -8,11 +8,156 @@ import { extractPublicIdForCloud, signCloudinaryParams } from "../cloudinary-sig
 // ============================================================================
 // Delete Account Edge Function (REL-08 Play Store / DPDP Compliance)
 //
-// Verifies the caller's Supabase JWT, captures any legacy Cloudinary avatar
-// public_id BEFORE deleting user rows, removes all user-scoped rows across
-// core + Phase 1/2/3 tables, deletes Cloudinary assets (prefix + legacy URL),
-// and permanently deletes their Supabase Auth account.
+// Phase 2 Hardening:
+//   - Per-user rate limit (3/min) preventing repeated delete abuse
+//   - Explicit cleanup of dose_logs, device_alarm_health, alarm_instances.caregiver_id,
+//     care_link_invites.redeemed_by, and task_completions by task_id (even when
+//     task_completions has no user_id column!)
+//   - Removes explicit hard-delete of user_consents (DPDP >= 1yr retention note;
+//     NOTE: FK user_consents.user_id currently has ON DELETE CASCADE so deleting
+//     public.users / auth.users still cascades until a future schema change
+//     anonymizes user_consents.user_id to nullable/hashed!)
+//   - AbortController 5s timeouts + next_cursor pagination (up to 5 pages) for
+//     Cloudinary Admin DELETE
 // ============================================================================
+
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX_DELETES = 3;
+const CLOUDINARY_TIMEOUT_MS = 5_000;
+const CLOUDINARY_MAX_DELETE_PAGES = 5;
+const deleteRateBuckets = new Map<string, number[]>();
+
+export function resetDeleteRateLimitsForTesting(): void {
+  deleteRateBuckets.clear();
+}
+
+function checkDeleteRateLimit(userId: string, nowMs = Date.now()): boolean {
+  const cutoff = nowMs - RATE_LIMIT_WINDOW_MS;
+  const recent = (deleteRateBuckets.get(userId) ?? []).filter((t) => t > cutoff);
+  if (recent.length >= RATE_LIMIT_MAX_DELETES) {
+    deleteRateBuckets.set(userId, recent);
+    return false;
+  }
+  recent.push(nowMs);
+  deleteRateBuckets.set(userId, recent);
+  if (deleteRateBuckets.size > 1000) {
+    for (const [k, list] of deleteRateBuckets) {
+      const kept = list.filter((t) => t > cutoff);
+      if (kept.length === 0) deleteRateBuckets.delete(k);
+      else deleteRateBuckets.set(k, kept);
+    }
+  }
+  return true;
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = CLOUDINARY_TIMEOUT_MS,
+  fetchFn: typeof fetch = fetch,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetchFn(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function deleteCloudinaryAssetsForUser(params: {
+  userId: string;
+  legacyProfileImageUrl?: string | null;
+  cloudName: string;
+  apiKey: string;
+  apiSecret: string;
+  fetchFn?: typeof fetch;
+  maxPages?: number;
+}): Promise<{ pagesDeleted: number; legacyDeleted: boolean }> {
+  const {
+    userId,
+    legacyProfileImageUrl,
+    cloudName,
+    apiKey,
+    apiSecret,
+    fetchFn = fetch,
+    maxPages = CLOUDINARY_MAX_DELETE_PAGES,
+  } = params;
+
+  const prefix = encodeURIComponent(`elder_care/avatars/${userId}/`);
+  const auth = btoa(`${apiKey}:${apiSecret}`);
+  let nextCursor: string | undefined;
+  let pagesDeleted = 0;
+
+  for (let page = 0; page < maxPages; page++) {
+    const cursorParam = nextCursor ? `&next_cursor=${encodeURIComponent(nextCursor)}` : "";
+    const res = await fetchWithTimeout(
+      `https://api.cloudinary.com/v1_1/${encodeURIComponent(cloudName)}/resources/image/upload?prefix=${prefix}${cursorParam}`,
+      {
+        method: "DELETE",
+        headers: { Authorization: `Basic ${auth}` },
+      },
+      CLOUDINARY_TIMEOUT_MS,
+      fetchFn,
+    );
+    if (!res.ok) {
+      throw new Error(`Cloudinary prefix cleanup failed (${res.status})`);
+    }
+    pagesDeleted++;
+    const body = await res.json().catch(() => ({})) as {
+      next_cursor?: string;
+      partial?: boolean;
+    };
+    if (typeof body?.next_cursor === "string" && body.next_cursor.length > 0) {
+      nextCursor = body.next_cursor;
+    } else {
+      break;
+    }
+  }
+
+  let legacyDeleted = false;
+  const legacyPublicId = extractPublicIdForCloud(legacyProfileImageUrl, cloudName);
+  if (legacyPublicId && !legacyPublicId.startsWith(`elder_care/avatars/${userId}/`)) {
+    const timestamp = Math.floor(Date.now() / 1000);
+    const signature = await signCloudinaryParams(
+      { public_id: legacyPublicId, timestamp },
+      apiSecret,
+    );
+    const form = new URLSearchParams({
+      public_id: legacyPublicId,
+      api_key: apiKey,
+      timestamp: String(timestamp),
+      signature,
+    });
+    const destroyRes = await fetchWithTimeout(
+      `https://api.cloudinary.com/v1_1/${encodeURIComponent(cloudName)}/image/destroy`,
+      { method: "POST", body: form },
+      CLOUDINARY_TIMEOUT_MS,
+      fetchFn,
+    );
+    if (!destroyRes.ok) {
+      throw new Error(`Cloudinary legacy cleanup failed (${destroyRes.status})`);
+    }
+    legacyDeleted = true;
+  }
+
+  return { pagesDeleted, legacyDeleted };
+}
+
+/**
+ * Deletes rows in `task_completions` belonging to a user's tasks without
+ * relying on a potentially nonexistent `task_completions.user_id` column.
+ */
+export async function deleteTaskCompletionsForTasks(
+  taskIds: Array<string | number>,
+  deleteByTaskIds: (ids: Array<string | number>) => Promise<{ error: { code?: string } | null }>,
+): Promise<void> {
+  if (taskIds.length === 0) return;
+  const { error } = await deleteByTaskIds(taskIds);
+  if (error && !isMissingTableOrColError(error)) {
+    throw new Error(`task_completions cleanup failed (${error.code ?? "db_error"})`);
+  }
+}
 
 export interface DeleteAccountDeps {
   verifyUser: (jwt: string) => Promise<{ id: string } | null>;
@@ -55,6 +200,10 @@ export function createDeleteAccountHandler(deps: DeleteAccountDeps) {
 
     if (!user?.id) {
       return jsonResponse({ error: "Unauthorized" }, 401);
+    }
+
+    if (!checkDeleteRateLimit(user.id)) {
+      return jsonResponse({ error: "Too many requests" }, 429);
     }
 
     try {
@@ -151,17 +300,30 @@ function createDefaultHandler() {
     },
     deleteUserData: async (userId: string) => {
       const supabase = getSupabaseAdmin();
-      // Find chats this user participates in so orphaned chats can be pruned too.
+
+      // Lookup chats and tasks BEFORE deleting so orphaned chats and
+      // task_completions (which may lack a user_id column) are purged cleanly.
       let userChatIds: string[] = [];
-      const memberLookup = await supabase
-        .from("chat_members")
-        .select("chat_id")
-        .eq("user_id", userId);
+      let userTaskIds: Array<string | number> = [];
+      const [memberLookup, taskLookup] = await Promise.all([
+        supabase.from("chat_members").select("chat_id").eq("user_id", userId),
+        supabase.from("tasks").select("id").eq("receiver_id", userId),
+      ]);
       if (!memberLookup.error && Array.isArray(memberLookup.data)) {
         userChatIds = memberLookup.data
           .map((row) => String(row.chat_id ?? ""))
           .filter(Boolean);
       }
+      if (!taskLookup.error && Array.isArray(taskLookup.data)) {
+        userTaskIds = taskLookup.data
+          .map((row) => row.id)
+          .filter((id): id is string | number => id !== null && id !== undefined);
+      }
+
+      // Delete task_completions by task_id BEFORE deleting tasks.
+      await deleteTaskCompletionsForTasks(userTaskIds, async (ids) =>
+        await supabase.from("task_completions").delete().in("task_id", ids)
+      );
 
       const cleanups = [
         supabase
@@ -172,13 +334,24 @@ function createDefaultHandler() {
           .from("care_connections")
           .delete()
           .or(`caregiver_id.eq.${userId},receiver_id.eq.${userId}`),
-        supabase.from("care_link_consents").delete().or(`caregiver_id.eq.${userId},receiver_id.eq.${userId}`),
+        supabase
+          .from("care_link_consents")
+          .delete()
+          .or(`caregiver_id.eq.${userId},receiver_id.eq.${userId}`),
+        supabase.from("care_link_invites").update({ redeemed_by: null }).eq("redeemed_by", userId),
         supabase.from("care_link_invites").delete().eq("receiver_id", userId),
         supabase.from("care_link_redeem_attempts").delete().eq("caller_id", userId),
-        supabase.from("user_consents").delete().eq("user_id", userId),
+        // DPDP retention note: we do NOT explicitly delete public.user_consents
+        // here (20261221030000 specifies >= 1 year legal retention). Note that the
+        // existing FK `user_consents.user_id REFERENCES users(id) ON DELETE CASCADE`
+        // will still cascade when public.users is deleted below until a future
+        // schema migration switches it to a nullable/anonymized user hash.
         supabase.from("messages").delete().eq("sender_id", userId),
         supabase.from("chat_members").delete().eq("user_id", userId),
         supabase.from("task_completions").delete().eq("user_id", userId),
+        supabase.from("dose_logs").update({ caregiver_id: null }).eq("caregiver_id", userId),
+        supabase.from("dose_logs").delete().eq("receiver_id", userId),
+        supabase.from("device_alarm_health").delete().eq("user_id", userId),
         supabase.from("user_locations").delete().eq("user_id", userId),
         supabase.from("locations").delete().eq("user_id", userId),
         supabase.from("device_status").delete().eq("user_id", userId),
@@ -190,9 +363,6 @@ function createDefaultHandler() {
         supabase.from("geofences").update({ caregiver_id: null }).eq("caregiver_id", userId),
         supabase.from("alarm_instances").delete().eq("receiver_id", userId),
         supabase.from("alarm_instances").update({ caregiver_id: null }).eq("caregiver_id", userId),
-        supabase.from("dose_logs").delete().eq("receiver_id", userId),
-        supabase.from("dose_logs").update({ caregiver_id: null }).eq("caregiver_id", userId),
-        supabase.from("device_alarm_health").delete().eq("user_id", userId),
         supabase.from("events").delete().eq("receiver_id", userId),
         supabase.from("tasks").delete().eq("receiver_id", userId),
         supabase.from("appointments").delete().eq("user_id", userId),
@@ -204,7 +374,6 @@ function createDefaultHandler() {
         }
       }
 
-      // Prune any direct chats that now have zero remaining members.
       if (userChatIds.length > 0) {
         for (const chatId of userChatIds) {
           const { count } = await supabase
@@ -233,44 +402,13 @@ function createDefaultHandler() {
       if (!cloudName || !apiKey || !apiSecret) {
         throw new Error("Cloudinary secrets not configured");
       }
-
-      // 1. Delete all assets under the user's scoped folder prefix.
-      const prefix = encodeURIComponent(`elder_care/avatars/${userId}/`);
-      const auth = btoa(`${apiKey}:${apiSecret}`);
-      const res = await fetch(
-        `https://api.cloudinary.com/v1_1/${encodeURIComponent(cloudName)}/resources/image/upload?prefix=${prefix}`,
-        {
-          method: "DELETE",
-          headers: { Authorization: `Basic ${auth}` },
-          signal: AbortSignal.timeout(10_000),
-        },
-      );
-      if (!res.ok) {
-        throw new Error(`Cloudinary prefix cleanup failed (${res.status})`);
-      }
-
-      // 2. Also destroy exact legacy avatar URL (e.g. old unsigned uploads outside prefix).
-      const legacyPublicId = extractPublicIdForCloud(legacyProfileImageUrl, cloudName);
-      if (legacyPublicId && !legacyPublicId.startsWith(`elder_care/avatars/${userId}/`)) {
-        const timestamp = Math.floor(Date.now() / 1000);
-        const signature = await signCloudinaryParams(
-          { public_id: legacyPublicId, timestamp },
-          apiSecret,
-        );
-        const form = new URLSearchParams({
-          public_id: legacyPublicId,
-          api_key: apiKey,
-          timestamp: String(timestamp),
-          signature,
-        });
-        const destroyRes = await fetch(
-          `https://api.cloudinary.com/v1_1/${encodeURIComponent(cloudName)}/image/destroy`,
-          { method: "POST", body: form, signal: AbortSignal.timeout(10_000) },
-        );
-        if (!destroyRes.ok) {
-          throw new Error(`Cloudinary legacy cleanup failed (${destroyRes.status})`);
-        }
-      }
+      await deleteCloudinaryAssetsForUser({
+        userId,
+        legacyProfileImageUrl,
+        cloudName,
+        apiKey,
+        apiSecret,
+      });
     },
     deleteAuthUser: async (userId: string) => {
       const supabase = getSupabaseAdmin();

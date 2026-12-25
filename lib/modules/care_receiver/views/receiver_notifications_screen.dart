@@ -7,8 +7,10 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../../core/models/event_model.dart';
 import '../../../core/models/task_model.dart';
+import '../../../core/repositories/dose_log_repository.dart';
 import '../../../core/services/alarm_sync_service.dart';
 import '../../../core/services/native_alarm_service.dart';
+import '../../../core/services/repeat_schedule_helper.dart';
 import '../../events/controllers/events_controller.dart';
 import '../../tasks/controllers/task_controller.dart';
 
@@ -78,82 +80,19 @@ class ReceiverNotificationsScreen extends StatefulWidget {
     this.doseUpdatesLoader,
   });
 
-  static const Set<String> _weekdays = {
-    'mon',
-    'tue',
-    'wed',
-    'thu',
-    'fri',
-    'sat',
-    'sun',
-  };
-
-  static String _weekdayKey(int weekday) =>
-      const ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'][weekday - 1];
-
   /// Computes [task]'s scheduled local [DateTime] for [now]'s calendar day if
-  /// it applies today and has not yet been completed today. Returns `null` if
-  /// the task is deleted, completed today, or not scheduled today.
+  /// it applies today and has not yet been completed today. Delegates to
+  /// [RepeatScheduleHelper.resolveTimeOnDay].
   static DateTime? resolveTodayTaskTime(TaskModel task, DateTime now) {
     if (task.deletedAt != null) return null;
     final todayKey = DateFormat('yyyy-MM-dd').format(now);
     if (task.isCompletedOnDate(todayKey)) return null;
     if (task.repeatType == 'none' && task.isCompleted) return null;
-    if (task.datetime == null || task.datetime!.isEmpty) return null;
-
-    DateTime base;
-    try {
-      base = DateTime.parse(task.datetime!).toLocal();
-    } catch (_) {
-      return null;
-    }
-
-    final startDay = DateTime(base.year, base.month, base.day);
-    final today = DateTime(now.year, now.month, now.day);
-    if (today.isBefore(startDay)) return null;
-
-    final repeat = task.repeatType.toLowerCase().trim();
-    bool appliesToday = false;
-    switch (repeat) {
-      case 'none':
-        appliesToday = today == startDay;
-        break;
-      case 'tomorrow':
-        final diff = today.difference(startDay).inDays;
-        appliesToday = diff == 0 || diff == 1;
-        break;
-      case 'daily':
-        appliesToday = true;
-        break;
-      case 'weekly':
-        appliesToday = base.weekday == now.weekday;
-        break;
-      case 'custom':
-        final allowed = task.repeatDays
-            .map((d) => d.toLowerCase().trim())
-            .where((d) => _weekdays.contains(d))
-            .toSet();
-        appliesToday = allowed.contains(_weekdayKey(now.weekday));
-        break;
-      default:
-        appliesToday = today == startDay;
-    }
-
-    if (!appliesToday) return null;
-
-    int hour = base.hour;
-    int minute = base.minute;
-    if (task.localTime != null && task.localTime!.isNotEmpty) {
-      final parts = task.localTime!.split(':');
-      final parsedH = parts.isNotEmpty ? int.tryParse(parts[0]) : null;
-      final parsedM = parts.length > 1 ? int.tryParse(parts[1]) : null;
-      if (parsedH != null && parsedM != null) {
-        hour = parsedH.clamp(0, 23);
-        minute = parsedM.clamp(0, 59);
-      }
-    }
-
-    return DateTime(now.year, now.month, now.day, hour, minute);
+    return RepeatScheduleHelper.resolveTimeOnDay(
+      task,
+      now,
+      allowUnknownAsOneShot: true,
+    );
   }
 
   /// Splits [tasks] into today's overdue and upcoming reminder items.
@@ -236,30 +175,13 @@ class _ReceiverNotificationsScreenState
   }
 
   Future<List<CareDoseUpdate>> _fetchDoseUpdatesFromSupabase() async {
-    try {
-      final client = Supabase.instance.client;
-      final userId = client.auth.currentUser?.id;
-      if (userId == null || userId.isEmpty) return const [];
-
-      final rows = await client
-          .from('dose_logs')
-          .select(
-            'id, title_snapshot, dosage_snapshot, status, scheduled_for, acted_at, last_event_at, snooze_count',
-          )
-          .eq('receiver_id', userId)
-          .inFilter('status', ['taken', 'snoozed', 'missed', 'dismissed'])
-          .order('last_event_at', ascending: false)
-          .limit(10)
-          .timeout(const Duration(seconds: 8));
-
-      return rows
-          .whereType<Map<String, dynamic>>()
-          .map(CareDoseUpdate.fromMap)
-          .toList();
-    } catch (_) {
-      // Table may not be deployed yet, device may be offline, or RLS may restrict.
-      return const [];
-    }
+    final userId = Supabase.instance.client.auth.currentUser?.id;
+    if (userId == null || userId.isEmpty) return const [];
+    final repo = Get.isRegistered<DoseLogRepository>()
+        ? Get.find<DoseLogRepository>()
+        : DoseLogRepository();
+    final rows = await repo.fetchRecentUpdates(receiverId: userId, limit: 10);
+    return rows.map(CareDoseUpdate.fromMap).toList();
   }
 
   Future<void> _handleRefresh() async {

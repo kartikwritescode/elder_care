@@ -3,11 +3,14 @@
 import 'package:flutter/foundation.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import '../repositories/geofence_repository.dart';
 import 'adaptive_location_policy.dart';
 
 class LocationService {
   static const Duration _dbTimeout = Duration(seconds: 15);
   final SupabaseClient _supabase = Supabase.instance.client;
+  late final GeofenceRepository _geofenceRepo =
+      GeofenceRepository(supabase: _supabase);
   bool _isUpdatingLocation = false;
 
   void _log(String message) {
@@ -115,69 +118,29 @@ class LocationService {
   /* -------------------------------------------------------------------------- */
 
   Future<Map<String, dynamic>?> fetchGeofence(String receiverId) async {
-    try {
-      _log('[LocationService] Fetching geofence...');
-
-      final res = await _supabase
-          .from('geofences')
-          .select()
-          .eq('receiver_id', receiverId)
-          .order('updated_at', ascending: false)
-          .limit(1)
-          .maybeSingle()
-          .timeout(_dbTimeout);
-
-      return res;
-    } catch (e) {
-      _log('[LocationService] Error fetching geofence: ${e.runtimeType}');
-      return null;
-    }
+    _log('[LocationService] Fetching geofence...');
+    return _geofenceRepo.fetchLatest(receiverId);
   }
 
   /* -------------------------------------------------------------------------- */
   /*                        5) Save / Update Geofence                           */
   /* -------------------------------------------------------------------------- */
 
-  Future<bool> saveGeofence(
+  /// Saves or updates the receiver's geofence and returns the saved geofence `id`
+  /// on success (or `null` on failure or 0-row RLS denial).
+  Future<String?> saveGeofence(
       String receiverId, double lat, double lng, int radius) async {
-    try {
-      if (!AdaptiveLocationPolicy.isValidLatLng(lat, lng)) {
-        _log('[LocationService] Rejected invalid geofence coords');
-        return false;
-      }
-      final clampedRadius = radius.clamp(50, 10000);
-      final nowUtcIso = DateTime.now().toUtc().toIso8601String();
-      _log('[LocationService] Saving geofence (r=${clampedRadius}m)...');
-
-      final existing = await fetchGeofence(receiverId);
-
-      if (existing != null) {
-        await _supabase
-            .from('geofences')
-            .update({
-          'latitude': lat,
-          'longitude': lng,
-          'radius': clampedRadius,
-          'updated_at': nowUtcIso,
-        })
-            .eq('id', existing['id'])
-            .timeout(_dbTimeout);
-      } else {
-        await _supabase.from('geofences').insert({
-          'receiver_id': receiverId,
-          'latitude': lat,
-          'longitude': lng,
-          'radius': clampedRadius,
-          'updated_at': nowUtcIso,
-        }).timeout(_dbTimeout);
-      }
-
-      _log('[LocationService] Geofence saved.');
-      return true;
-    } catch (e) {
-      _log('[LocationService] Error saving geofence: ${e.runtimeType}');
-      return false;
+    _log('[LocationService] Saving geofence (r=${radius}m)...');
+    final savedId = await _geofenceRepo.save(
+      receiverId: receiverId,
+      lat: lat,
+      lng: lng,
+      radius: radius,
+    );
+    if (savedId != null) {
+      _log('[LocationService] Geofence saved (id=$savedId).');
     }
+    return savedId;
   }
 
   /* -------------------------------------------------------------------------- */
@@ -185,19 +148,12 @@ class LocationService {
   /* -------------------------------------------------------------------------- */
 
   Future<bool> removeGeofence(String receiverId) async {
-    try {
-      _log('[LocationService] Removing geofence...');
-      await _supabase
-          .from('geofences')
-          .delete()
-          .eq('receiver_id', receiverId)
-          .timeout(_dbTimeout);
+    _log('[LocationService] Removing geofence...');
+    final ok = await _geofenceRepo.remove(receiverId);
+    if (ok) {
       _log('[LocationService] Geofence removed.');
-      return true;
-    } catch (e) {
-      _log('[LocationService] Error removing geofence: ${e.runtimeType}');
-      return false;
     }
+    return ok;
   }
 
   /* -------------------------------------------------------------------------- */

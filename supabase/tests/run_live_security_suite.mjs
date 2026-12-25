@@ -62,7 +62,7 @@ async function api(urlPath, { method = "GET", token = null, body = undefined, pr
 }
 
 async function signUpFake(label) {
-  const email = `eldercare_qa_${label}_${runTag}@gmail.com`; // example domains sometimes rejected
+  const email = `eldercare_qa_${label}_${runTag}@example.com`;
   const password = makePass();
   const res = await api("/auth/v1/signup", {
     method: "POST",
@@ -107,6 +107,11 @@ async function main() {
     "care_link_invites",
     "care_link_consents",
     "care_link_redeem_attempts",
+    "app_config",
+    "user_consents",
+    "cron_heartbeats",
+    "dose_logs",
+    "device_alarm_health",
   ];
 
   log("## 1. Anonymous (no user JWT) PostgREST bulk SELECT");
@@ -274,14 +279,31 @@ async function main() {
   let seededTaskId = null;
   let seededEventId = null;
   let seededChatId = null;
+  let seededMessageId = null;
+  let seededSosId = null;
   for (const [tbl, tok, body] of seedOps) {
     const r = await api(`/rest/v1/${tbl}`, { method: "POST", token: tok, prefer: "return=representation", body });
     if (r.status === 201 && Array.isArray(r.json) && r.json[0]?.id) {
       if (tbl === "tasks") seededTaskId = r.json[0].id;
       if (tbl === "events") seededEventId = r.json[0].id;
+      if (tbl === "sos_alerts") seededSosId = r.json[0].id;
     }
     log(`- Seed ${tbl}: HTTP ${r.status} | err=${r.json?.message ?? "none"}`);
   }
+  const seedConsent = await api("/rest/v1/user_consents", {
+    method: "POST",
+    token: rxA.token,
+    prefer: "return=representation",
+    body: { user_id: rxA.userId, purpose: "location_and_care_sharing", notice_version: "2026-12-21-v1", granted: true, recorded_at: new Date().toISOString() },
+  });
+  log(`- Seed user_consents: HTTP ${seedConsent.status} | err=${seedConsent.json?.message ?? "none"}`);
+  const seedAlarmHealth = await api("/rest/v1/device_alarm_health", {
+    method: "POST",
+    token: rxA.token,
+    prefer: "return=representation",
+    body: { user_id: rxA.userId, exact_alarm_granted: true, full_screen_granted: true, notifications_granted: true, battery_opt_exempt: true, alarm_stream_volume: 5, last_synced_at: new Date().toISOString() },
+  });
+  log(`- Seed device_alarm_health: HTTP ${seedAlarmHealth.status} | err=${seedAlarmHealth.json?.message ?? "none"}`);
   if (seededTaskId) {
     const tc = await api("/rest/v1/task_completions", {
       method: "POST",
@@ -304,6 +326,9 @@ async function main() {
       prefer: "return=representation",
       body: { chat_id: seededChatId, sender_id: rxA.userId, content: "QA fake message" },
     });
+    if (msg.status === 201 && Array.isArray(msg.json) && msg.json[0]?.id) {
+      seededMessageId = msg.json[0].id;
+    }
     log(`- Seed messages (chat_id=${seededChatId}): HTTP ${msg.status} | err=${msg.json?.message ?? "none"}`);
   } else {
     log(`- Seed chat via get_direct_chat(cgA, rxA): HTTP ${cgChatRpc.status} | resp=${JSON.stringify(cgChatRpc.json).slice(0, 120)}`);
@@ -334,6 +359,11 @@ async function main() {
     ["appointments", "user_id"],
     ["locations", "user_id"],
     ["task_completions", null],
+    ["dose_logs", "receiver_id"],
+    ["device_alarm_health", "user_id"],
+    ["user_consents", "user_id"],
+    ["app_config", null],
+    ["cron_heartbeats", null],
   ];
   for (const [tbl, col] of matrixTables) {
     const filter = col ? `&${col}=eq.${rxA.userId}` : "";
@@ -372,6 +402,12 @@ async function main() {
     ...(seededTaskId ? [["cgA hijack rxA tasks.receiver_id -> rxB", "PATCH", `/rest/v1/tasks?id=eq.${seededTaskId}`, cgA.token, { receiver_id: rxB.userId }]] : []),
     ...(seededEventId ? [["cgA hijack rxA events.receiver_id -> rxB", "PATCH", `/rest/v1/events?id=eq.${seededEventId}`, cgA.token, { receiver_id: rxB.userId }]] : []),
     ...(seededChatId ? [["outC INSERT chat_members self into cgA-rxA chat", "POST", "/rest/v1/chat_members", outC.token, { chat_id: seededChatId, user_id: outC.userId }]] : []),
+    ...(seededMessageId ? [["cgA tamper rxA message content (messages_update_member)", "PATCH", `/rest/v1/messages?id=eq.${seededMessageId}`, cgA.token, { content: "TAMPERED" }]] : []),
+    ...(seededSosId ? [["cgA tamper rxA sos_alerts message/lat/lng", "PATCH", `/rest/v1/sos_alerts?id=eq.${seededSosId}`, cgA.token, { message: "TAMPERED", lat: 0.0, lng: 0.0 }]] : []),
+    ["outC INSERT app_config", "POST", "/rest/v1/app_config", outC.token, { key: `qa_evil_${runTag}`, value: "x" }],
+    ["outC INSERT cron_heartbeats", "POST", "/rest/v1/cron_heartbeats", outC.token, { job_name: `qa_evil_${runTag}`, last_run_at: new Date().toISOString() }],
+    ["outC INSERT rxA user_consents", "POST", "/rest/v1/user_consents", outC.token, { user_id: rxA.userId, purpose: "evil", notice_version: "v1", granted: true }],
+    ["outC INSERT rxA device_alarm_health", "POST", "/rest/v1/device_alarm_health", outC.token, { user_id: rxA.userId, alarm_stream_volume: 0 }],
   ];
   for (const [label, method, p, tok, body] of writeProbes) {
     const r = await api(p, { method, token: tok, prefer: "return=representation", body });
@@ -379,6 +415,55 @@ async function main() {
     const blocked = r.status >= 400 || affected === 0;
     log(`- ${label}: HTTP ${r.status} | affected_rows=${affected} | ${blocked ? "blocked/0" : "FAIL (P0!)"}`);
   }
+
+  // Phase 7 additional security probes: is_linked oracle, realtime malformed topic, invite/consent flow
+  log("");
+  log("## 9b. Phase 7 Oracle, Realtime Regex & Invite/Consent Probes");
+  const oracleProbe = await api("/rest/v1/rpc/is_linked", {
+    method: "POST",
+    token: outC.token,
+    body: { a: cgA.userId, b: rxA.userId },
+  });
+  log(`- is_linked(cgA, rxA) oracle as outC: HTTP ${oracleProbe.status} | resp=${JSON.stringify(oracleProbe.json).slice(0, 100)}`);
+
+  const badTopicProbe = await api(`/rest/v1/rpc/get_direct_chat`, {
+    method: "POST",
+    token: outC.token,
+    body: { user_a: "tracking:not-a-uuid", user_b: rxA.userId },
+  });
+  log(`- malformed UUID topic safety probe: HTTP ${badTopicProbe.status} | ${badTopicProbe.status >= 400 ? "PASS" : "CHECK"}`);
+
+  const inviteCreate = await api("/rest/v1/rpc/create_care_link_invite", {
+    method: "POST",
+    token: rxB.token,
+    body: { p_ttl_minutes: 10, p_max_uses: 1 },
+  });
+  const inviteCode = Array.isArray(inviteCreate.json) ? inviteCreate.json[0]?.code : inviteCreate.json?.code;
+  log(`- care_link_invites create (rxB): HTTP ${inviteCreate.status} | code_present=${Boolean(inviteCode)}`);
+  if (inviteCode) {
+    const requestConsent = await api("/rest/v1/rpc/request_care_link_with_invite", {
+      method: "POST",
+      token: outC.token,
+      body: { p_code: inviteCode },
+    });
+    log(`- care_link_consents request (outC): HTTP ${requestConsent.status} | resp=${JSON.stringify(requestConsent.json).slice(0, 120)}`);
+    const pendingList = await api("/rest/v1/rpc/get_pending_care_link_consents", {
+      method: "POST",
+      token: rxB.token,
+      body: {},
+    });
+    const consentId = Array.isArray(pendingList.json) ? pendingList.json[0]?.consent_id : null;
+    if (consentId) {
+      const rejectRes = await api("/rest/v1/rpc/respond_care_link_consent", {
+        method: "POST",
+        token: rxB.token,
+        body: { p_consent_id: consentId, p_approve: false },
+      });
+      log(`- care_link_consents reject (rxB): HTTP ${rejectRes.status}`);
+    }
+  }
+  const outCConsents = await api(`/rest/v1/care_link_consents?select=*&limit=5&receiver_id=eq.${rxB.userId}`, { token: outC.token });
+  log(`- care_link_consents outC direct SELECT rxB: HTTP ${outCConsents.status} | rows=${Array.isArray(outCConsents.json) ? outCConsents.json.length : "-"}`);
 
   // Edge Function authenticated single probes (fake FCM tokens -> safe!)
   log("");

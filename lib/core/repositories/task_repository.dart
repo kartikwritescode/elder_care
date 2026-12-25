@@ -101,6 +101,7 @@ class TaskRepository {
           .from('tasks')
           .select()
           .eq('receiver_id', receiverId)
+          .isFilter('deleted_at', null)
           .or('repeat_type.neq.none,is_completed.eq.false,datetime.gte.$startOfTodayUtc')
           .order('datetime', ascending: true)
           .range(fromIdx, toIdx)

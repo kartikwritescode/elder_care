@@ -11,6 +11,7 @@ import '../../modules/dashboard/controllers/nav_controller.dart';
 import '../repositories/event_repository.dart';
 import '../repositories/task_repository.dart';
 import 'alarm_sync_service.dart';
+import 'app_logger.dart';
 import 'cache_service.dart';
 import 'device_identity_service.dart';
 import 'native_alarm_service.dart';
@@ -269,6 +270,10 @@ class NotificationService {
     _sessionSyncedUserId = null;
     _sessionSyncedToken = null;
     _pendingTapPayload = null;
+    _isSyncingToken = false;
+    _lastScheduleSyncKey = null;
+    _lastScheduleSyncAt = null;
+    doseSummaryRefreshTick.value = 0;
   }
 
   /// Returns true when a PostgREST error indicates the single-device migration
@@ -327,23 +332,38 @@ class NotificationService {
         final deviceId = await DeviceIdentityService.getOrCreateDeviceId(
           mirrorToNative: false,
         );
-        await clearServerTokenWithAdapters(
+        final cleared = await clearServerTokenWithAdapters(
           userId: effectiveUid,
           deviceId: deviceId,
           cachedToken: cachedToken,
           releaseRpc: (id) => _supabase
               .rpc('release_active_device_and_token', params: {'p_device_id': id})
               .timeout(const Duration(seconds: 8)),
-          legacyConditionalClear: (uid, expectedToken) => _supabase
-              .from('users')
-              .update({
-                'fcm_token': null,
-                'updated_at': DateTime.now().toUtc().toIso8601String(),
-              })
-              .eq('id', uid)
-              .eq('fcm_token', expectedToken)
-              .timeout(const Duration(seconds: 8)),
+          legacyConditionalClear: (uid, expectedToken) async {
+            final updated = await _supabase
+                .from('users')
+                .update({
+                  'fcm_token': null,
+                  'updated_at': DateTime.now().toUtc().toIso8601String(),
+                })
+                .eq('id', uid)
+                .eq('fcm_token', expectedToken)
+                .select('id')
+                .timeout(const Duration(seconds: 8));
+            if ((updated as List).isEmpty) {
+              AppLogger.warn(
+                'NotificationService',
+                'clearTokenOnLogout legacy clear updated 0 rows for uid=$uid (check RLS policy)',
+              );
+            }
+          },
         );
+        if (!cleared) {
+          AppLogger.warn(
+            'NotificationService',
+            'clearTokenOnLogout skipped server clear for uid=$effectiveUid (missing RPC & cached token)',
+          );
+        }
       } catch (e) {
         if (kDebugMode) {
           debugPrint('⚠️ Failed clearing server fcm_token on logout: $e');
@@ -660,19 +680,25 @@ class NotificationService {
       } on PostgrestException catch (e) {
         if (!isMissingSingleDeviceSchema(e)) rethrow;
         // Pre-migration fallback when active_device_id column is not yet live.
-        await _supabase
+        final rows = await _supabase
             .from('users')
             .update(payload)
             .eq('id', userId)
+            .select('id')
             .timeout(const Duration(seconds: 10));
-        updated = true;
+        updated = (rows as List).isNotEmpty;
+        if (!updated) {
+          AppLogger.warn(
+            'NotificationService',
+            '_saveTokenToDatabase fallback updated 0 rows for uid=$userId (check RLS policy)',
+          );
+        }
       }
 
       if (!updated) {
         debugPrint("ℹ️ Skipped FCM token write: device is not active for $userId");
         return;
       }
-
       _sessionSyncedUserId = userId;
       _sessionSyncedToken = token;
       try {

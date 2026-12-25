@@ -358,7 +358,7 @@ void main() {
           now.subtract(const Duration(hours: 2)),
           now,
         ),
-        'Location stale • 2h ago',
+        'Location outdated • 2h ago',
       );
     });
 

@@ -2,6 +2,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:elder_care/core/services/cache_service.dart';
 import 'package:elder_care/modules/care_receiver/controllers/activity_controller.dart';
+import 'package:elder_care/modules/care_receiver/controllers/carereceiver_dashboard_controller.dart';
+import 'package:elder_care/modules/caregiver/controllers/location_controller.dart';
 import 'package:elder_care/modules/dashboard/controllers/nav_controller.dart';
 import 'package:elder_care/modules/chat/controllers/chat_controller.dart';
 
@@ -190,6 +192,121 @@ void main() {
       // Should not throw even when channel is null
       expect(() => controller.unsubscribeRealtime(), returnsNormally);
       controller.onClose();
+    });
+  });
+
+  group('Phase 6 — Query efficiency, TTL caching & debouncing', () {
+    test('Persists lastDeviceSync timestamp in CacheService across cold starts', () async {
+      final cache = CacheService.instance;
+      final syncKey = CacheService.userKey('rx-cold', 'last_device_sync');
+      expect(cache.getTimestamp(syncKey), isNull);
+
+      await cache.set(syncKey, {'synced': true});
+      final ts = cache.getTimestamp(syncKey);
+      expect(ts, isNotNull);
+      expect(DateTime.now().difference(ts!).inMinutes < 5, isTrue);
+    });
+
+    test('shouldNotifyAppOpened debounces app_opened pushes for 6 hours', () {
+      final t0 = DateTime(2026, 12, 25, 8, 0, 0);
+      expect(
+        ReceiverDashboardController.shouldNotifyAppOpened(lastSentAt: null, now: t0),
+        isTrue,
+      );
+      expect(
+        ReceiverDashboardController.shouldNotifyAppOpened(
+          lastSentAt: t0,
+          now: t0.add(const Duration(hours: 5, minutes: 59)),
+        ),
+        isFalse,
+      );
+      expect(
+        ReceiverDashboardController.shouldNotifyAppOpened(
+          lastSentAt: t0,
+          now: t0.add(const Duration(hours: 6)),
+        ),
+        isTrue,
+      );
+    });
+
+    test('isCaregiverIdsCacheValid applies 5-minute TTL', () {
+      final t0 = DateTime(2026, 12, 25, 9, 0, 0);
+      expect(
+        ReceiverDashboardController.isCaregiverIdsCacheValid(cachedAt: null, now: t0),
+        isFalse,
+      );
+      expect(
+        ReceiverDashboardController.isCaregiverIdsCacheValid(
+          cachedAt: t0,
+          now: t0.add(const Duration(minutes: 4, seconds: 59)),
+        ),
+        isTrue,
+      );
+      expect(
+        ReceiverDashboardController.isCaregiverIdsCacheValid(
+          cachedAt: t0,
+          now: t0.add(const Duration(minutes: 5)),
+        ),
+        isFalse,
+      );
+    });
+
+    test('shouldRunHeavyResume gates heavy syncs behind 20s cooldown', () {
+      final t0 = DateTime(2026, 12, 25, 9, 0, 0);
+      expect(
+        ReceiverDashboardController.shouldRunHeavyResume(lastHeavyResumeAt: null, now: t0),
+        isTrue,
+      );
+      expect(
+        ReceiverDashboardController.shouldRunHeavyResume(
+          lastHeavyResumeAt: t0,
+          now: t0.add(const Duration(seconds: 15)),
+        ),
+        isFalse,
+      );
+      expect(
+        ReceiverDashboardController.shouldRunHeavyResume(
+          lastHeavyResumeAt: t0,
+          now: t0.add(const Duration(seconds: 20)),
+        ),
+        isTrue,
+      );
+    });
+
+    test('remainingGeofenceRecipients skips caregivers already delivered', () {
+      final remaining = ReceiverDashboardController.remainingGeofenceRecipients(
+        caregiverIds: ['cg-1', 'cg-2', 'cg-3'],
+        deliveredIds: {'cg-1', 'cg-3'},
+      );
+      expect(remaining, ['cg-2']);
+    });
+
+    test('LocationController.shouldPollLocationFallback suppresses poll when Broadcast is fresh', () {
+      final now = DateTime(2026, 12, 25, 10, 0, 0);
+      expect(
+        LocationController.shouldPollLocationFallback(
+          lastBroadcastAt: now.subtract(const Duration(seconds: 60)),
+          isChannelHealthy: true,
+          now: now,
+        ),
+        isFalse,
+      );
+      expect(
+        LocationController.shouldPollLocationFallback(
+          lastBroadcastAt: now.subtract(const Duration(seconds: 180)),
+          isChannelHealthy: true,
+          now: now,
+        ),
+        isTrue,
+      );
+      expect(
+        LocationController.shouldPollLocationFallback(
+          lastBroadcastAt: now.subtract(const Duration(seconds: 10)),
+          isChannelHealthy: false,
+          now: now,
+        ),
+        isTrue,
+      );
     });
   });
 }

@@ -142,7 +142,10 @@
             android:enabled="true"
             android:exported="false" />
 
-        <!-- Boot Receiver: Direct Boot + System-wide alarm recovery events -->
+        <!-- Boot Receiver: Direct Boot + System-wide alarm recovery events.
+             Note: AlarmReceiver/AlarmService/AlarmActivity intentionally stay non-directBootAware
+             so Credential-Encrypted (CE) prefs/layouts never crash before first unlock;
+             AlarmBootReceiver mirrors alarms to DPS and defers CE sync until unlocked. -->
         <receiver
             android:name=".AlarmBootReceiver"
             android:enabled="true"
